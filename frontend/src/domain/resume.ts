@@ -20,7 +20,7 @@ export interface StructuredResume {
   rawText: string
   sections: ResumeSection[]
   unrecognizedSegments: string[]
-  parseStatus?: 'parsed' | 'parse_failed'
+  parseStatus?: 'parsed' | 'parse_failed' | 'not_parsed'
   parseError?: string | null
   rawRevision?: number
   structureRevision?: number

@@ -84,6 +84,20 @@ class EntryOptimizationInput(BaseModel):
     config_id: int
 
 
+class FullResumePolishInput(BaseModel):
+    resume_id: int = 1
+    raw_revision: int
+    allow_identity_info: bool = False
+    config_id: int
+
+
+class FullResumePreviewInput(BaseModel):
+    resume_id: int = 1
+    raw_revision: int
+    allow_identity_info: bool = False
+    config_id: int
+
+
 class OptimizationRecordRow(Base):
     __tablename__ = "optimization_records"
 
@@ -483,11 +497,105 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
 def filter_identity_info(text: str, allow_identity_info: bool) -> str:
     if allow_identity_info:
         return text
-    patterns = [r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)"]
+    patterns = [
+        r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b",
+        r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)",
+        r"(?<!\d)1[3-9]\d{9}(?!\d)",
+        r"^\s*#\s*[^\n#]*$",
+    ]
     filtered = text
     for pattern in patterns:
         filtered = re.sub(pattern, "[已过滤身份信息]", filtered)
     return filtered
+
+
+def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
+    row = await session.get(ResumeRow, payload_resume_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
+    if row.parse_status != "parsed" or row.parsed_from_raw_revision != row.raw_revision or row.raw_revision != raw_revision:
+        raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能发起全文润色。")
+    return row
+
+
+def full_resume_snapshot(resume: ResumeRow, allow_identity_info: bool) -> dict[str, Any]:
+    parsed = json.loads(resume.parsed_json or "{}")
+    sections: list[dict[str, Any]] = []
+    for section in parsed.get("sections") or []:
+        sections.append({
+            "type": section.get("type"),
+            "title": section.get("title"),
+            "entries": [filter_identity_info(entry, allow_identity_info) for entry in section.get("entries") or []],
+        })
+    unrecognized = [filter_identity_info(segment, allow_identity_info) for segment in parsed.get("unrecognizedSegments") or []]
+    return {
+        "sections": sections,
+        "unrecognized_segments": unrecognized,
+        "allow_identity_info": allow_identity_info,
+    }
+
+
+def render_full_resume_text(snapshot: dict[str, Any]) -> str:
+    lines: list[str] = []
+    for section in snapshot.get("sections") or []:
+        lines.append(f"## {section.get('title') or section.get('type') or ''}")
+        lines.append("\n\n".join(entry for entry in section.get("entries") or [] if entry))
+        lines.append("")
+    for fragment in snapshot.get("unrecognized_segments") or []:
+        lines.append("## 未识别内容")
+        lines.append(fragment)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+async def require_model_config_for_resume(session: AsyncSession, config_id: int) -> ModelConfigRow:
+    config = await session.get(ModelConfigRow, config_id)
+    if config is None or not config.api_key_ciphertext:
+        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+    if config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    return config
+
+
+@app.post("/api/resume-polish-preview")
+async def preview_full_resume_polish(payload: FullResumePreviewInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        resume = await require_usable_resume(session, payload.resume_id, payload.raw_revision)
+        config = await session.get(ModelConfigRow, payload.config_id)
+        if config is None or not config.api_key_ciphertext:
+            raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+        snapshot = full_resume_snapshot(resume, payload.allow_identity_info)
+        return {
+            "final_text": render_full_resume_text(snapshot),
+            "service": config.base_url,
+            "model": config.model_name,
+            "scope": "当前结构化简历的全部模块和本次实际发送的未识别内容",
+            "unrecognized_segments": snapshot["unrecognized_segments"],
+            "allow_identity_info": payload.allow_identity_info,
+            "raw_revision": resume.raw_revision,
+            "config_revision": config.config_revision,
+        }
+
+
+@app.post("/api/resume-polish-tasks")
+async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        resume = await require_usable_resume(session, payload.resume_id, payload.raw_revision)
+        config = await require_model_config_for_resume(session, payload.config_id)
+        snapshot = full_resume_snapshot(resume, payload.allow_identity_info)
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="full_resume_polish",
+            raw_revision=payload.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            operation_params=json.dumps({"operation": "full_resume_polish", "allow_identity_info": payload.allow_identity_info}, ensure_ascii=False),
+        )
+        session.add(task)
+        await session.commit()
+        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision, "status": "created"}
 
 
 def operation_snapshot(payload: EntryOptimizationInput) -> dict[str, Any]:
@@ -599,7 +707,14 @@ async def run_optimization_task(task_id: str) -> None:
             await session.commit()
             return
         snapshot = json.loads(task.input_snapshot)
-        request_body = {"model": model_name, "messages": [{"role": "system", "content": "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"}, {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)}], "stream": False}
+        is_full_resume = task.task_type == "full_resume_polish"
+        if is_full_resume:
+            request_content = render_full_resume_text(snapshot)
+            system_instruction = "你是简历编辑器。只润色已识别内容，不添加输入没有依据的事实、数字、时间、技能或成果；缺少数据时输出待补充提示。必须原样保留输入中的每个未识别内容片段，不得改写、省略或从其他内容补回。"
+        else:
+            request_content = json.dumps(snapshot, ensure_ascii=False)
+            system_instruction = "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"
+        request_body = {"model": model_name, "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": request_content}], "stream": False}
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body)
@@ -629,11 +744,12 @@ async def run_optimization_task(task_id: str) -> None:
                 task.output_text = None
             else:
                 record_id = uuid.uuid4().hex
-                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type="entry_optimization", raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision)
+                operation_type = "full_resume_polish" if is_full_resume else "entry_optimization"
+                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type=operation_type, raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision)
                 session.add(record)
                 task.output_text = content
                 task.status = "succeeded"
-                task.record_json = json.dumps({"id": record_id, "type": "entry_optimization", "input_snapshot": snapshot, "output": content, "raw_revision": task.raw_revision, "config_revision": task.config_revision}, ensure_ascii=False)
+                task.record_json = json.dumps({"id": record_id, "type": operation_type, "input_snapshot": snapshot, "output": content, "raw_revision": task.raw_revision, "config_revision": task.config_revision}, ensure_ascii=False)
             await session.commit()
     except (httpx.HTTPError, ValueError):
         async with SessionFactory() as session:
