@@ -22,6 +22,10 @@ export interface StructuredResume {
   unrecognizedSegments: string[]
   parseStatus?: 'parsed' | 'parse_failed'
   parseError?: string | null
+  rawRevision?: number
+  structureRevision?: number
+  parsedFromRawRevision?: number
+  isStale?: boolean
 }
 
 const headingAliases: Array<{ type: SectionType; aliases: string[] }> = [
