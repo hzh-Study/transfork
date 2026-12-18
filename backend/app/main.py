@@ -84,6 +84,25 @@ class EntryOptimizationInput(BaseModel):
     config_id: int
 
 
+class DiagnosisRecordRow(Base):
+    __tablename__ = "diagnosis_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    diagnosis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False)
+
+
+class DiagnosisInput(BaseModel):
+    resume_id: int = 1
+    raw_revision: int
+    config_id: int
+    allow_identity_info: bool = False
+
+
 class OptimizationRecordRow(Base):
     __tablename__ = "optimization_records"
 
@@ -272,6 +291,12 @@ async def lifespan(_: FastAPI):
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
             "raw_revision INT NOT NULL, input_snapshot TEXT NOT NULL, output_text TEXT NOT NULL, config_revision INT NOT NULL)"
         )
+        await connection.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS diagnosis_records ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, "
+            "raw_revision INT NOT NULL, structure_revision INT NOT NULL, input_snapshot TEXT NOT NULL, "
+            "diagnosis_json TEXT NOT NULL, config_revision INT NOT NULL)"
+        )
         task_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks")
         task_column_names = {row[0] for row in task_columns.fetchall()}
         if "record_json" not in task_column_names:
@@ -378,15 +403,18 @@ async def update_model_config(config_id: int, payload: ModelConfigInput) -> dict
             raise HTTPException(status_code=409, detail="该配置名称已存在。")
         row.name = payload.name.strip()
         new_base_url = payload.base_url.strip().rstrip("/")
+        new_model_name = payload.model_name.strip()
+        changed_request_config = row.base_url != new_base_url or row.model_name != new_model_name or bool(payload.api_key)
         if row.base_url != new_base_url:
             row.consented_base_url = None
         row.base_url = new_base_url
-        row.model_name = payload.model_name.strip()
+        row.model_name = new_model_name
         if payload.api_key:
             try:
                 row.api_key_ciphertext = encrypt_api_key(payload.api_key)
             except RuntimeError as error:
                 raise HTTPException(status_code=503, detail=str(error)) from error
+        if changed_request_config:
             row.config_revision += 1
         await session.commit()
         await session.refresh(row)
@@ -483,11 +511,17 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
 def filter_identity_info(text: str, allow_identity_info: bool) -> str:
     if allow_identity_info:
         return text
-    patterns = [r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)"]
-    filtered = text
-    for pattern in patterns:
-        filtered = re.sub(pattern, "[已过滤身份信息]", filtered)
-    return filtered
+    filtered = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", "[已过滤身份信息]", text)
+
+    def filter_phone(match: re.Match[str]) -> str:
+        value = match.group(0)
+        digits = re.sub(r"\D", "", value)
+        # Preserve common year ranges such as 2022-2024 while filtering phone-like digit strings.
+        if re.fullmatch(r"\d{4}\s*[-–—]\s*\d{4}", value) or len(digits) < 9:
+            return value
+        return "[已过滤身份信息]"
+
+    return re.sub(r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)", filter_phone, filtered)
 
 
 def operation_snapshot(payload: EntryOptimizationInput) -> dict[str, Any]:
@@ -497,6 +531,48 @@ def operation_snapshot(payload: EntryOptimizationInput) -> dict[str, Any]:
         "entry_text": filter_identity_info(payload.entry_text, payload.allow_identity_info),
         "additional_request": payload.additional_request,
         "allow_identity_info": payload.allow_identity_info,
+    }
+
+
+DIAGNOSIS_RUBRIC = {
+    "dimensions": {
+        "structure_completeness": "只依据发送内容中可识别的标准模块、经历条目和空缺位置判断；模块实际缺失按标准记为缺项，只有内容无法阅读或无法定位时才标记信息不足。",
+        "quantified_content": "只依据发送内容中明确出现的数量、比例、规模、时间或可核对结果判断；缺少此类信息是可观察的实际缺项，不得仅因此标记信息不足。详细数字分值锚点未由产品规格定义，实现不得自行发明分值区间；只有发送内容本身无法解读或关联时才标记信息不足。",
+        "professional_language": "只依据发送内容中的具体程度、清晰度、动作与结果表达判断；不推断岗位匹配或招聘结论；内容无法判断时标记信息不足。",
+    },
+    "overall": "三个维度均有可核对分数时，综合分为三个分数的算术平均值；任一维度信息不足时不计算综合分。",
+    "score_anchor_limit": "产品规格只定义 0–100 分和算术平均，不定义各分值对应的细化区间；诊断提示不得臆造未确认阈值。",
+}
+
+
+def full_resume_snapshot(parsed: dict[str, Any], allow_identity_info: bool) -> dict[str, Any]:
+    def filter_text(value: str) -> str:
+        return value if allow_identity_info else filter_identity_info(value, False)
+
+    sections = []
+    for section in parsed.get("sections") or []:
+        entries = section.get("entries") or []
+        if section.get("type") == "personal_info" and not allow_identity_info and entries:
+            entries = ["[已过滤身份信息]"]
+        sections.append({
+            "type": section.get("type"),
+            "title": section.get("title"),
+            "order": section.get("order"),
+            "entries": [filter_text(entry) for entry in entries],
+        })
+    unrecognized = []
+    for segment in parsed.get("unrecognizedSegments") or []:
+        filtered_segment = filter_text(segment)
+        if not allow_identity_info:
+            filtered_segment = re.sub(r"(?m)^\s*#{1,6}\s*[\u4e00-\u9fff]{2,4}\s*$", "[已过滤身份信息]", filtered_segment)
+            filtered_segment = re.sub(r"(?im)^\s*(?:姓名|联系电话|手机|电话|邮箱|电子邮件|住址|家庭住址|地址)\s*[：:]\s*.*$", "[已过滤身份信息]", filtered_segment)
+        unrecognized.append(filtered_segment)
+    return {
+        "scope": "full_current_resume",
+        "sections": sections,
+        "unrecognized_segments": unrecognized,
+        "allow_identity_info": allow_identity_info,
+        "rubric": DIAGNOSIS_RUBRIC,
     }
 
 
@@ -573,6 +649,198 @@ async def stream_optimization_task(task_id: str) -> StreamingResponse:
         yield "event: status\ndata: {\"status\":\"timeout\",\"error_category\":\"生成任务超时\"}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def diagnosis_request_context(
+    session: AsyncSession, payload: DiagnosisInput, require_outbound_confirmation: bool = True
+) -> tuple[ModelConfigRow, ResumeRow, dict[str, Any]]:
+    config = await find_model_config(session, payload.config_id)
+    resume = await session.get(ResumeRow, payload.resume_id)
+    if config is None or not config.api_key_ciphertext:
+        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+    if not config.is_selected:
+        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起诊断。")
+    if resume is None or resume.parse_status != "parsed" or resume.parsed_from_raw_revision != resume.raw_revision or resume.raw_revision != payload.raw_revision:
+        raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起诊断。")
+    if require_outbound_confirmation and config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    parsed = json.loads(resume.parsed_json or "{}")
+    return config, resume, full_resume_snapshot(parsed, payload.allow_identity_info)
+
+
+def extract_json_diagnosis(content: str) -> dict[str, Any]:
+    value = content.strip()
+    if value.startswith("```json"):
+        value = value[7:].strip()
+    elif value.startswith("```"):
+        value = value[3:].strip()
+    if value.endswith("```"):
+        value = value[:-3].strip()
+    parsed = json.loads(value)
+    dimensions = parsed.get("dimensions")
+    if not isinstance(dimensions, list) or len(dimensions) != 3:
+        raise ValueError("诊断结果必须包含三个维度。")
+    required = {"structure_completeness", "quantified_content", "professional_language"}
+    seen = {dimension.get("key") for dimension in dimensions if isinstance(dimension, dict)}
+    if seen != required:
+        raise ValueError("诊断结果缺少固定的三个维度。")
+    normalized = []
+    scores = []
+    for dimension in dimensions:
+        score = dimension.get("score")
+        evidence = dimension.get("evidence")
+        if score is not None and (not isinstance(score, (int, float)) or isinstance(score, bool) or score < 0 or score > 100):
+            raise ValueError("诊断分数必须在 0 到 100 之间，或标记为信息不足。")
+        if score is not None:
+            scores.append(float(score))
+        if not isinstance(dimension.get("name"), str) or not dimension["name"].strip():
+            raise ValueError("每个诊断维度都必须有名称。")
+        if not isinstance(dimension.get("basis"), str) or not dimension["basis"].strip():
+            raise ValueError("每个诊断维度都必须说明可观察的判断依据。")
+        if not isinstance(evidence, list) or not evidence or not all(isinstance(item, str) and item.strip() for item in evidence):
+            raise ValueError("每个诊断维度都必须提供可观察证据。")
+        normalized.append({**dimension, "status": "insufficient" if score is None else "scored", "score": score})
+    issues = parsed.get("issues")
+    if not isinstance(issues, list) or not all(isinstance(issue, dict) for issue in issues):
+        raise ValueError("诊断结果必须包含问题清单。")
+    priorities = []
+    for issue in issues:
+        if issue.get("priority") not in {"high", "medium", "low"}:
+            raise ValueError("问题优先级只能是 high、medium 或 low。")
+        for key in ("location", "problem", "reason", "suggestion"):
+            if not isinstance(issue.get(key), str) or not issue[key].strip():
+                raise ValueError("每条问题都必须包含位置、问题、优先级理由和基础建议。")
+        priorities.append({"high": 0, "medium": 1, "low": 2}[issue["priority"]])
+    if priorities != sorted(priorities):
+        raise ValueError("问题必须按高、中、低优先级排序。")
+    overall = parsed.get("overall_score")
+    if len(scores) == 3:
+        expected = sum(scores) / 3
+        if not isinstance(overall, (int, float)) or isinstance(overall, bool) or abs(float(overall) - expected) > 0.000001:
+            raise ValueError("综合分必须是三个维度分数的算术平均值。")
+    elif overall is not None:
+        raise ValueError("任一维度信息不足时不计算综合分。")
+    return {
+        "dimensions": normalized,
+        "overall_score": overall,
+        "issues": issues,
+        "disclaimer": parsed.get("disclaimer") or "评分、优先级和建议是基于当前简历内容的辅助判断，不是招聘结果预测。",
+    }
+
+
+async def run_diagnosis_task(task_id: str) -> None:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None or task.status != "created":
+            return
+        task.status = "running"
+        await session.commit()
+        config = await session.get(ModelConfigRow, task.config_id)
+        if config is None:
+            task.status = "failed"
+            task.error_category = "模型配置已删除"
+            await session.commit()
+            return
+        if config.config_revision != task.config_revision:
+            task.status = "cancelled"
+            task.error_category = "模型配置在请求发出前已变更，请重新确认并发起诊断。"
+            await session.commit()
+            return
+        base_url = config.base_url
+        model_name = config.model_name
+        try:
+            api_key = decrypt_api_key(config.api_key_ciphertext)
+        except RuntimeError:
+            task.status = "failed"
+            task.error_category = "模型凭据不可用"
+            await session.commit()
+            return
+        snapshot = json.loads(task.input_snapshot)
+        operation_params = json.loads(task.operation_params or "{}")
+        structure_revision = operation_params.get("structure_revision")
+        request_body = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。"
+                        "不要编造事实、数字、时间、技能、经历或招聘结论。"
+                        "严格返回 JSON：三个固定维度 structure_completeness、quantified_content、professional_language；"
+                        "每个维度有 name、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
+                        "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
+                        "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
+                        "issues[] 按 high、medium、low 排序，每条含 location、problem、reason、suggestion。"
+                        "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
+                        + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
+                    ),
+                },
+                {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)},
+            ],
+            "stream": True,
+        }
+    try:
+        content_parts: list[str] = []
+        completed = False
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            async with client.stream("POST", f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body) as response:
+                if response.is_error:
+                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
+                    raise ValueError(category)
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        completed = True
+                        break
+                    chunk = json.loads(data)
+                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                    if isinstance(delta, str):
+                        content_parts.append(delta)
+                        async with SessionFactory() as session:
+                            task = await session.get(GenerationTaskRow, task_id)
+                            if task is None or task.status == "cancelled":
+                                return
+                            if task.status == "running":
+                                task.output_text = "".join(content_parts)
+                                await session.commit()
+        if not completed:
+            raise ValueError("模型未发送完成信号")
+        diagnosis = extract_json_diagnosis("".join(content_parts))
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            config = await session.get(ModelConfigRow, task.config_id) if task else None
+            if task is None or task.status in {"cancelled", "succeeded"}:
+                return
+            if config is None or config.config_revision != task.config_revision:
+                task.status = "failed"
+                task.error_category = "模型配置已变更，请重新发起任务"
+                task.record_json = None
+            else:
+                record_id = uuid.uuid4().hex
+                resume = await session.get(ResumeRow, 1)
+                if resume is None or resume.raw_revision != task.raw_revision:
+                    task.status = "failed"
+                    task.error_category = "简历版本已变化，无法关联诊断结果"
+                    task.output_text = None
+                else:
+                    record_id = uuid.uuid4().hex
+                    record = DiagnosisRecordRow(id=record_id, task_id=task.id, raw_revision=task.raw_revision, structure_revision=structure_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), diagnosis_json=json.dumps(diagnosis, ensure_ascii=False), config_revision=task.config_revision)
+                    session.add(record)
+                    task.status = "succeeded"
+                    task.output_text = None
+                    task.record_json = json.dumps({"id": record_id, "type": "resume_diagnosis", "raw_revision": task.raw_revision, "structure_revision": structure_revision, "input_snapshot": snapshot, "diagnosis": diagnosis, "config_revision": task.config_revision}, ensure_ascii=False)
+            await session.commit()
+    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded"}:
+                task.status = "failed"
+                task.error_category = "模型返回的诊断结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
 
 
 async def run_optimization_task(task_id: str) -> None:
@@ -655,6 +923,170 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
             return {"task_id": task_id, "status": task.status}
     asyncio.create_task(run_optimization_task(task_id))
     return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/diagnosis-preview")
+async def preview_diagnosis(payload: DiagnosisInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        config, resume, snapshot = await diagnosis_request_context(session, payload, require_outbound_confirmation=False)
+        return {
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_id": config.id,
+            "config_revision": config.config_revision,
+            "raw_revision": resume.raw_revision,
+            "structure_revision": resume.structure_revision,
+        }
+
+
+@app.post("/api/diagnosis-tasks")
+async def create_diagnosis_task(payload: DiagnosisInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        config, resume, snapshot = await diagnosis_request_context(session, payload)
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="resume_diagnosis",
+            raw_revision=resume.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            operation_params=json.dumps({"section_type": "full_current_resume", "allow_identity_info": payload.allow_identity_info, "structure_revision": resume.structure_revision}, ensure_ascii=False),
+        )
+        session.add(task)
+        await session.commit()
+        return {
+            "task_id": task_id,
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+            "status": "created",
+        }
+
+
+@app.post("/api/diagnosis-tasks/{task_id}/retry")
+async def retry_diagnosis_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        previous = await session.get(GenerationTaskRow, task_id)
+        if previous is None or previous.task_type != "resume_diagnosis":
+            raise HTTPException(status_code=404, detail="找不到可重试的诊断任务。")
+        if previous.status != "failed":
+            raise HTTPException(status_code=409, detail="只有失败的诊断任务可以重试。")
+        selected = await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
+        config = selected.scalar_one_or_none()
+        if config is None:
+            raise HTTPException(status_code=409, detail="请先选择模型配置后再重试诊断。")
+        if not config.api_key_ciphertext:
+            raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
+        if config.consented_base_url != config.base_url:
+            raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
+        new_task_id = uuid.uuid4().hex
+        retry_task = GenerationTaskRow(
+            id=new_task_id,
+            task_type="resume_diagnosis",
+            status="created",
+            raw_revision=previous.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=previous.input_snapshot,
+            operation_params=previous.operation_params,
+        )
+        session.add(retry_task)
+        await session.commit()
+        return {
+            "task_id": new_task_id,
+            "status": "created",
+            "retried_from": previous.id,
+            "input_snapshot": json.loads(retry_task.input_snapshot),
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+        }
+
+
+@app.get("/api/diagnosis-tasks/{task_id}")
+async def get_diagnosis_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "record": json.loads(task.record_json) if task.record_json else None,
+            "error_category": task.error_category,
+        }
+
+
+@app.get("/api/diagnosis-tasks/{task_id}/events")
+async def stream_diagnosis_task(task_id: str) -> StreamingResponse:
+    async def events():
+        for _ in range(120):
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task is None:
+                    yield "event: error\ndata: {\"category\":\"任务不存在\"}\n\n"
+                    return
+                payload = {"task_id": task.id, "status": task.status, "output": task.output_text if task.status == "running" else None, "record": json.loads(task.record_json) if task.record_json else None, "error_category": task.error_category}
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
+                    return
+            await asyncio.sleep(0.25)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status == "running":
+                task.status = "timeout"
+                task.output_text = None
+                task.record_json = None
+                task.error_category = "生成任务超时"
+                await session.commit()
+        yield "event: status\ndata: {\"status\":\"timeout\",\"error_category\":\"生成任务超时\"}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/diagnosis-tasks/{task_id}/start")
+async def start_diagnosis_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
+    asyncio.create_task(run_diagnosis_task(task_id))
+    return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/diagnosis-tasks/{task_id}/cancel")
+async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
+            task.status = "cancelled"
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "用户已取消"
+            await session.commit()
+        return {"task_id": task.id, "status": task.status}
+
+
+@app.get("/api/diagnosis-records")
+async def list_diagnosis_records() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.id.desc()))).scalars().all()
+        return {"records": [
+            {
+                "id": row.id,
+                "task_id": row.task_id,
+                "raw_revision": row.raw_revision,
+                "structure_revision": row.structure_revision,
+                "input_snapshot": json.loads(row.input_snapshot),
+                "diagnosis": json.loads(row.diagnosis_json),
+                "config_revision": row.config_revision,
+            }
+            for row in rows
+        ]}
 
 
 @app.post("/api/optimization-tasks/{task_id}/cancel")
