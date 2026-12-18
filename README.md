@@ -1,0 +1,41 @@
+# OffResume（离简AI）
+
+MVP 开发环境：MySQL 8.0 通过 Docker Compose 运行，前端与 FastAPI 在宿主机运行。应用不提供账户；同一实例的数据由所有可访问者共享。请仅在你控制的私有网络或已配置外部访问控制的环境开放服务。模型请求会直接发送至使用者配置的模型服务；本项目不接收或中转请求。
+
+## 启动 MySQL
+
+```sh
+docker compose up -d mysql
+```
+
+Compose 默认仅将 MySQL 绑定到回环地址 `127.0.0.1:3306`，并使用命名卷保留数据库数据。可通过环境变量覆盖数据库名、用户名、密码和宿主机端口。生产或多人可访问环境中请务必设置强密码与访问控制。
+
+## 启动 FastAPI
+
+```sh
+python -m venv .venv
+# Windows PowerShell: .venv\\Scripts\\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
+pip install -r backend/requirements.txt
+uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
+```
+
+`DATABASE_URL` 可覆盖默认的本机 MySQL 连接地址。FastAPI 默认只监听回环地址。
+
+## 启动 Vue 前端
+
+```sh
+npm ci
+npm run dev
+```
+
+Vite 在 `127.0.0.1:5173` 提供前端，并将 `/api` 请求代理到 `127.0.0.1:8000`。首次录入的规则解析完全在本地执行，不调用模型服务。
+
+## 检查
+
+```sh
+npm run build
+npm run test:e2e
+```
+
+浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。
