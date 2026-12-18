@@ -4,8 +4,8 @@ import { useResumeStore } from '../stores/resume'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
-import { createOptimizationTask, optimizationEventsUrl, startOptimizationTask } from '../domain/optimization-api'
-import type { OptimizationTask } from '../domain/optimization-api'
+import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, startOptimizationTask } from '../domain/optimization-api'
+import type { FullResumePreview, OptimizationTask } from '../domain/optimization-api'
 
 const store = useResumeStore()
 const draft = ref('')
@@ -26,6 +26,11 @@ const allowIdentityInfo = ref(false)
 const optimizationTask = ref<OptimizationTask | null>(null)
 const optimizationPreview = ref('')
 let optimizationSource: EventSource | null = null
+const polishOpen = ref(false)
+const polishPreview = ref<FullResumePreview | null>(null)
+const polishAllowIdentityInfo = ref(false)
+const polishTask = ref<OptimizationTask | null>(null)
+let polishSource: EventSource | null = null
 
 onMounted(async () => {
   await store.load()
@@ -90,6 +95,81 @@ function cancelOptimizationPreview() {
   selectedEntry.value = null
   optimizationTask.value = null
   optimizationSource?.close()
+}
+
+async function beginFullResumePolish() {
+  const resume = store.resume
+  const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
+  if (!resume || stale.value || store.saveStatus === 'unsaved' || !selectedConfig) {
+    store.error = '全文润色需要已保存、未过期的当前结构化简历和当前模型配置；请先保存并刷新后再发起。'
+    return
+  }
+  polishOpen.value = true
+  polishPreview.value = null
+  polishTask.value = null
+  polishAllowIdentityInfo.value = false
+  try {
+    polishPreview.value = await previewFullResumePolish({
+      raw_revision: resume.rawRevision ?? 1,
+      allow_identity_info: polishAllowIdentityInfo.value,
+      config_id: selectedConfig.id,
+    })
+  } catch (cause) {
+    polishOpen.value = false
+    store.error = cause instanceof Error ? cause.message : '无法生成全文润色发送预览。'
+  }
+}
+
+async function updateFullResumePolishPreview() {
+  const resume = store.resume
+  const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
+  if (!resume || !selectedConfig || !polishOpen.value) return
+  try {
+    polishPreview.value = await previewFullResumePolish({
+      raw_revision: resume.rawRevision ?? 1,
+      allow_identity_info: polishAllowIdentityInfo.value,
+      config_id: selectedConfig.id,
+    })
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '无法更新全文润色发送预览。'
+  }
+}
+
+async function confirmFullResumePolish() {
+  const resume = store.resume
+  const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
+  if (!resume || !selectedConfig || !polishPreview.value) return
+  try {
+    const confirmedConfig = await confirmResumeOutbound(selectedConfig.id)
+    modelConfigs.value = modelConfigs.value.map((config) => config.id === confirmedConfig.id ? confirmedConfig : config)
+    const task = await createFullResumePolishTask({
+      raw_revision: resume.rawRevision ?? 1,
+      allow_identity_info: polishAllowIdentityInfo.value,
+      config_id: selectedConfig.id,
+    })
+    polishTask.value = task
+    await startOptimizationTask(task.task_id)
+    polishSource?.close()
+    polishSource = new EventSource(optimizationEventsUrl(task.task_id))
+    polishSource.addEventListener('status', (event) => {
+      const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
+      polishTask.value = { ...polishTask.value!, ...status }
+      if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) polishSource?.close()
+    })
+    polishSource.onerror = () => {
+      polishTask.value = { ...polishTask.value!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' }
+      polishSource?.close()
+    }
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '无法创建全文润色任务。'
+  }
+}
+
+function cancelFullResumePolish() {
+  polishOpen.value = false
+  polishPreview.value = null
+  polishTask.value = null
+  polishSource?.close()
 }
 
 async function submit() {
@@ -189,6 +269,7 @@ watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resu
       <el-card shadow="never" class="!rounded-2xl !border-slate-200"><template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
         <form @submit.prevent="submit"><label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
           <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
+          <el-button v-if="hasResume && !stale && store.saveStatus !== 'unsaved'" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
         </form>
       </el-card>
       <section aria-labelledby="structured-resume-heading"><el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200"><template #header><div class="flex items-center justify-between gap-3"><div><h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2><p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p></div><span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span></div></template>
@@ -197,5 +278,6 @@ watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resu
     </section>
     <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
     <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><el-button v-if="!optimizationTask" @click="cancelOptimizationPreview">取消</el-button><el-button v-if="!optimizationTask" type="primary" @click="confirmOptimization">确认并发送</el-button><el-button v-else @click="optimizationOpen = false">关闭</el-button></template></el-dialog>
+    <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><el-button v-if="!polishTask" @click="cancelFullResumePolish">取消</el-button><el-button v-if="!polishTask && polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button><el-button v-if="polishTask" @click="cancelFullResumePolish">关闭</el-button></template></el-dialog>
   </main>
 </template>

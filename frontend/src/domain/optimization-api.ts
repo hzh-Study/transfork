@@ -9,6 +9,24 @@ export type OptimizationInput = {
   config_id: number
 }
 
+export type FullResumePolishInput = {
+  resume_id?: number
+  raw_revision: number
+  allow_identity_info: boolean
+  config_id: number
+}
+
+export type FullResumePreview = {
+  final_text: string
+  service: string
+  model: string
+  scope: string
+  unrecognized_segments: string[]
+  allow_identity_info: boolean
+  raw_revision: number
+  config_revision: number
+}
+
 export type OptimizationTask = {
   task_id: string
   status: string
@@ -31,6 +49,14 @@ async function json<T>(response: Response): Promise<T> {
 
 export async function createOptimizationTask(input: OptimizationInput): Promise<OptimizationTask> {
   return json(await fetch(`${apiBase}/optimization-tasks`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
+}
+
+export async function previewFullResumePolish(input: FullResumePolishInput): Promise<FullResumePreview> {
+  return json(await fetch(`${apiBase}/resume-polish-preview`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
+}
+
+export async function createFullResumePolishTask(input: FullResumePolishInput): Promise<OptimizationTask> {
+  return json(await fetch(`${apiBase}/resume-polish-tasks`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
 }
 
 export async function getOptimizationTask(taskId: string): Promise<OptimizationTask> {
