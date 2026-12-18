@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import uuid
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, String, Text, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -67,6 +71,45 @@ class ModelConfigInput(BaseModel):
     base_url: str = Field(min_length=1, max_length=2048)
     model_name: str = Field(min_length=1, max_length=256)
     api_key: str | None = Field(default=None, max_length=4096)
+
+
+class EntryOptimizationInput(BaseModel):
+    resume_id: int = 1
+    raw_revision: int
+    section_type: str
+    entry_index: int
+    entry_text: str = Field(min_length=1, max_length=50_000)
+    additional_request: str = Field(default="", max_length=10_000)
+    allow_identity_info: bool = False
+    config_id: int
+
+
+class OptimizationRecordRow(Base):
+    __tablename__ = "optimization_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    output_text: Mapped[str] = mapped_column(Text, nullable=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False)
+
+
+class GenerationTaskRow(Base):
+    __tablename__ = "generation_tasks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="created")
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    config_id: Mapped[int] = mapped_column(nullable=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    operation_params: Mapped[str] = mapped_column(Text, nullable=False)
+    output_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_category: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    record_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ResumeRow(Base):
@@ -218,6 +261,21 @@ def serialize(row: ResumeRow) -> dict[str, Any]:
 async def lifespan(_: FastAPI):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await connection.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS generation_tasks ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, task_type VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL, "
+            "raw_revision INT NOT NULL, config_id INT NOT NULL, config_revision INT NOT NULL, input_snapshot TEXT NOT NULL, "
+            "operation_params TEXT NOT NULL, output_text TEXT NULL, error_category VARCHAR(128) NULL, record_json TEXT NULL)"
+        )
+        await connection.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS optimization_records ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
+            "raw_revision INT NOT NULL, input_snapshot TEXT NOT NULL, output_text TEXT NOT NULL, config_revision INT NOT NULL)"
+        )
+        task_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks")
+        task_column_names = {row[0] for row in task_columns.fetchall()}
+        if "record_json" not in task_column_names:
+            await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN record_json TEXT NULL")
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS model_configs ("
             "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
@@ -422,8 +480,200 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
         return {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
 
 
+def filter_identity_info(text: str, allow_identity_info: bool) -> str:
+    if allow_identity_info:
+        return text
+    patterns = [r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)"]
+    filtered = text
+    for pattern in patterns:
+        filtered = re.sub(pattern, "[已过滤身份信息]", filtered)
+    return filtered
+
+
+def operation_snapshot(payload: EntryOptimizationInput) -> dict[str, Any]:
+    return {
+        "section_type": payload.section_type,
+        "entry_index": payload.entry_index,
+        "entry_text": filter_identity_info(payload.entry_text, payload.allow_identity_info),
+        "additional_request": payload.additional_request,
+        "allow_identity_info": payload.allow_identity_info,
+    }
+
+
+@app.post("/api/optimization-tasks")
+async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        config = await find_model_config(session, payload.config_id)
+        resume = await session.get(ResumeRow, payload.resume_id)
+        if config is None or not config.api_key_ciphertext:
+            raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+        if resume is None or resume.parse_status != "parsed" or resume.parsed_from_raw_revision != resume.raw_revision or resume.raw_revision != payload.raw_revision:
+            raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再发起优化。")
+        if config.consented_base_url != config.base_url:
+            raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+        parsed = json.loads(resume.parsed_json or "{}")
+        sections = parsed.get("sections") or []
+        section = next((item for item in sections if item.get("type") == payload.section_type), None)
+        entries = (section or {}).get("entries") or []
+        if payload.entry_index < 0 or payload.entry_index >= len(entries):
+            raise HTTPException(status_code=422, detail="经历条目不存在，请刷新后重试。")
+        server_entry = entries[payload.entry_index]
+        snapshot = {
+            "section_type": payload.section_type,
+            "entry_index": payload.entry_index,
+            "entry_text": filter_identity_info(server_entry, payload.allow_identity_info),
+            "additional_request": payload.additional_request,
+            "allow_identity_info": payload.allow_identity_info,
+        }
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="entry_optimization",
+            raw_revision=payload.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            operation_params=json.dumps({"section_type": payload.section_type, "entry_index": payload.entry_index, "additional_request": payload.additional_request}, ensure_ascii=False),
+        )
+        session.add(task)
+        await session.commit()
+        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision, "status": "created"}
+
+
+@app.get("/api/optimization-tasks/{task_id}")
+async def get_optimization_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        return {"task_id": task.id, "status": task.status, "output": task.output_text if task.status == "succeeded" else None, "error_category": task.error_category, "record": json.loads(task.record_json) if task.record_json else None}
+
+
+@app.get("/api/optimization-tasks/{task_id}/events")
+async def stream_optimization_task(task_id: str) -> StreamingResponse:
+    async def events():
+        for _ in range(120):
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task is None:
+                    yield "event: error\ndata: {\"category\":\"任务不存在\"}\n\n"
+                    return
+                payload = {"task_id": task.id, "status": task.status, "output": task.output_text, "error_category": task.error_category}
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
+                    return
+            await asyncio.sleep(0.25)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status == "running":
+                task.status = "timeout"
+                task.output_text = None
+                task.error_category = "生成任务超时"
+                await session.commit()
+        yield "event: status\ndata: {\"status\":\"timeout\",\"error_category\":\"生成任务超时\"}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def run_optimization_task(task_id: str) -> None:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None or task.status != "created":
+            return
+        task.status = "running"
+        await session.commit()
+        config = await session.get(ModelConfigRow, task.config_id)
+        if config is None:
+            task.status = "failed"
+            task.error_category = "模型配置已删除"
+            await session.commit()
+            return
+        base_url = config.base_url
+        model_name = config.model_name
+        config_revision = config.config_revision
+        try:
+            api_key = decrypt_api_key(config.api_key_ciphertext)
+        except RuntimeError:
+            task.status = "failed"
+            task.error_category = "模型凭据不可用"
+            await session.commit()
+            return
+        snapshot = json.loads(task.input_snapshot)
+        request_body = {"model": model_name, "messages": [{"role": "system", "content": "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"}, {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)}], "stream": False}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body)
+        if response.is_error:
+            category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task and task.status not in {"cancelled", "succeeded"}:
+                    task.status = "failed"
+                    task.error_category = category
+                    task.output_text = None
+                    await session.commit()
+            return
+        data = response.json()
+        choices = data.get("choices") or []
+        content = ((choices[0].get("message") or {}).get("content") if choices else None)
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("模型响应没有完整内容")
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            config = await session.get(ModelConfigRow, task.config_id) if task else None
+            if task is None or task.status in {"cancelled", "succeeded"}:
+                return
+            if config is None or config.config_revision != task.config_revision:
+                task.status = "failed"
+                task.error_category = "模型配置已变更，请重新发起任务"
+                task.output_text = None
+            else:
+                record_id = uuid.uuid4().hex
+                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type="entry_optimization", raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision)
+                session.add(record)
+                task.output_text = content
+                task.status = "succeeded"
+                task.record_json = json.dumps({"id": record_id, "type": "entry_optimization", "input_snapshot": snapshot, "output": content, "raw_revision": task.raw_revision, "config_revision": task.config_revision}, ensure_ascii=False)
+            await session.commit()
+    except (httpx.HTTPError, ValueError):
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded"}:
+                task.status = "failed"
+                task.error_category = "模型服务未返回完整结果"
+                task.output_text = None
+                await session.commit()
+
+
+@app.post("/api/optimization-tasks/{task_id}/start")
+async def start_optimization_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
+    asyncio.create_task(run_optimization_task(task_id))
+    return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/optimization-tasks/{task_id}/cancel")
+async def cancel_optimization_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
+            task.status = "cancelled"
+            task.output_text = None
+            task.error_category = "用户已取消"
+            await session.commit()
+        return {"task_id": task.id, "status": task.status}
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
+
     return {"status": "ok"}
 
 
