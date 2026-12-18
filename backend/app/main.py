@@ -537,7 +537,7 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         )
         session.add(task)
         await session.commit()
-        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision}
+        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision, "status": "created"}
 
 
 @app.get("/api/optimization-tasks/{task_id}")
@@ -651,6 +651,8 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
     asyncio.create_task(run_optimization_task(task_id))
     return {"task_id": task_id, "status": "running"}
 

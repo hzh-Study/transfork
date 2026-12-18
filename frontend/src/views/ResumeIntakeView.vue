@@ -2,7 +2,7 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useResumeStore } from '../stores/resume'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
-import { listModelConfigs } from '../domain/model-config-api'
+import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
 import { createOptimizationTask, optimizationEventsUrl, startOptimizationTask } from '../domain/optimization-api'
 import type { OptimizationTask } from '../domain/optimization-api'
@@ -56,6 +56,8 @@ async function confirmOptimization() {
   const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
   if (!selectedConfig) return
   try {
+    const confirmedConfig = await confirmResumeOutbound(selectedConfig.id)
+    modelConfigs.value = modelConfigs.value.map((config) => config.id === confirmedConfig.id ? confirmedConfig : config)
     const task = await createOptimizationTask({
       raw_revision: store.resume.rawRevision ?? 1,
       section_type: selectedEntry.value.sectionType,
