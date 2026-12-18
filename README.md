@@ -10,6 +10,16 @@ docker compose up -d mysql
 
 Compose 默认仅将 MySQL 绑定到回环地址 `127.0.0.1:3306`，并使用命名卷保留数据库数据。可通过环境变量覆盖数据库名、用户名、密码和宿主机端口。生产或多人可访问环境中请务必设置强密码与访问控制。
 
+## 准备本地加密密钥
+
+API Key 使用 Fernet 对称加密后保存在 MySQL；加密密钥不存入数据库或数据库备份。首次运行前生成并单独保存在部署环境中：
+
+```sh
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+将生成的密钥安全地保存为部署环境变量 `OFFRESUME_ENCRYPTION_KEY`，并把它纳入用户控制的部署恢复材料，但不要放进数据库备份或提交到代码库。恢复数据库时先恢复此变量，再启动应用；密钥丢失后，已保存的 API Key 无法解密，需要重新配置。
+
 ## 启动 FastAPI
 
 ```sh
@@ -17,6 +27,8 @@ python -m venv .venv
 # Windows PowerShell: .venv\\Scripts\\Activate.ps1
 # macOS/Linux: source .venv/bin/activate
 pip install -r backend/requirements.txt
+# PowerShell: $env:OFFRESUME_ENCRYPTION_KEY = '<之前生成并安全保存的密钥>'
+# macOS/Linux: export OFFRESUME_ENCRYPTION_KEY='<之前生成并安全保存的密钥>'
 uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
 ```
 

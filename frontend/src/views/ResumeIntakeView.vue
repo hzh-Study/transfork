@@ -2,6 +2,8 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useResumeStore } from '../stores/resume'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
+import { listModelConfigs } from '../domain/model-config-api'
+import type { ModelConfig } from '../domain/model-config-api'
 
 const store = useResumeStore()
 const draft = ref('')
@@ -12,12 +14,14 @@ const replacingImport = ref(false)
 const draftIsUnpersisted = ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 const hasResume = computed(() => Boolean(store.resume))
+const modelConfigs = ref<ModelConfig[]>([])
 const sourceChanged = computed(() => Boolean(store.resume && draft.value !== store.resume.rawText))
 const stale = computed(() => Boolean(store.isStale || sourceChanged.value))
 
 onMounted(async () => {
   await store.load()
   draft.value = store.resume?.rawText ?? ''
+  modelConfigs.value = await listModelConfigs().catch(() => [])
 })
 
 onBeforeUnmount(() => clearTimeout(saveTimer))

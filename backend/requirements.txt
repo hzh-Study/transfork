@@ -4,3 +4,5 @@ sqlalchemy[asyncio]==2.0.40
 aiomysql==0.2.0
 openai==1.76.0
 pydantic-settings==2.9.1
+cryptography==44.0.2
+httpx==0.28.1
