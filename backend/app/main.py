@@ -5,9 +5,11 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import String, Text, select
+from sqlalchemy import Boolean, String, Text, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -19,8 +21,52 @@ engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
 
 
+def encryption_fernet() -> Fernet:
+    material = os.getenv("OFFRESUME_ENCRYPTION_KEY")
+    if not material:
+        raise RuntimeError(
+            "OFFRESUME_ENCRYPTION_KEY is required to decrypt model credentials; "
+            "create one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
+        )
+    try:
+        return Fernet(material.encode("ascii"))
+    except (ValueError, UnicodeError) as error:
+        raise RuntimeError("OFFRESUME_ENCRYPTION_KEY is invalid; regenerate or restore the deployment key material.") from error
+
+
+def encrypt_api_key(api_key: str) -> str:
+    return encryption_fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
+
+
+def decrypt_api_key(ciphertext: str) -> str:
+    try:
+        return encryption_fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeError) as error:
+        raise RuntimeError("Stored model credential cannot be decrypted; restore the original local encryption key or replace the API Key.") from error
+
+
 class Base(DeclarativeBase):
     pass
+
+
+class ModelConfigRow(Base):
+    __tablename__ = "model_configs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    base_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False, default=1)
+    consented_base_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+
+
+class ModelConfigInput(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    base_url: str = Field(min_length=1, max_length=2048)
+    model_name: str = Field(min_length=1, max_length=256)
+    api_key: str | None = Field(default=None, max_length=4096)
 
 
 class ResumeRow(Base):
@@ -172,22 +218,42 @@ def serialize(row: ResumeRow) -> dict[str, Any]:
 async def lifespan(_: FastAPI):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-        columns = await connection.exec_driver_sql("SHOW COLUMNS FROM current_resume")
-        existing_columns = {row[0] for row in columns.fetchall()}
+        await connection.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS model_configs ("
+            "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+            "name VARCHAR(160) NOT NULL UNIQUE, "
+            "base_url VARCHAR(2048) NOT NULL, "
+            "api_key_ciphertext TEXT NOT NULL, "
+            "model_name VARCHAR(256) NOT NULL, "
+            "is_selected BOOLEAN NOT NULL DEFAULT FALSE, "
+            "config_revision INT NOT NULL DEFAULT 1, "
+            "consented_base_url VARCHAR(2048) NULL)"
+        )
+        model_config_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM model_configs")
+        model_config_column_names = {row[0] for row in model_config_columns.fetchall()}
+        if "consented_base_url" not in model_config_column_names:
+            await connection.exec_driver_sql("ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL")
+        table_check = await connection.exec_driver_sql("SHOW TABLES LIKE 'current_resume'")
+        if table_check.first() is not None:
+            columns = await connection.exec_driver_sql("SHOW COLUMNS FROM current_resume")
+            existing_columns = {row[0] for row in columns.fetchall()}
+        else:
+            existing_columns = set()
         defaults = {"raw_revision": 1, "structure_revision": 0, "parsed_from_raw_revision": 0}
         for name, default in defaults.items():
             if name not in existing_columns:
                 await connection.exec_driver_sql(
                     f"ALTER TABLE current_resume ADD COLUMN {name} INT NOT NULL DEFAULT {default}"
                 )
-        await connection.exec_driver_sql(
-            "UPDATE current_resume SET parsed_from_raw_revision = raw_revision "
-            "WHERE parse_status = 'parsed' AND parsed_json IS NOT NULL"
-        )
-        await connection.exec_driver_sql(
-            "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
-            "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
-        )
+        if existing_columns:
+            await connection.exec_driver_sql(
+                "UPDATE current_resume SET parsed_from_raw_revision = raw_revision "
+                "WHERE parse_status = 'parsed' AND parsed_json IS NOT NULL"
+            )
+            await connection.exec_driver_sql(
+                "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
+                "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
+            )
     yield
     await engine.dispose()
 
@@ -198,6 +264,162 @@ app = FastAPI(title="OffResume API", lifespan=lifespan)
 async def current_row(session: AsyncSession) -> ResumeRow | None:
     result = await session.execute(select(ResumeRow).where(ResumeRow.id == 1))
     return result.scalar_one_or_none()
+
+
+def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "base_url": row.base_url,
+        "model_name": row.model_name,
+        "api_key_masked": "••••••••" if row.api_key_ciphertext else "",
+        "has_api_key": bool(row.api_key_ciphertext),
+        "is_selected": row.is_selected,
+        "config_revision": row.config_revision,
+    }
+
+
+async def find_model_config(session: AsyncSession, config_id: int) -> ModelConfigRow | None:
+    return await session.get(ModelConfigRow, config_id)
+
+
+@app.get("/api/model-configs")
+async def list_model_configs() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(ModelConfigRow).order_by(ModelConfigRow.id))).scalars().all()
+        return {"configs": [model_config_response(row) for row in rows]}
+
+
+@app.post("/api/model-configs")
+async def create_model_config(payload: ModelConfigInput) -> dict[str, Any]:
+    if not payload.api_key:
+        raise HTTPException(status_code=422, detail="请输入 API Key。")
+    try:
+        ciphertext = encrypt_api_key(payload.api_key)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    async with SessionFactory() as session:
+        existing = await session.execute(select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip()))
+        if existing.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="该配置名称已存在。")
+        row = ModelConfigRow(name=payload.name.strip(), base_url=payload.base_url.strip().rstrip("/"), model_name=payload.model_name.strip(), api_key_ciphertext=ciphertext, is_selected=False)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"config": model_config_response(row)}
+
+
+@app.put("/api/model-configs/{config_id}")
+async def update_model_config(config_id: int, payload: ModelConfigInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        duplicate = await session.execute(select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip(), ModelConfigRow.id != config_id))
+        if duplicate.scalar_one_or_none():
+            raise HTTPException(status_code=409, detail="该配置名称已存在。")
+        row.name = payload.name.strip()
+        new_base_url = payload.base_url.strip().rstrip("/")
+        if row.base_url != new_base_url:
+            row.consented_base_url = None
+        row.base_url = new_base_url
+        row.model_name = payload.model_name.strip()
+        if payload.api_key:
+            try:
+                row.api_key_ciphertext = encrypt_api_key(payload.api_key)
+            except RuntimeError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+            row.config_revision += 1
+        await session.commit()
+        await session.refresh(row)
+        return {"config": model_config_response(row)}
+
+
+@app.delete("/api/model-configs/{config_id}/api-key")
+async def clear_model_config_api_key(config_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        row.api_key_ciphertext = ""
+        row.consented_base_url = None
+        row.config_revision += 1
+        await session.commit()
+        return {"config": model_config_response(row)}
+
+
+@app.post("/api/model-configs/{config_id}/select")
+async def select_model_config(config_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        result = await session.execute(select(ModelConfigRow))
+        for other in result.scalars().all():
+            other.is_selected = other.id == config_id
+        await session.commit()
+        await session.refresh(row)
+        return {"config": model_config_response(row)}
+
+
+@app.delete("/api/model-configs/{config_id}")
+async def delete_model_config(config_id: int) -> dict[str, bool]:
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        was_selected = row.is_selected
+        await session.delete(row)
+        await session.flush()
+        if was_selected:
+            result = await session.execute(select(ModelConfigRow).order_by(ModelConfigRow.id).limit(1))
+            next_config = result.scalar_one_or_none()
+            if next_config is not None:
+                next_config.is_selected = True
+        await session.commit()
+        return {"deleted": True}
+
+
+@app.post("/api/model-configs/{config_id}/confirm-resume-outbound")
+async def confirm_resume_outbound(config_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        row.consented_base_url = row.base_url
+        await session.commit()
+        await session.refresh(row)
+        return {"config": model_config_response(row)}
+
+
+@app.post("/api/model-configs/{config_id}/test-connection")
+async def test_model_config_connection(config_id: int) -> dict[str, Any]:
+
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到该模型配置。")
+        base_url = row.base_url
+        model_name = row.model_name
+        try:
+            api_key = decrypt_api_key(row.api_key_ciphertext)
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+    request_body = {"model": model_name, "messages": [{"role": "user", "content": "Reply with exactly OK."}], "max_tokens": 4, "stream": False}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body)
+        if response.is_error:
+            category = "认证失败" if response.status_code in {401, 403} else "服务暂不可用"
+            return {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
+        data = response.json()
+        if not data.get("choices"):
+            return {"success": False, "category": "接口响应格式不正确", "technical_detail": "未收到模型候选结果。"}
+        return {"success": True, "category": "连接成功", "technical_detail": None}
+    except httpx.TimeoutException:
+        return {"success": False, "category": "连接超时", "technical_detail": "请求超过 15 秒。"}
+    except (httpx.HTTPError, ValueError):
+        return {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
 
 
 @app.get("/api/health")
