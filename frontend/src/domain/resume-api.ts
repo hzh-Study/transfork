@@ -29,3 +29,63 @@ export async function retryParseResume(): Promise<StructuredResume> {
   const value = (await response.json()) as { resume: StructuredResume }
   return value.resume
 }
+
+export async function saveStructuredResume(resume: StructuredResume): Promise<StructuredResume> {
+  const response = await fetch(`${apiBase}/resume/current/structured`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sections: resume.sections,
+      raw_revision: resume.rawRevision ?? 1,
+      structure_revision: resume.structureRevision ?? 0,
+    }),
+  })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(body.detail ?? '结构化简历保存失败。')
+  }
+  const value = (await response.json()) as { resume: StructuredResume }
+  return value.resume
+}
+
+export async function saveRawResumeText(rawText: string): Promise<StructuredResume> {
+  const response = await fetch(`${apiBase}/resume/current/source`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw_text: rawText }),
+  })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(body.detail ?? '原始简历文本保存失败。')
+  }
+  const value = (await response.json()) as { resume: StructuredResume }
+  return value.resume
+}
+
+export async function previewResumeParse(rawText: string, rawRevision: number, structureRevision: number): Promise<StructuredResume> {
+  const response = await fetch(`${apiBase}/resume/current/parse-preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw_text: rawText, raw_revision: rawRevision, structure_revision: structureRevision, staged_import: rawRevision === 0 }),
+  })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(body.detail ?? '重新解析失败，当前简历未更改。')
+  }
+  const value = (await response.json()) as { resume: StructuredResume }
+  return value.resume
+}
+
+export async function replaceResume(rawText: string, rawRevision: number, structureRevision: number): Promise<StructuredResume> {
+  const response = await fetch(`${apiBase}/resume/current/replace`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw_text: rawText, raw_revision: rawRevision, structure_revision: structureRevision }),
+  })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(body.detail ?? '简历替换失败，当前简历未更改。')
+  }
+  const value = (await response.json()) as { resume: StructuredResume }
+  return value.resume
+}

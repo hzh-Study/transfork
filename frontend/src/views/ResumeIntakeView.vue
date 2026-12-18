@@ -1,23 +1,74 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useResumeStore } from '../stores/resume'
+import type { ResumeSection, StructuredResume } from '../domain/resume'
 
 const store = useResumeStore()
 const draft = ref('')
 const markdownInput = ref<HTMLInputElement>()
+const preview = ref<StructuredResume | null>(null)
+const previewOpen = ref(false)
+const replacingImport = ref(false)
+const draftIsUnpersisted = ref(false)
+let saveTimer: ReturnType<typeof setTimeout> | undefined
 const hasResume = computed(() => Boolean(store.resume))
+const sourceChanged = computed(() => Boolean(store.resume && draft.value !== store.resume.rawText))
+const stale = computed(() => Boolean(store.isStale || sourceChanged.value))
 
 onMounted(async () => {
   await store.load()
   draft.value = store.resume?.rawText ?? ''
 })
 
+onBeforeUnmount(() => clearTimeout(saveTimer))
+
 async function submit() {
   if (!draft.value.trim()) return
+  if (!hasResume.value) {
+    try {
+      await store.save(draft.value)
+      draftIsUnpersisted.value = false
+    } catch {
+      // The source text remains in the editor and the error is shown below it.
+    }
+    return
+  }
+  await prepareReparse()
+}
+
+async function retry() {
   try {
-    await store.save(draft.value)
+    await store.retry()
   } catch {
-    // Error is presented from the store while keeping the original text in the editor.
+    // Keep the raw resume text visible and allow another retry.
+  }
+}
+
+async function prepareReparse() {
+  try {
+    preview.value = await store.previewReparse(draft.value)
+    previewOpen.value = true
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '重新解析失败，当前简历未更改。'
+  }
+}
+
+function cancelPreview() {
+  previewOpen.value = false
+  preview.value = null
+  if (replacingImport.value) draft.value = store.resume?.rawText ?? ''
+  replacingImport.value = false
+}
+
+async function confirmReparse() {
+  try {
+    await store.confirmReparse(draft.value, replacingImport.value)
+    previewOpen.value = false
+    preview.value = null
+    replacingImport.value = false
+    draftIsUnpersisted.value = false
+  } catch {
+    // Keep the old structured content and the edited source visible for correction.
   }
 }
 
@@ -29,17 +80,101 @@ async function importMarkdown(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  draft.value = await file.text()
+  if (hasResume.value && !window.confirm('导入新简历将替换当前简历。新内容解析成功并确认后才会替换，取消或失败时保留当前简历。是否继续？')) {
+    input.value = ''
+    return
+  }
+  const incomingText = await file.text()
+  store.error = ''
+  if (hasResume.value) {
+    draft.value = incomingText
+    replacingImport.value = true
+    try {
+      preview.value = await store.previewReparse(incomingText, true)
+      replacingImport.value = true
+      draft.value = store.resume?.rawText ?? incomingText
+      previewOpen.value = true
+    } catch (cause) {
+      store.error = cause instanceof Error ? cause.message : '新简历解析失败，当前简历未更改。'
+      draft.value = store.resume?.rawText ?? ''
+      replacingImport.value = false
+    }
+  } else {
+    draft.value = incomingText
+    draftIsUnpersisted.value = true
+  }
   input.value = ''
 }
 
-async function retry() {
+function updateSection(sectionIndex: number, value: string) {
+  if (!store.resume || stale.value) return
+  const sections = structuredClone(store.resume.sections)
+  const section = sections[sectionIndex]
+  if (!section) return
+  section.entries = value.split(/\n\s*\n/).filter((entry) => entry.trim())
+  store.resume.sections = sections
+  queueStructuredSave(sections)
+}
+
+function updateEntry(sectionIndex: number, entryIndex: number, value: string) {
+  if (!store.resume || stale.value) return
+  const section = store.resume.sections[sectionIndex]
+  if (!section) return
+  section.entries[entryIndex] = value
+  queueStructuredSave(store.resume.sections)
+}
+
+function addEntry(sectionIndex: number) {
+  if (!store.resume || stale.value) return
+  const sections = structuredClone(store.resume.sections)
+  const section = sections[sectionIndex]
+  if (!section) return
+  section.entries.push('')
+  store.resume.sections = sections
+  queueStructuredSave(sections)
+}
+
+function deleteEntry(sectionIndex: number, entryIndex: number) {
+  if (!store.resume || stale.value) return
+  const sections = structuredClone(store.resume.sections)
+  const section = sections[sectionIndex]
+  if (!section) return
+  section.entries.splice(entryIndex, 1)
+  store.resume.sections = sections
+  queueStructuredSave(sections)
+}
+
+function queueStructuredSave(sections: ResumeSection[]) {
+  clearTimeout(saveTimer)
+  draftIsUnpersisted.value = true
+  store.saveStatus = 'saving'
+  saveTimer = setTimeout(async () => {
+    try {
+      const draftText = JSON.stringify(sections)
+      await store.saveSections(sections)
+      if (store.resume && JSON.stringify(store.resume.sections) !== draftText) {
+        store.resume.sections.splice(0, store.resume.sections.length, ...sections)
+      }
+      draftIsUnpersisted.value = store.saveStatus === 'unsaved'
+    } catch {
+      draftIsUnpersisted.value = true
+    }
+  }, 250)
+}
+
+async function copyUnsavedDraft() {
+  const content = store.resume?.sections.map((section) => `## ${section.title}\n${section.entries.join('\n\n')}`).join('\n\n') ?? draft.value
   try {
-    await store.retry()
+    await navigator.clipboard.writeText(`【未保存草稿】\n${content}`)
+    store.error = '已复制未保存草稿；该内容尚未保存到当前简历。'
   } catch {
-    // Error is presented from the store while keeping the original text in the editor.
+    store.error = '无法访问剪贴板。未保存草稿仍保留在页面中。'
   }
 }
+
+watch(draft, (value) => {
+  if (store.resume) store.isStale = value !== store.resume.rawText
+})
 </script>
 
 <template>
@@ -74,18 +209,25 @@ async function retry() {
             placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发"
             aria-label="原始简历文本"
           />
-          <input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" />
+          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。
+          </p>
           <div class="mt-5 flex flex-wrap gap-3">
             <el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">
-              {{ hasResume ? '保存并重新解析' : '保存并解析' }}
+              {{ hasResume ? '预览并重新解析' : '保存并解析' }}
             </el-button>
             <el-button @click="openMarkdownImport">导入 Markdown</el-button>
           </div>
+          <input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" />
           <p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
             {{ store.error }}
           </p>
           <div v-if="store.parseFailed && hasResume" class="mt-4">
             <el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button>
+          </div>
+          <div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">
+            编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。
+            <div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div>
           </div>
         </form>
       </el-card>
@@ -93,9 +235,12 @@ async function retry() {
       <section aria-labelledby="structured-resume-heading">
         <el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200">
           <template #header>
-            <div>
-              <h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2>
-              <p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p>
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2>
+                <p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p>
+              </div>
+              <span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span>
             </div>
           </template>
           <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div>
@@ -103,15 +248,36 @@ async function retry() {
             尚未保存简历。录入非空内容后即可查看解析结果。
           </div>
           <div v-else class="space-y-6">
-            <section v-for="section in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4">
+            <section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4">
               <h3 class="font-semibold text-slate-900">{{ section.title }}</h3>
-              <ol v-if="section.type === 'work_experience' || section.type === 'project_experience'" class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700">
-                <li v-for="(entry, index) in section.entries" :key="index" class="whitespace-pre-wrap">{{ entry }}</li>
-              </ol>
-              <div v-else-if="section.entries.length" class="mt-3 space-y-2 text-sm leading-6 text-slate-700">
-                <p v-for="(entry, index) in section.entries" :key="index" class="whitespace-pre-wrap">{{ entry }}</p>
-              </div>
-              <p v-else class="mt-3 text-sm text-slate-400">暂无条目</p>
+              <template v-if="section.type === 'work_experience' || section.type === 'project_experience'">
+                <ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700">
+                  <li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap">
+                    <el-input
+                      v-if="!stale"
+                      :model-value="entry"
+                      type="textarea"
+                      :rows="Math.min(6, Math.max(2, entry.split('\n').length))"
+                      :aria-label="`${section.title}条目 ${entryIndex + 1}`"
+                      @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)"
+                    />
+                    <span v-else>{{ entry }}</span>
+                    <el-button v-if="!stale" size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button>
+                  </li>
+                </ol>
+                <el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button>
+              </template>
+              <template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'">
+                <el-input
+                  v-if="!stale"
+                  :model-value="section.entries.join('\n\n')"
+                  type="textarea"
+                  :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))"
+                  :aria-label="`${section.title}内容`"
+                  @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)"
+                />
+                <p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p>
+              </template>
             </section>
             <section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading">
               <h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3>
@@ -125,5 +291,23 @@ async function retry() {
         </el-card>
       </section>
     </section>
+
+    <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false">
+      <p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p>
+      <div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4">
+        <section v-for="section in preview.sections" :key="`${section.order}-${section.type}`">
+          <h3 class="font-semibold">{{ section.title }}</h3>
+          <p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p>
+        </section>
+        <section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`">
+          <h3 class="font-semibold">未识别内容</h3>
+          <p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p>
+        </section>
+      </div>
+      <template #footer>
+        <el-button @click="cancelPreview">取消</el-button>
+        <el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button>
+      </template>
+    </el-dialog>
   </main>
 </template>

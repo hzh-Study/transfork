@@ -31,10 +31,22 @@ class ResumeRow(Base):
     parsed_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_parsed")
     parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_revision: Mapped[int] = mapped_column(default=1, nullable=False)
+    structure_revision: Mapped[int] = mapped_column(default=1, nullable=False)
+    parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
 
 
 class RawResumeInput(BaseModel):
     raw_text: str = Field(max_length=100_000)
+    raw_revision: int | None = None
+    structure_revision: int | None = None
+    staged_import: bool = False
+
+
+class StructuredResumeInput(BaseModel):
+    sections: list[dict[str, Any]]
+    raw_revision: int
+    structure_revision: int
 
 
 def normalize_heading(line: str) -> str | None:
@@ -132,8 +144,6 @@ def parse_resume(raw_text: str) -> dict[str, Any]:
     flush_unrecognized()
     for section in sections:
         section["entries"] = split_entries(section["type"], section["entries"])
-    if sections and unrecognized:
-        unrecognized = [fragment for value in unrecognized if (fragment := '\n'.join(line for line in value.split('\n') if not line.lstrip().startswith('#')).strip())]
     for section_type, title in LABELS.items():
         if section_type not in seen_section_types:
             sections.append({"type": section_type, "title": title, "order": len(sections), "entries": []})
@@ -151,6 +161,10 @@ def serialize(row: ResumeRow) -> dict[str, Any]:
         "rawText": row.raw_text,
         "parseStatus": row.parse_status,
         "parseError": row.parse_error,
+        "rawRevision": row.raw_revision,
+        "structureRevision": row.structure_revision,
+        "parsedFromRawRevision": row.parsed_from_raw_revision,
+        "isStale": row.parsed_from_raw_revision != row.raw_revision,
     }
 
 
@@ -158,6 +172,22 @@ def serialize(row: ResumeRow) -> dict[str, Any]:
 async def lifespan(_: FastAPI):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        columns = await connection.exec_driver_sql("SHOW COLUMNS FROM current_resume")
+        existing_columns = {row[0] for row in columns.fetchall()}
+        defaults = {"raw_revision": 1, "structure_revision": 0, "parsed_from_raw_revision": 0}
+        for name, default in defaults.items():
+            if name not in existing_columns:
+                await connection.exec_driver_sql(
+                    f"ALTER TABLE current_resume ADD COLUMN {name} INT NOT NULL DEFAULT {default}"
+                )
+        await connection.exec_driver_sql(
+            "UPDATE current_resume SET parsed_from_raw_revision = raw_revision "
+            "WHERE parse_status = 'parsed' AND parsed_json IS NOT NULL"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
+            "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
+        )
     yield
     await engine.dispose()
 
@@ -187,36 +217,116 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
     if not payload.raw_text.strip():
         raise HTTPException(status_code=422, detail="简历内容不能为空")
 
+    parsed = None
+    parse_error = None
+    try:
+        parsed = parse_resume(payload.raw_text)
+    except ValueError as error:
+        parse_error = str(error)
+    except Exception:
+        parse_error = "本地解析失败，原始简历文本已保存；请修改后重试。"
+
     async with SessionFactory() as session:
         row = await current_row(session)
         if row is None:
-            row = ResumeRow(id=1, raw_text=payload.raw_text, parsed_json=None, parse_status="parse_failed")
+            row = ResumeRow(id=1, raw_text=payload.raw_text, parsed_json=None, parse_status="parse_failed", raw_revision=1, structure_revision=0, parsed_from_raw_revision=0)
             session.add(row)
         else:
+            row.raw_revision += 1
             row.raw_text = payload.raw_text
-            row.parsed_json = None
+        if parsed is None:
             row.parse_status = "parse_failed"
+            row.parse_error = parse_error
+        else:
+            row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+            row.parse_status = "parsed"
             row.parse_error = None
+            row.structure_revision += 1
+            row.parsed_from_raw_revision = row.raw_revision
         await session.commit()
         await session.refresh(row)
+        return {"resume": serialize(row)}
 
-        try:
-            parsed = parse_resume(payload.raw_text)
-        except ValueError as error:
-            row.parse_status = "parse_failed"
-            row.parse_error = str(error)
-            await session.commit()
-            return {"resume": serialize(row)}
-        except Exception:
-            row.parse_status = "parse_failed"
-            row.parse_error = "本地解析失败，原始简历文本已保存；请修改后重试。"
-            await session.commit()
-            return {"resume": serialize(row)}
 
-        row.parsed_json = json.dumps(parsed, ensure_ascii=False)
-        row.parse_status = "parsed"
-        row.parse_error = None
+@app.put("/api/resume/current/source")
+async def save_source_text(payload: RawResumeInput) -> dict[str, Any]:
+    if not payload.raw_text.strip():
+        raise HTTPException(status_code=422, detail="简历内容不能为空")
+    async with SessionFactory() as session:
+        row = await current_row(session)
+        if row is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+        if row.raw_text != payload.raw_text:
+            row.raw_text = payload.raw_text
+            row.raw_revision += 1
+            row.parse_status = "not_parsed"
+            row.parse_error = None
         await session.commit()
+        return {"resume": serialize(row)}
+
+
+@app.put("/api/resume/current/structured")
+async def save_structured_resume(payload: StructuredResumeInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await current_row(session)
+        if row is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+        if row.raw_revision != payload.raw_revision or row.structure_revision != payload.structure_revision:
+            raise HTTPException(status_code=409, detail="简历内容已在其他位置修改，请刷新后重试。")
+        if row.parsed_from_raw_revision != row.raw_revision:
+            raise HTTPException(status_code=409, detail="原始简历文本已修改，过期结构化内容不可编辑。")
+        parsed = json.loads(row.parsed_json or "{}")
+        parsed["sections"] = payload.sections
+        row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+        row.structure_revision += 1
+        await session.commit()
+        return {"resume": serialize(row)}
+
+
+@app.post("/api/resume/current/parse-preview")
+async def preview_parse_resume(payload: RawResumeInput) -> dict[str, Any]:
+    try:
+        preview = parse_resume(payload.raw_text)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if payload.staged_import:
+        return {"resume": preview}
+    async with SessionFactory() as session:
+        row = await current_row(session)
+        if row is None or row.raw_revision != payload.raw_revision:
+            raise HTTPException(status_code=409, detail="原始简历已更改，请重新预览。")
+        if row.structure_revision != payload.structure_revision:
+            raise HTTPException(status_code=409, detail="结构化简历已更改，请重新预览。")
+        preview.update({"rawRevision": row.raw_revision, "structureRevision": row.structure_revision})
+        preview["isStale"] = row.parsed_from_raw_revision != row.raw_revision
+    return {"resume": preview}
+
+
+@app.put("/api/resume/current/replace")
+async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
+    if not payload.raw_text.strip():
+        raise HTTPException(status_code=422, detail="简历内容不能为空")
+    try:
+        parsed = parse_resume(payload.raw_text)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="解析失败，当前简历未更改。") from error
+    async with SessionFactory() as session:
+        row = await current_row(session)
+        if row is None:
+            row = ResumeRow(id=1, raw_text=payload.raw_text, parsed_json=json.dumps(parsed, ensure_ascii=False), parse_status="parsed", raw_revision=1, structure_revision=1, parsed_from_raw_revision=1)
+            session.add(row)
+        else:
+            if payload.raw_revision != row.raw_revision or payload.structure_revision != row.structure_revision:
+                raise HTTPException(status_code=409, detail="简历内容已变化，请重新预览后确认替换。")
+            row.raw_revision += 1
+            row.structure_revision += 1
+            row.raw_text = payload.raw_text
+            row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+            row.parse_status = "parsed"
+            row.parse_error = None
+            row.parsed_from_raw_revision = row.raw_revision
+        await session.commit()
+        await session.refresh(row)
         return {"resume": serialize(row)}
 
 
@@ -239,6 +349,8 @@ async def retry_parse_current_resume() -> dict[str, Any]:
             await session.commit()
             return {"resume": serialize(row)}
         row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+        row.structure_revision += 1
+        row.parsed_from_raw_revision = row.raw_revision
         row.parse_status = "parsed"
         row.parse_error = None
         await session.commit()
