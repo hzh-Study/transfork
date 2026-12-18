@@ -4,6 +4,8 @@ import { useResumeStore } from '../stores/resume'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
+import { createOptimizationTask, optimizationEventsUrl, startOptimizationTask } from '../domain/optimization-api'
+import type { OptimizationTask } from '../domain/optimization-api'
 
 const store = useResumeStore()
 const draft = ref('')
@@ -17,6 +19,13 @@ const hasResume = computed(() => Boolean(store.resume))
 const modelConfigs = ref<ModelConfig[]>([])
 const sourceChanged = computed(() => Boolean(store.resume && draft.value !== store.resume.rawText))
 const stale = computed(() => Boolean(store.isStale || sourceChanged.value))
+const optimizationOpen = ref(false)
+const selectedEntry = ref<{ sectionIndex: number; entryIndex: number; sectionType: string; text: string } | null>(null)
+const additionalRequest = ref('')
+const allowIdentityInfo = ref(false)
+const optimizationTask = ref<OptimizationTask | null>(null)
+const optimizationPreview = ref('')
+let optimizationSource: EventSource | null = null
 
 onMounted(async () => {
   await store.load()
@@ -24,37 +33,77 @@ onMounted(async () => {
   modelConfigs.value = await listModelConfigs().catch(() => [])
 })
 
-onBeforeUnmount(() => clearTimeout(saveTimer))
+onBeforeUnmount(() => {
+  clearTimeout(saveTimer)
+  optimizationSource?.close()
+})
+
+function beginOptimization(sectionIndex: number, entryIndex: number, sectionType: string, text: string) {
+  if (!store.resume || stale.value || store.saveStatus === 'unsaved' || !modelConfigs.value.some((config) => config.is_selected)) {
+    store.error = '请先保存当前简历、配置并选择模型服务；过期或未保存内容不能发起 AI 操作。'
+    return
+  }
+  selectedEntry.value = { sectionIndex, entryIndex, sectionType, text }
+  optimizationPreview.value = text.replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, '[已过滤身份信息]').replace(/(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)/g, '[已过滤身份信息]')
+  additionalRequest.value = ''
+  allowIdentityInfo.value = false
+  optimizationTask.value = null
+  optimizationOpen.value = true
+}
+
+async function confirmOptimization() {
+  if (!selectedEntry.value || !store.resume) return
+  const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
+  if (!selectedConfig) return
+  try {
+    const task = await createOptimizationTask({
+      raw_revision: store.resume.rawRevision ?? 1,
+      section_type: selectedEntry.value.sectionType,
+      entry_index: selectedEntry.value.entryIndex,
+      entry_text: selectedEntry.value.text,
+      additional_request: additionalRequest.value,
+      allow_identity_info: allowIdentityInfo.value,
+      config_id: selectedConfig.id,
+    })
+    optimizationTask.value = task
+    await startOptimizationTask(task.task_id)
+    optimizationSource?.close()
+    optimizationSource = new EventSource(optimizationEventsUrl(task.task_id))
+    optimizationSource.addEventListener('status', (event) => {
+      const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
+      optimizationTask.value = { ...optimizationTask.value!, ...status }
+      if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) optimizationSource?.close()
+    })
+    optimizationSource.onerror = () => {
+      optimizationTask.value = { ...optimizationTask.value!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' }
+      optimizationSource?.close()
+    }
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '无法创建优化任务。'
+  }
+}
+
+function cancelOptimizationPreview() {
+  optimizationOpen.value = false
+  selectedEntry.value = null
+  optimizationTask.value = null
+  optimizationSource?.close()
+}
 
 async function submit() {
   if (!draft.value.trim()) return
   if (!hasResume.value) {
-    try {
-      await store.save(draft.value)
-      draftIsUnpersisted.value = false
-    } catch {
-      // The source text remains in the editor and the error is shown below it.
-    }
+    try { await store.save(draft.value); draftIsUnpersisted.value = false } catch { /* error is visible */ }
     return
   }
   await prepareReparse()
 }
 
-async function retry() {
-  try {
-    await store.retry()
-  } catch {
-    // Keep the raw resume text visible and allow another retry.
-  }
-}
+async function retry() { try { await store.retry() } catch { /* error is visible */ } }
 
 async function prepareReparse() {
-  try {
-    preview.value = await store.previewReparse(draft.value)
-    previewOpen.value = true
-  } catch (cause) {
-    store.error = cause instanceof Error ? cause.message : '重新解析失败，当前简历未更改。'
-  }
+  try { preview.value = await store.previewReparse(draft.value); previewOpen.value = true }
+  catch (cause) { store.error = cause instanceof Error ? cause.message : '重新解析失败，当前简历未更改。' }
 }
 
 function cancelPreview() {
@@ -67,251 +116,84 @@ function cancelPreview() {
 async function confirmReparse() {
   try {
     await store.confirmReparse(draft.value, replacingImport.value)
-    previewOpen.value = false
-    preview.value = null
-    replacingImport.value = false
-    draftIsUnpersisted.value = false
-  } catch {
-    // Keep the old structured content and the edited source visible for correction.
-  }
+    previewOpen.value = false; preview.value = null; replacingImport.value = false; draftIsUnpersisted.value = false
+  } catch { /* error is visible */ }
 }
 
-function openMarkdownImport() {
-  markdownInput.value?.click()
-}
+function openMarkdownImport() { markdownInput.value?.click() }
 
 async function importMarkdown(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  if (hasResume.value && !window.confirm('导入新简历将替换当前简历。新内容解析成功并确认后才会替换，取消或失败时保留当前简历。是否继续？')) {
-    input.value = ''
-    return
-  }
-  const incomingText = await file.text()
-  store.error = ''
+  if (hasResume.value && !window.confirm('导入新简历将替换当前简历。新内容解析成功并确认后才会替换，取消或失败时保留当前简历。是否继续？')) { input.value = ''; return }
+  const incomingText = await file.text(); store.error = ''
   if (hasResume.value) {
-    draft.value = incomingText
-    replacingImport.value = true
-    try {
-      preview.value = await store.previewReparse(incomingText, true)
-      replacingImport.value = true
-      draft.value = store.resume?.rawText ?? incomingText
-      previewOpen.value = true
-    } catch (cause) {
-      store.error = cause instanceof Error ? cause.message : '新简历解析失败，当前简历未更改。'
-      draft.value = store.resume?.rawText ?? ''
-      replacingImport.value = false
-    }
-  } else {
-    draft.value = incomingText
-    draftIsUnpersisted.value = true
-  }
+    draft.value = incomingText; replacingImport.value = true
+    try { preview.value = await store.previewReparse(incomingText, true); draft.value = store.resume?.rawText ?? incomingText; previewOpen.value = true }
+    catch (cause) { store.error = cause instanceof Error ? cause.message : '新简历解析失败，当前简历未更改。'; draft.value = store.resume?.rawText ?? ''; replacingImport.value = false }
+  } else { draft.value = incomingText; draftIsUnpersisted.value = true }
   input.value = ''
 }
 
 function updateSection(sectionIndex: number, value: string) {
   if (!store.resume || stale.value) return
-  const sections = structuredClone(store.resume.sections)
-  const section = sections[sectionIndex]
-  if (!section) return
-  section.entries = value.split(/\n\s*\n/).filter((entry) => entry.trim())
-  store.resume.sections = sections
-  queueStructuredSave(sections)
+  const sections = structuredClone(store.resume.sections); const section = sections[sectionIndex]; if (!section) return
+  section.entries = value.split(/\n\s*\n/).filter((entry) => entry.trim()); store.resume.sections = sections; queueStructuredSave(sections)
 }
 
 function updateEntry(sectionIndex: number, entryIndex: number, value: string) {
   if (!store.resume || stale.value) return
-  const section = store.resume.sections[sectionIndex]
-  if (!section) return
-  section.entries[entryIndex] = value
-  queueStructuredSave(store.resume.sections)
+  const section = store.resume.sections[sectionIndex]; if (!section) return
+  section.entries[entryIndex] = value; queueStructuredSave(store.resume.sections)
 }
 
 function addEntry(sectionIndex: number) {
   if (!store.resume || stale.value) return
-  const sections = structuredClone(store.resume.sections)
-  const section = sections[sectionIndex]
-  if (!section) return
-  section.entries.push('')
-  store.resume.sections = sections
-  queueStructuredSave(sections)
+  const sections = structuredClone(store.resume.sections); const section = sections[sectionIndex]; if (!section) return
+  section.entries.push(''); store.resume.sections = sections; queueStructuredSave(sections)
 }
 
 function deleteEntry(sectionIndex: number, entryIndex: number) {
   if (!store.resume || stale.value) return
-  const sections = structuredClone(store.resume.sections)
-  const section = sections[sectionIndex]
-  if (!section) return
-  section.entries.splice(entryIndex, 1)
-  store.resume.sections = sections
-  queueStructuredSave(sections)
+  const sections = structuredClone(store.resume.sections); const section = sections[sectionIndex]; if (!section) return
+  section.entries.splice(entryIndex, 1); store.resume.sections = sections; queueStructuredSave(sections)
 }
 
 function queueStructuredSave(sections: ResumeSection[]) {
-  clearTimeout(saveTimer)
-  draftIsUnpersisted.value = true
-  store.saveStatus = 'saving'
+  clearTimeout(saveTimer); draftIsUnpersisted.value = true; store.saveStatus = 'saving'
   saveTimer = setTimeout(async () => {
     try {
-      const draftText = JSON.stringify(sections)
-      await store.saveSections(sections)
-      if (store.resume && JSON.stringify(store.resume.sections) !== draftText) {
-        store.resume.sections.splice(0, store.resume.sections.length, ...sections)
-      }
+      const draftText = JSON.stringify(sections); await store.saveSections(sections)
+      if (store.resume && JSON.stringify(store.resume.sections) !== draftText) store.resume.sections.splice(0, store.resume.sections.length, ...sections)
       draftIsUnpersisted.value = store.saveStatus === 'unsaved'
-    } catch {
-      draftIsUnpersisted.value = true
-    }
+    } catch { draftIsUnpersisted.value = true }
   }, 250)
 }
 
 async function copyUnsavedDraft() {
   const content = store.resume?.sections.map((section) => `## ${section.title}\n${section.entries.join('\n\n')}`).join('\n\n') ?? draft.value
-  try {
-    await navigator.clipboard.writeText(`【未保存草稿】\n${content}`)
-    store.error = '已复制未保存草稿；该内容尚未保存到当前简历。'
-  } catch {
-    store.error = '无法访问剪贴板。未保存草稿仍保留在页面中。'
-  }
+  try { await navigator.clipboard.writeText(`【未保存草稿】\n${content}`); store.error = '已复制未保存草稿；该内容尚未保存到当前简历。' }
+  catch { store.error = '无法访问剪贴板。未保存草稿仍保留在页面中。' }
 }
 
-watch(draft, (value) => {
-  if (store.resume) store.isStale = value !== store.resume.rawText
-})
+watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
 </script>
 
 <template>
   <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-10 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6">
-      <div>
-        <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-        <h1 class="text-3xl font-semibold tracking-tight text-slate-900">OffResume 简历录入</h1>
-        <p class="mt-2 max-w-2xl text-slate-600">简历保存在此实例的本地数据库。首次解析由本地规则完成，不会调用模型服务。</p>
-      </div>
-      <span class="rounded-full bg-teal-50 px-4 py-2 text-sm font-medium text-teal-800">本地存储 · 无模型请求</span>
-    </header>
-
+    <header class="mb-10 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6"><div><p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">OffResume 简历录入</h1><p class="mt-2 max-w-2xl text-slate-600">简历保存在此实例的本地数据库。首次解析由本地规则完成，不会调用模型服务。</p></div><span class="rounded-full bg-teal-50 px-4 py-2 text-sm font-medium text-teal-800">本地存储 · 无模型请求</span></header>
     <section class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(320px,0.8fr)]">
-      <el-card shadow="never" class="!rounded-2xl !border-slate-200">
-        <template #header>
-          <div>
-            <h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2>
-            <p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p>
-          </div>
-        </template>
-        <form @submit.prevent="submit">
-          <label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label>
-          <el-input
-            id="resume-text"
-            v-model="draft"
-            type="textarea"
-            :rows="18"
-            resize="vertical"
-            maxlength="100000"
-            show-word-limit
-            placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发"
-            aria-label="原始简历文本"
-          />
-          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-            原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。
-          </p>
-          <div class="mt-5 flex flex-wrap gap-3">
-            <el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">
-              {{ hasResume ? '预览并重新解析' : '保存并解析' }}
-            </el-button>
-            <el-button @click="openMarkdownImport">导入 Markdown</el-button>
-          </div>
-          <input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" />
-          <p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {{ store.error }}
-          </p>
-          <div v-if="store.parseFailed && hasResume" class="mt-4">
-            <el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button>
-          </div>
-          <div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">
-            编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。
-            <div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div>
-          </div>
+      <el-card shadow="never" class="!rounded-2xl !border-slate-200"><template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
+        <form @submit.prevent="submit"><label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
+          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
         </form>
       </el-card>
-
-      <section aria-labelledby="structured-resume-heading">
-        <el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200">
-          <template #header>
-            <div class="flex items-center justify-between gap-3">
-              <div>
-                <h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2>
-                <p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p>
-              </div>
-              <span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span>
-            </div>
-          </template>
-          <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div>
-          <div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">
-            尚未保存简历。录入非空内容后即可查看解析结果。
-          </div>
-          <div v-else class="space-y-6">
-            <section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4">
-              <h3 class="font-semibold text-slate-900">{{ section.title }}</h3>
-              <template v-if="section.type === 'work_experience' || section.type === 'project_experience'">
-                <ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700">
-                  <li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap">
-                    <el-input
-                      v-if="!stale"
-                      :model-value="entry"
-                      type="textarea"
-                      :rows="Math.min(6, Math.max(2, entry.split('\n').length))"
-                      :aria-label="`${section.title}条目 ${entryIndex + 1}`"
-                      @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)"
-                    />
-                    <span v-else>{{ entry }}</span>
-                    <el-button v-if="!stale" size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button>
-                  </li>
-                </ol>
-                <el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button>
-              </template>
-              <template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'">
-                <el-input
-                  v-if="!stale"
-                  :model-value="section.entries.join('\n\n')"
-                  type="textarea"
-                  :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))"
-                  :aria-label="`${section.title}内容`"
-                  @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)"
-                />
-                <p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p>
-              </template>
-            </section>
-            <section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading">
-              <h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3>
-              <p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原文后重新解析。</p>
-              <div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950">
-                <p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p>
-              </div>
-              <p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p>
-            </section>
-          </div>
-        </el-card>
-      </section>
+      <section aria-labelledby="structured-resume-heading"><el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200"><template #header><div class="flex items-center justify-between gap-3"><div><h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2><p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p></div><span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span></div></template>
+        <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div><div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">尚未保存简历。录入非空内容后即可查看解析结果。</div><div v-else class="space-y-6"><section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4"><h3 class="font-semibold text-slate-900">{{ section.title }}</h3><template v-if="section.type === 'work_experience' || section.type === 'project_experience'"><ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700"><li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap"><el-input v-if="!stale" :model-value="entry" type="textarea" :rows="Math.min(6, Math.max(2, entry.split('\n').length))" :aria-label="`${section.title}条目 ${entryIndex + 1}`" @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)" /><span v-else>{{ entry }}</span><div v-if="!stale" class="mt-1 flex gap-2"><el-button size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button><el-button size="small" text type="primary" @click="beginOptimization(sectionIndex, entryIndex, section.type, entry)">优化此条经历</el-button></div></li></ol><el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button></template><template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'"><el-input v-if="!stale" :model-value="section.entries.join('\n\n')" type="textarea" :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))" :aria-label="`${section.title}内容`" @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)" /><p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p></template></section><section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading"><h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3><p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原文后重新解析。</p><div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950"><p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p></div><p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p></section></div>
+      </el-card></section>
     </section>
-
-    <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false">
-      <p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p>
-      <div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4">
-        <section v-for="section in preview.sections" :key="`${section.order}-${section.type}`">
-          <h3 class="font-semibold">{{ section.title }}</h3>
-          <p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p>
-        </section>
-        <section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`">
-          <h3 class="font-semibold">未识别内容</h3>
-          <p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p>
-        </section>
-      </div>
-      <template #footer>
-        <el-button @click="cancelPreview">取消</el-button>
-        <el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button>
-      </template>
-    </el-dialog>
+    <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
+    <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><el-button v-if="!optimizationTask" @click="cancelOptimizationPreview">取消</el-button><el-button v-if="!optimizationTask" type="primary" @click="confirmOptimization">确认并发送</el-button><el-button v-else @click="optimizationOpen = false">关闭</el-button></template></el-dialog>
   </main>
 </template>
