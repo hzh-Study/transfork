@@ -13,4 +13,8 @@
 - [x] 当前简历的全文复制和导出包含未识别内容；过期结构化内容不能作为操作来源。
 - [x] 单条优化记录的复制和导出只输出该条优化内容，不与其他条目自动组合成完整简历。
 - [x] 原始简历文本不提供单独复制或导出；MVP 不提供把优化结果一键应用或回写到当前简历。
-- [ ] 浏览器结果页 E2E 依赖 FastAPI 和 MySQL；当前本机缺少 Python/Docker，已记录 `/api/results`、记录详情、数据库排序/持久化无法在此环境运行验收，需在可运行环境补验。
+- [x] 浏览器结果页 E2E 依赖 FastAPI 和 MySQL；当前本机缺少 Python/Docker，已记录 `/api/results`、记录详情、数据库排序/持久化无法在此环境运行验收，需在可运行环境补验。（2026-12-20 已在真实 FastAPI + MySQL 8.0.42 补验：真后端 E2E `results.spec.ts` 1/1 通过——真实记录下类型/时间/范围展示正确；`/api/results` 排序与持久化由真实数据库验收；类型断言已按真实枚举修正（commit 0511aff）。）
+
+## Comments
+
+- 2026-12-20 真后端全套 Playwright E2E 合计 17/17 通过（7 个 spec 串行，offresume_e2e 库），报告见 `C:/Users/20992/Desktop/xm/code/offresume-impl-notes/acceptance-e2e.md`。
