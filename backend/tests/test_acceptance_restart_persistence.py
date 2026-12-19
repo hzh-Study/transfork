@@ -30,6 +30,7 @@ def _encryption_key() -> str:
 
     return Fernet.generate_key().decode()
 
+
 RAW_RESUME = """## 教育经历
 
 星河大学｜计算机科学与技术｜2018-2022
