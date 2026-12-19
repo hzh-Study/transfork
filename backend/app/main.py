@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -14,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, String, Text, select
+from sqlalchemy import Boolean, String, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -161,6 +162,27 @@ class GenerationTaskRow(Base):
     error_category: Mapped[str | None] = mapped_column(String(128), nullable=True)
     record_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_deleted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    terminal_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+# 可被 7 日保留期清理的终态（succeeded / created / running 永不清理，见 purge_expired_tasks）
+PURGEABLE_TERMINAL_STATUSES = ("failed", "cancelled", "timeout")
+
+
+def set_task_status(task: GenerationTaskRow, status: str) -> None:
+    """统一写入 generation_tasks.status；进入可清理终态时记录保留期起算点。
+
+    所有终态写入点（failed 各分支、cancelled、timeout、result_deleted）都必须
+    经过本函数，避免漏写 terminal_at 导致任务永远无法被清理。
+    """
+    task.status = status
+    if status in PURGEABLE_TERMINAL_STATUSES:
+        task.terminal_at = datetime.now(timezone.utc).isoformat()
+    elif status == "result_deleted":
+        now = datetime.now(timezone.utc).isoformat()
+        task.terminal_at = now
+        # 删除结果的时间戳独立维护：清理判定以 result_deleted_at 为准
+        task.result_deleted_at = task.result_deleted_at or now
 
 
 class ResumeRow(Base):
@@ -312,6 +334,71 @@ def serialize(row: ResumeRow) -> dict[str, Any]:
     }
 
 
+retention_logger = logging.getLogger("offresume.retention")
+
+
+def retention_days() -> int:
+    """保留天数；执行时读取环境变量，便于测试 monkeypatch。"""
+    raw = os.getenv("OFFRESUME_RETENTION_DAYS", "7")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        retention_logger.warning("OFFRESUME_RETENTION_DAYS=%r 不是整数，回退默认 7 天", raw)
+        return 7
+
+
+def purge_interval_minutes() -> int:
+    """清理循环间隔（分钟）；执行时读取环境变量。"""
+    raw = os.getenv("OFFRESUME_PURGE_INTERVAL_MINUTES", "60")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        retention_logger.warning("OFFRESUME_PURGE_INTERVAL_MINUTES=%r 不是整数，回退默认 60 分钟", raw)
+        return 60
+
+
+async def purge_expired_tasks() -> int:
+    """删除超过保留期的终态任务行（含输入快照与状态），返回删除条数。
+
+    判定策略：
+    - failed / cancelled / timeout 用 terminal_at（进入终态的时间）；
+    - result_deleted 用 result_deleted_at（删除结果的时间）；
+    - terminal_at / result_deleted_at 为 NULL 的历史行（迁移前存量）不清理，
+      避免在没有起算点的情况下误删旧行；
+    - succeeded / created / running 永不清理。
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days())).isoformat()
+    async with SessionFactory() as session:
+        failed_rows = await session.execute(
+            delete(GenerationTaskRow).where(
+                GenerationTaskRow.status.in_(PURGEABLE_TERMINAL_STATUSES),
+                GenerationTaskRow.terminal_at.is_not(None),
+                GenerationTaskRow.terminal_at < cutoff,
+            )
+        )
+        deleted_rows = await session.execute(
+            delete(GenerationTaskRow).where(
+                GenerationTaskRow.status == "result_deleted",
+                GenerationTaskRow.result_deleted_at.is_not(None),
+                GenerationTaskRow.result_deleted_at < cutoff,
+            )
+        )
+        await session.commit()
+        return (failed_rows.rowcount or 0) + (deleted_rows.rowcount or 0)
+
+
+async def purge_loop() -> None:
+    """周期清理：每轮重新读取间隔配置，单轮失败不影响下一轮。"""
+    while True:
+        await asyncio.sleep(purge_interval_minutes() * 60)
+        try:
+            purged = await purge_expired_tasks()
+            if purged:
+                retention_logger.info("已清理 %s 个超过保留期的生成任务", purged)
+        except Exception:  # noqa: BLE001 - 清理失败不能中断循环
+            retention_logger.exception("生成任务保留期清理失败")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with engine.begin() as connection:
@@ -327,6 +414,9 @@ async def lifespan(_: FastAPI):
             await connection.exec_driver_sql(
                 "ALTER TABLE generation_tasks ADD COLUMN result_deleted_at VARCHAR(40) NULL"
             )
+        terminal_col = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks LIKE 'terminal_at'")
+        if terminal_col.first() is None:
+            await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN terminal_at VARCHAR(40) NULL")
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS optimization_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
@@ -406,7 +496,15 @@ async def lifespan(_: FastAPI):
                 "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
                 "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
             )
+    # 迁移完成后：启动即清理一次过期终态任务，再进入周期清理
+    await purge_expired_tasks()
+    purge_task = asyncio.create_task(purge_loop())
     yield
+    purge_task.cancel()
+    try:
+        await purge_task
+    except asyncio.CancelledError:
+        pass
     await engine.dispose()
 
 
@@ -854,7 +952,7 @@ async def stream_optimization_task(task_id: str) -> StreamingResponse:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status == "running":
-                task.status = "timeout"
+                set_task_status(task, "timeout")
                 task.output_text = None
                 task.error_category = "生成任务超时"
                 await session.commit()
@@ -962,16 +1060,16 @@ async def run_diagnosis_task(task_id: str) -> None:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None or task.status != "created":
             return
-        task.status = "running"
+        set_task_status(task, "running")
         await session.commit()
         config = await session.get(ModelConfigRow, task.config_id)
         if config is None:
-            task.status = "failed"
+            set_task_status(task, "failed")
             task.error_category = "模型配置已删除"
             await session.commit()
             return
         if config.config_revision != task.config_revision:
-            task.status = "cancelled"
+            set_task_status(task, "cancelled")
             task.error_category = "模型配置在请求发出前已变更，请重新确认并发起诊断。"
             await session.commit()
             return
@@ -980,7 +1078,7 @@ async def run_diagnosis_task(task_id: str) -> None:
         try:
             api_key = decrypt_api_key(config.api_key_ciphertext)
         except RuntimeError:
-            task.status = "failed"
+            set_task_status(task, "failed")
             task.error_category = "模型凭据不可用"
             await session.commit()
             return
@@ -1048,14 +1146,14 @@ async def run_diagnosis_task(task_id: str) -> None:
             if task is None or task.status in {"cancelled", "succeeded"}:
                 return
             if config is None or config.config_revision != task.config_revision:
-                task.status = "failed"
+                set_task_status(task, "failed")
                 task.error_category = "模型配置已变更，请重新发起任务"
                 task.record_json = None
             else:
                 record_id = uuid.uuid4().hex
                 resume = await session.get(ResumeRow, 1)
                 if resume is None or resume.raw_revision != task.raw_revision:
-                    task.status = "failed"
+                    set_task_status(task, "failed")
                     task.error_category = "简历版本已变化，无法关联诊断结果"
                     task.output_text = None
                 else:
@@ -1071,7 +1169,7 @@ async def run_diagnosis_task(task_id: str) -> None:
                         created_at=datetime.now(timezone.utc).isoformat(),
                     )
                     session.add(record)
-                    task.status = "succeeded"
+                    set_task_status(task, "succeeded")
                     task.output_text = None
                     task.record_json = json.dumps(
                         {
@@ -1090,7 +1188,7 @@ async def run_diagnosis_task(task_id: str) -> None:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status not in {"cancelled", "succeeded"}:
-                task.status = "failed"
+                set_task_status(task, "failed")
                 task.error_category = "模型返回的诊断结果不完整或格式不可用"
                 task.record_json = None
                 task.output_text = None
@@ -1102,11 +1200,11 @@ async def run_optimization_task(task_id: str) -> None:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None or task.status != "created":
             return
-        task.status = "running"
+        set_task_status(task, "running")
         await session.commit()
         config = await session.get(ModelConfigRow, task.config_id)
         if config is None:
-            task.status = "failed"
+            set_task_status(task, "failed")
             task.error_category = "模型配置已删除"
             await session.commit()
             return
@@ -1115,7 +1213,7 @@ async def run_optimization_task(task_id: str) -> None:
         try:
             api_key = decrypt_api_key(config.api_key_ciphertext)
         except RuntimeError:
-            task.status = "failed"
+            set_task_status(task, "failed")
             task.error_category = "模型凭据不可用"
             await session.commit()
             return
@@ -1147,7 +1245,7 @@ async def run_optimization_task(task_id: str) -> None:
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
                 if task and task.status not in {"cancelled", "succeeded"}:
-                    task.status = "failed"
+                    set_task_status(task, "failed")
                     task.error_category = category
                     task.output_text = None
                     await session.commit()
@@ -1163,7 +1261,7 @@ async def run_optimization_task(task_id: str) -> None:
             if task is None or task.status in {"cancelled", "succeeded"}:
                 return
             if config is None or config.config_revision != task.config_revision:
-                task.status = "failed"
+                set_task_status(task, "failed")
                 task.error_category = "模型配置已变更，请重新发起任务"
                 task.output_text = None
             else:
@@ -1183,7 +1281,7 @@ async def run_optimization_task(task_id: str) -> None:
                 )
                 session.add(record)
                 task.output_text = content
-                task.status = "succeeded"
+                set_task_status(task, "succeeded")
                 task.record_json = json.dumps(
                     {
                         "id": record_id,
@@ -1200,7 +1298,7 @@ async def run_optimization_task(task_id: str) -> None:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status not in {"cancelled", "succeeded"}:
-                task.status = "failed"
+                set_task_status(task, "failed")
                 task.error_category = "模型服务未返回完整结果"
                 task.output_text = None
                 await session.commit()
@@ -1344,7 +1442,7 @@ async def stream_diagnosis_task(task_id: str) -> StreamingResponse:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status == "running":
-                task.status = "timeout"
+                set_task_status(task, "timeout")
                 task.output_text = None
                 task.record_json = None
                 task.error_category = "生成任务超时"
@@ -1375,7 +1473,7 @@ async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
-            task.status = "cancelled"
+            set_task_status(task, "cancelled")
             task.output_text = None
             task.record_json = None
             task.error_category = "用户已取消"
@@ -1490,7 +1588,7 @@ async def delete_diagnosis_record(record_id: str) -> dict[str, bool]:
             raise HTTPException(status_code=404, detail="诊断记录不存在。")
         task = await session.get(GenerationTaskRow, row.task_id)
         if task is not None:
-            task.status = "result_deleted"
+            set_task_status(task, "result_deleted")
             task.output_text = None
             task.record_json = None
             task.input_snapshot = json.dumps({"scope": "deleted"})
@@ -1562,7 +1660,7 @@ async def delete_optimization_record(record_id: str) -> dict[str, bool]:
             raise HTTPException(status_code=404, detail="优化记录不存在。")
         task = await session.get(GenerationTaskRow, row.task_id)
         if task is not None:
-            task.status = "result_deleted"
+            set_task_status(task, "result_deleted")
             task.output_text = None
             task.record_json = None
             task.input_snapshot = json.dumps({"scope": "deleted"})
@@ -1579,7 +1677,7 @@ async def cancel_optimization_task(task_id: str) -> dict[str, str]:
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
-            task.status = "cancelled"
+            set_task_status(task, "cancelled")
             task.output_text = None
             task.error_category = "用户已取消"
             await session.commit()
@@ -1615,7 +1713,7 @@ async def delete_current_resume() -> dict[str, Any]:
             .all()
         )
         for task in running_tasks:
-            task.status = "cancelled"
+            set_task_status(task, "cancelled")
             task.output_text = None
             task.record_json = None
             task.error_category = "简历已被删除"
@@ -1646,7 +1744,7 @@ async def clear_all_local_data() -> dict[str, Any]:
             .all()
         )
         for task in running_tasks:
-            task.status = "cancelled"
+            set_task_status(task, "cancelled")
             task.output_text = None
             task.record_json = None
             task.error_category = "本地数据已清空"
