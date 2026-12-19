@@ -751,9 +751,7 @@ async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_ope
     created = await create_diagnosis_task(client, resume, config)
     await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
 
-    frames = await read_events_until_terminal(
-        client, f"/api/diagnosis-tasks/{created['task_id']}/events", timeout=40.0
-    )
+    frames = await read_events_until_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}/events", timeout=40.0)
     final = frames[-1][1]
     assert final["status"] == "timeout", f"SSE 超时路径应写入 timeout，实际 {final}"
     assert final.get("error_category") == "生成任务超时"

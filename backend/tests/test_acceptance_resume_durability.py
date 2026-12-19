@@ -67,7 +67,11 @@ async def test_failed_import_replace_keeps_old_resume(client):
     # 版本冲突（结构化内容已在别处修改）：拒绝替换，旧数据不变
     resp = await client.put(
         "/api/resume/current/replace",
-        json={"raw_text": RAW_V2, "raw_revision": resume["rawRevision"] - 1, "structure_revision": resume["structureRevision"]},
+        json={
+            "raw_text": RAW_V2,
+            "raw_revision": resume["rawRevision"] - 1,
+            "structure_revision": resume["structureRevision"],
+        },
     )
     assert resp.status_code == 409
 
@@ -82,26 +86,26 @@ async def test_failed_import_replace_keeps_old_resume(client):
 async def test_stale_reparse_preview_conflict_keeps_old_data(client):
     resume = await seed_resume(client)
 
-    # 原文已变更后用旧版本预览：409，不改变已保存内容
+    # 原始简历文本已变更后用旧版本预览：409，不改变已保存内容
     resp = await client.put("/api/resume/current/source", json={"raw_text": RAW_V2})
     assert resp.status_code == 200, resp.text
 
     resp = await client.post(
         "/api/resume/current/parse-preview",
-        json={"raw_text": RAW_V2, "raw_revision": resume["rawRevision"], "structure_revision": resume["structureRevision"]},
+        json={
+            "raw_text": RAW_V2,
+            "raw_revision": resume["rawRevision"],
+            "structure_revision": resume["structureRevision"],
+        },
     )
     assert resp.status_code == 409
 
     resp = await client.get("/api/resume/current")
     kept = resp.json()["resume"]
-    # 旧结构化内容仍在（标记过期），原文为新文本
+    # 旧结构化内容仍在（标记过期），原始简历文本为新文本
     assert kept["rawText"] == RAW_V2
     assert kept["isStale"] is True
-    assert any(
-        "星河科技｜工程师" in entry
-        for section in kept["sections"]
-        for entry in section["entries"]
-    )
+    assert any("星河科技｜工程师" in entry for section in kept["sections"] for entry in section["entries"])
 
 
 async def test_structured_save_version_conflict_returns_409_and_keeps_old_content(client):
@@ -111,7 +115,11 @@ async def test_structured_save_version_conflict_returns_409_and_keeps_old_conten
     # 模拟另一处编辑先行提交：structure_revision 前进
     resp = await client.post(
         "/api/resume/current/parse-preview",
-        json={"raw_text": resume["rawText"], "raw_revision": resume["rawRevision"], "structure_revision": stale_structure_revision},
+        json={
+            "raw_text": resume["rawText"],
+            "raw_revision": resume["rawRevision"],
+            "structure_revision": stale_structure_revision,
+        },
     )
     assert resp.status_code == 200, resp.text
     preview_sections = resp.json()["resume"]["sections"]

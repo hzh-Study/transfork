@@ -338,13 +338,20 @@ retention_logger = logging.getLogger("offresume.retention")
 
 
 def retention_days() -> int:
-    """保留天数；执行时读取环境变量，便于测试 monkeypatch。"""
+    """保留天数；执行时读取环境变量，便于测试 monkeypatch。
+
+    规格上限为 7 天：配置大于 7 时按 7 天处理（0 及更小值仍允许，用于提前清理）。
+    """
     raw = os.getenv("OFFRESUME_RETENTION_DAYS", "7")
     try:
-        return max(0, int(raw))
+        days = max(0, int(raw))
     except ValueError:
         retention_logger.warning("OFFRESUME_RETENTION_DAYS=%r 不是整数，回退默认 7 天", raw)
         return 7
+    if days > 7:
+        retention_logger.warning("OFFRESUME_RETENTION_DAYS=%d 超过规格上限 7 天，按 7 天处理", days)
+        return 7
+    return days
 
 
 def purge_interval_minutes() -> int:
@@ -712,15 +719,21 @@ def filter_identity_info(text: str, allow_identity_info: bool) -> str:
     )
 
 
+def resume_unusable(row: ResumeRow | None, raw_revision: int) -> bool:
+    """简历不能用于发起 AI 操作：缺失、未解析、解析来源已变化或版本不匹配。"""
+    return (
+        row is None
+        or row.parse_status != "parsed"
+        or row.parsed_from_raw_revision != row.raw_revision
+        or row.raw_revision != raw_revision
+    )
+
+
 async def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
     row = await session.get(ResumeRow, payload_resume_id)
     if row is None:
         raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
-    if (
-        row.parse_status != "parsed"
-        or row.parsed_from_raw_revision != row.raw_revision
-        or row.raw_revision != raw_revision
-    ):
+    if resume_unusable(row, raw_revision):
         raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能发起全文润色。")
     return row
 
@@ -864,12 +877,7 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         resume = await session.get(ResumeRow, payload.resume_id)
         if config is None or not config.api_key_ciphertext:
             raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
-        if (
-            resume is None
-            or resume.parse_status != "parsed"
-            or resume.parsed_from_raw_revision != resume.raw_revision
-            or resume.raw_revision != payload.raw_revision
-        ):
+        if resume_unusable(resume, payload.raw_revision):
             raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再发起优化。")
         if config.consented_base_url != config.base_url:
             raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
@@ -976,12 +984,7 @@ async def diagnosis_request_context(
         raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
     if not config.is_selected:
         raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起诊断。")
-    if (
-        resume is None
-        or resume.parse_status != "parsed"
-        or resume.parsed_from_raw_revision != resume.raw_revision
-        or resume.raw_revision != payload.raw_revision
-    ):
+    if resume_unusable(resume, payload.raw_revision):
         raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起诊断。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
@@ -1152,6 +1155,7 @@ async def run_diagnosis_task(task_id: str) -> None:
             if config is None or config.config_revision != task.config_revision:
                 set_task_status(task, "failed")
                 task.error_category = "模型配置已变更，请重新发起任务"
+                task.output_text = None
                 task.record_json = None
             else:
                 record_id = uuid.uuid4().hex
@@ -1160,6 +1164,7 @@ async def run_diagnosis_task(task_id: str) -> None:
                     set_task_status(task, "failed")
                     task.error_category = "简历版本已变化，无法关联诊断结果"
                     task.output_text = None
+                    task.record_json = None
                 else:
                     record_id = uuid.uuid4().hex
                     record = DiagnosisRecordRow(
@@ -1268,6 +1273,7 @@ async def run_optimization_task(task_id: str) -> None:
                 set_task_status(task, "failed")
                 task.error_category = "模型配置已变更，请重新发起任务"
                 task.output_text = None
+                task.record_json = None
             else:
                 record_id = uuid.uuid4().hex
                 operation_type = "full_resume_polish" if is_full_resume else "entry_optimization"
@@ -1320,43 +1326,65 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
     return {"task_id": task_id, "status": "running"}
 
 
+async def _retry_failed_task(
+    session: AsyncSession,
+    previous: GenerationTaskRow | None,
+    *,
+    task_types: frozenset[str],
+    not_found_detail: str,
+    not_retryable_detail: str,
+    no_selected_config_detail: str,
+) -> dict[str, Any]:
+    """重试失败任务的共享流程：校验任务与当前选定配置，创建同输入的新任务。
+
+    各端点的 404/409 文案不同，由调用方传入；其余校验与响应体完全共享。
+    """
+    if previous is None or previous.task_type not in task_types:
+        raise HTTPException(status_code=404, detail=not_found_detail)
+    if previous.status != "failed":
+        raise HTTPException(status_code=409, detail=not_retryable_detail)
+    selected = await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
+    config = selected.scalar_one_or_none()
+    if config is None:
+        raise HTTPException(status_code=409, detail=no_selected_config_detail)
+    if not config.api_key_ciphertext:
+        raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
+    if config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
+    retry_task = GenerationTaskRow(
+        id=uuid.uuid4().hex,
+        task_type=previous.task_type,
+        status="created",
+        raw_revision=previous.raw_revision,
+        config_id=config.id,
+        config_revision=config.config_revision,
+        input_snapshot=previous.input_snapshot,
+        operation_params=previous.operation_params,
+    )
+    session.add(retry_task)
+    await session.commit()
+    return {
+        "task_id": retry_task.id,
+        "status": "created",
+        "retried_from": previous.id,
+        "input_snapshot": json.loads(retry_task.input_snapshot),
+        "service": config.base_url,
+        "config_revision": config.config_revision,
+    }
+
+
 @app.post("/api/optimization-tasks/{task_id}/retry")
 async def retry_optimization_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        if previous is None or previous.task_type not in {"entry_optimization", "full_resume_polish"}:
-            raise HTTPException(status_code=404, detail="找不到可重试的优化任务。")
-        if previous.status != "failed":
-            raise HTTPException(status_code=409, detail="只有失败的优化任务可以重试。")
-        selected = await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
-        config = selected.scalar_one_or_none()
-        if config is None:
-            raise HTTPException(status_code=409, detail="请先选择模型配置后再重试优化。")
-        if not config.api_key_ciphertext:
-            raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
-        if config.consented_base_url != config.base_url:
-            raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
-        new_task_id = uuid.uuid4().hex
-        retry_task = GenerationTaskRow(
-            id=new_task_id,
-            task_type=previous.task_type,
-            status="created",
-            raw_revision=previous.raw_revision,
-            config_id=config.id,
-            config_revision=config.config_revision,
-            input_snapshot=previous.input_snapshot,
-            operation_params=previous.operation_params,
+        return await _retry_failed_task(
+            session,
+            previous,
+            task_types=frozenset({"entry_optimization", "full_resume_polish"}),
+            not_found_detail="找不到可重试的优化任务。",
+            not_retryable_detail="只有失败的优化任务可以重试。",
+            no_selected_config_detail="请先选择模型配置后再重试优化。",
         )
-        session.add(retry_task)
-        await session.commit()
-        return {
-            "task_id": new_task_id,
-            "status": "created",
-            "retried_from": previous.id,
-            "input_snapshot": json.loads(retry_task.input_snapshot),
-            "service": config.base_url,
-            "config_revision": config.config_revision,
-        }
 
 
 @app.post("/api/diagnosis-preview")
@@ -1413,39 +1441,14 @@ async def create_diagnosis_task(payload: DiagnosisInput) -> dict[str, Any]:
 async def retry_diagnosis_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        if previous is None or previous.task_type != "resume_diagnosis":
-            raise HTTPException(status_code=404, detail="找不到可重试的诊断任务。")
-        if previous.status != "failed":
-            raise HTTPException(status_code=409, detail="只有失败的诊断任务可以重试。")
-        selected = await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
-        config = selected.scalar_one_or_none()
-        if config is None:
-            raise HTTPException(status_code=409, detail="请先选择模型配置后再重试诊断。")
-        if not config.api_key_ciphertext:
-            raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
-        if config.consented_base_url != config.base_url:
-            raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
-        new_task_id = uuid.uuid4().hex
-        retry_task = GenerationTaskRow(
-            id=new_task_id,
-            task_type="resume_diagnosis",
-            status="created",
-            raw_revision=previous.raw_revision,
-            config_id=config.id,
-            config_revision=config.config_revision,
-            input_snapshot=previous.input_snapshot,
-            operation_params=previous.operation_params,
+        return await _retry_failed_task(
+            session,
+            previous,
+            task_types=frozenset({"resume_diagnosis"}),
+            not_found_detail="找不到可重试的诊断任务。",
+            not_retryable_detail="只有失败的诊断任务可以重试。",
+            no_selected_config_detail="请先选择模型配置后再重试诊断。",
         )
-        session.add(retry_task)
-        await session.commit()
-        return {
-            "task_id": new_task_id,
-            "status": "created",
-            "retried_from": previous.id,
-            "input_snapshot": json.loads(retry_task.input_snapshot),
-            "service": config.base_url,
-            "config_revision": config.config_revision,
-        }
 
 
 @app.get("/api/diagnosis-tasks/{task_id}")

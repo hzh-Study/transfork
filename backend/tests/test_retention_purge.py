@@ -67,6 +67,20 @@ async def test_purge_deletes_expired_terminal_tasks_and_keeps_the_rest(client, m
     assert await existing_ids() == {"failed-new", "succeeded-old", "running", "created"}
 
 
+async def test_retention_over_seven_days_is_clamped_to_seven(client, monkeypatch):
+    """规格上限 7 天：OFFRESUME_RETENTION_DAYS=30 的清理行为与 7 天一致。"""
+    monkeypatch.setenv("OFFRESUME_RETENTION_DAYS", "30")
+    await insert_tasks(
+        make_task("clamped-expired", "failed", terminal_at=iso_days_ago(8)),
+        make_task("clamped-fresh", "failed", terminal_at=iso_days_ago(5)),
+        make_task("clamped-succeeded", "succeeded", terminal_at=iso_days_ago(8)),
+    )
+    deleted = await purge_expired_tasks()
+    # 未 clamp 时 8 天前的行在 30 天保留期下应存活；按 7 天处理则被清
+    assert deleted == 1
+    assert await existing_ids() == {"clamped-fresh", "clamped-succeeded"}
+
+
 async def test_retention_zero_purges_terminal_rows_immediately(client, monkeypatch):
     monkeypatch.setenv("OFFRESUME_RETENTION_DAYS", "0")
     now = datetime.now(timezone.utc).isoformat()
