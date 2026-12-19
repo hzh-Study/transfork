@@ -26,9 +26,15 @@ Five canonical roles: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-fo
 
 Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
+## Standards
+
+- `CODING_STANDARDS.md` — review-time judgement rules and navigation pointers; read when reviewing a diff, not while implementing.
+
 ## Commands
 
 - `npm run build` — typecheck + Vite production build
 - `npm run lint` — ESLint on `frontend/src`
-- `npm run test:e2e` — Playwright browser tests
+- `npm run test:e2e` — Playwright browser tests (needs FastAPI + MySQL)
+- `npm run test:e2e:mock` — Playwright + Mock API (no Python/Docker)
+- `pytest -q` — backend API/acceptance tests (needs MySQL; see `backend/tests/`)
 - `ruff check backend/` — Python lint (requires Python 3.x installed)
