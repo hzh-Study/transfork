@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import uuid
-import asyncio
-from datetime import datetime, timezone
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -31,12 +31,14 @@ def encryption_fernet() -> Fernet:
     if not material:
         raise RuntimeError(
             "OFFRESUME_ENCRYPTION_KEY is required to decrypt model credentials; "
-            "create one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
+            'create one with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
         )
     try:
         return Fernet(material.encode("ascii"))
     except (ValueError, UnicodeError) as error:
-        raise RuntimeError("OFFRESUME_ENCRYPTION_KEY is invalid; regenerate or restore the deployment key material.") from error
+        raise RuntimeError(
+            "OFFRESUME_ENCRYPTION_KEY is invalid; regenerate or restore the deployment key material."
+        ) from error
 
 
 def encrypt_api_key(api_key: str) -> str:
@@ -47,7 +49,9 @@ def decrypt_api_key(ciphertext: str) -> str:
     try:
         return encryption_fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, UnicodeError) as error:
-        raise RuntimeError("Stored model credential cannot be decrypted; restore the original local encryption key or replace the API Key.") from error
+        raise RuntimeError(
+            "Stored model credential cannot be decrypted; restore the original local encryption key or replace the API Key."
+        ) from error
 
 
 class Base(DeclarativeBase):
@@ -109,7 +113,9 @@ class DiagnosisRecordRow(Base):
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
     diagnosis_json: Mapped[str] = mapped_column(Text, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
-    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
 
 
 class DiagnosisInput(BaseModel):
@@ -135,7 +141,9 @@ class OptimizationRecordRow(Base):
     output_text: Mapped[str] = mapped_column(Text, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False, default=1)
-    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
 
 
 class GenerationTaskRow(Base):
@@ -283,11 +291,15 @@ def parse_resume(raw_text: str) -> dict[str, Any]:
 
 
 def serialize(row: ResumeRow) -> dict[str, Any]:
-    parsed = json.loads(row.parsed_json) if row.parsed_json else {
-        "rawText": row.raw_text,
-        "sections": [],
-        "unrecognizedSegments": [row.raw_text.strip()] if row.raw_text.strip() else [],
-    }
+    parsed = (
+        json.loads(row.parsed_json)
+        if row.parsed_json
+        else {
+            "rawText": row.raw_text,
+            "sections": [],
+            "unrecognizedSegments": [row.raw_text.strip()] if row.raw_text.strip() else [],
+        }
+    )
     return {
         **parsed,
         "rawText": row.raw_text,
@@ -312,7 +324,9 @@ async def lifespan(_: FastAPI):
         )
         result_col = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks LIKE 'result_deleted_at'")
         if result_col.first() is None:
-            await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN result_deleted_at VARCHAR(40) NULL")
+            await connection.exec_driver_sql(
+                "ALTER TABLE generation_tasks ADD COLUMN result_deleted_at VARCHAR(40) NULL"
+            )
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS optimization_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
@@ -328,16 +342,28 @@ async def lifespan(_: FastAPI):
         diagnosis_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM diagnosis_records")
         diagnosis_names = {row[0] for row in diagnosis_columns.fetchall()}
         if "created_at" not in diagnosis_names:
-            await connection.exec_driver_sql("ALTER TABLE diagnosis_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''")
+            await connection.exec_driver_sql(
+                "ALTER TABLE diagnosis_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''"
+            )
         optimization_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM optimization_records")
         optimization_names = {row[0] for row in optimization_columns.fetchall()}
         if "structure_revision" not in optimization_names:
-            await connection.exec_driver_sql("ALTER TABLE optimization_records ADD COLUMN structure_revision INT NOT NULL DEFAULT 1")
+            await connection.exec_driver_sql(
+                "ALTER TABLE optimization_records ADD COLUMN structure_revision INT NOT NULL DEFAULT 1"
+            )
         if "created_at" not in optimization_names:
-            await connection.exec_driver_sql("ALTER TABLE optimization_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''")
-        await connection.exec_driver_sql("UPDATE optimization_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''")
-        await connection.exec_driver_sql("UPDATE diagnosis_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''")
-        await connection.exec_driver_sql("UPDATE optimization_records SET structure_revision = 1 WHERE structure_revision = 0")
+            await connection.exec_driver_sql(
+                "ALTER TABLE optimization_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''"
+            )
+        await connection.exec_driver_sql(
+            "UPDATE optimization_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE diagnosis_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''"
+        )
+        await connection.exec_driver_sql(
+            "UPDATE optimization_records SET structure_revision = 1 WHERE structure_revision = 0"
+        )
         task_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks")
         task_column_names = {row[0] for row in task_columns.fetchall()}
         if "record_json" not in task_column_names:
@@ -356,7 +382,9 @@ async def lifespan(_: FastAPI):
         model_config_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM model_configs")
         model_config_column_names = {row[0] for row in model_config_columns.fetchall()}
         if "consented_base_url" not in model_config_column_names:
-            await connection.exec_driver_sql("ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL")
+            await connection.exec_driver_sql(
+                "ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL"
+            )
         table_check = await connection.exec_driver_sql("SHOW TABLES LIKE 'current_resume'")
         if table_check.first() is not None:
             columns = await connection.exec_driver_sql("SHOW COLUMNS FROM current_resume")
@@ -426,7 +454,13 @@ async def create_model_config(payload: ModelConfigInput) -> dict[str, Any]:
         existing = await session.execute(select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip()))
         if existing.scalar_one_or_none():
             raise HTTPException(status_code=409, detail="该配置名称已存在。")
-        row = ModelConfigRow(name=payload.name.strip(), base_url=payload.base_url.strip().rstrip("/"), model_name=payload.model_name.strip(), api_key_ciphertext=ciphertext, is_selected=False)
+        row = ModelConfigRow(
+            name=payload.name.strip(),
+            base_url=payload.base_url.strip().rstrip("/"),
+            model_name=payload.model_name.strip(),
+            api_key_ciphertext=ciphertext,
+            is_selected=False,
+        )
         session.add(row)
         await session.commit()
         await session.refresh(row)
@@ -439,13 +473,17 @@ async def update_model_config(config_id: int, payload: ModelConfigInput) -> dict
         row = await find_model_config(session, config_id)
         if row is None:
             raise HTTPException(status_code=404, detail="找不到该模型配置。")
-        duplicate = await session.execute(select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip(), ModelConfigRow.id != config_id))
+        duplicate = await session.execute(
+            select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip(), ModelConfigRow.id != config_id)
+        )
         if duplicate.scalar_one_or_none():
             raise HTTPException(status_code=409, detail="该配置名称已存在。")
         row.name = payload.name.strip()
         new_base_url = payload.base_url.strip().rstrip("/")
         new_model_name = payload.model_name.strip()
-        changed_request_config = row.base_url != new_base_url or row.model_name != new_model_name or bool(payload.api_key)
+        changed_request_config = (
+            row.base_url != new_base_url or row.model_name != new_model_name or bool(payload.api_key)
+        )
         if row.base_url != new_base_url:
             row.consented_base_url = None
         row.base_url = new_base_url
@@ -532,10 +570,19 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
             api_key = decrypt_api_key(row.api_key_ciphertext)
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
-    request_body = {"model": model_name, "messages": [{"role": "user", "content": "Reply with exactly OK."}], "max_tokens": 4, "stream": False}
+    request_body = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+        "max_tokens": 4,
+        "stream": False,
+    }
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body)
+            response = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            )
         if response.is_error:
             category = "认证失败" if response.status_code in {401, 403} else "服务暂不可用"
             return {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
@@ -562,15 +609,20 @@ def filter_identity_info(text: str, allow_identity_info: bool) -> str:
         return "[已过滤身份信息]"
 
     filtered = re.sub(r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)", filter_phone, filtered)
-    return re.sub(r"(?im)^\s*(?:姓名|姓名：|电话|手机|邮箱|电子邮件|住址|地址)\s*[:：].*$", "[已过滤身份信息]", filtered)
-
+    return re.sub(
+        r"(?im)^\s*(?:姓名|姓名：|电话|手机|邮箱|电子邮件|住址|地址)\s*[:：].*$", "[已过滤身份信息]", filtered
+    )
 
 
 async def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
     row = await session.get(ResumeRow, payload_resume_id)
     if row is None:
         raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
-    if row.parse_status != "parsed" or row.parsed_from_raw_revision != row.raw_revision or row.raw_revision != raw_revision:
+    if (
+        row.parse_status != "parsed"
+        or row.parsed_from_raw_revision != row.raw_revision
+        or row.raw_revision != raw_revision
+    ):
         raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能发起全文润色。")
     return row
 
@@ -631,11 +683,20 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
             config_id=config.id,
             config_revision=config.config_revision,
             input_snapshot=json.dumps(snapshot, ensure_ascii=False),
-            operation_params=json.dumps({"operation": "full_resume_polish", "allow_identity_info": payload.allow_identity_info}, ensure_ascii=False),
+            operation_params=json.dumps(
+                {"operation": "full_resume_polish", "allow_identity_info": payload.allow_identity_info},
+                ensure_ascii=False,
+            ),
         )
         session.add(task)
         await session.commit()
-        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision, "status": "created"}
+        return {
+            "task_id": task_id,
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+            "status": "created",
+        }
 
 
 def operation_snapshot(payload: EntryOptimizationInput) -> dict[str, Any]:
@@ -668,18 +729,26 @@ def full_resume_snapshot(parsed: dict[str, Any], allow_identity_info: bool) -> d
         entries = section.get("entries") or []
         if section.get("type") == "personal_info" and not allow_identity_info and entries:
             entries = ["[已过滤身份信息]"]
-        sections.append({
-            "type": section.get("type"),
-            "title": section.get("title"),
-            "order": section.get("order"),
-            "entries": [filter_text(entry) for entry in entries],
-        })
+        sections.append(
+            {
+                "type": section.get("type"),
+                "title": section.get("title"),
+                "order": section.get("order"),
+                "entries": [filter_text(entry) for entry in entries],
+            }
+        )
     unrecognized = []
     for segment in parsed.get("unrecognizedSegments") or []:
         filtered_segment = filter_text(segment)
         if not allow_identity_info:
-            filtered_segment = re.sub(r"(?m)^\s*#{1,6}\s*[\u4e00-\u9fff]{2,4}\s*$", "[已过滤身份信息]", filtered_segment)
-            filtered_segment = re.sub(r"(?im)^\s*(?:姓名|联系电话|手机|电话|邮箱|电子邮件|住址|家庭住址|地址)\s*[：:]\s*.*$", "[已过滤身份信息]", filtered_segment)
+            filtered_segment = re.sub(
+                r"(?m)^\s*#{1,6}\s*[\u4e00-\u9fff]{2,4}\s*$", "[已过滤身份信息]", filtered_segment
+            )
+            filtered_segment = re.sub(
+                r"(?im)^\s*(?:姓名|联系电话|手机|电话|邮箱|电子邮件|住址|家庭住址|地址)\s*[：:]\s*.*$",
+                "[已过滤身份信息]",
+                filtered_segment,
+            )
         unrecognized.append(filtered_segment)
     return {
         "scope": "full_current_resume",
@@ -697,7 +766,12 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         resume = await session.get(ResumeRow, payload.resume_id)
         if config is None or not config.api_key_ciphertext:
             raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
-        if resume is None or resume.parse_status != "parsed" or resume.parsed_from_raw_revision != resume.raw_revision or resume.raw_revision != payload.raw_revision:
+        if (
+            resume is None
+            or resume.parse_status != "parsed"
+            or resume.parsed_from_raw_revision != resume.raw_revision
+            or resume.raw_revision != payload.raw_revision
+        ):
             raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再发起优化。")
         if config.consented_base_url != config.base_url:
             raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
@@ -723,11 +797,24 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
             config_id=config.id,
             config_revision=config.config_revision,
             input_snapshot=json.dumps(snapshot, ensure_ascii=False),
-            operation_params=json.dumps({"section_type": payload.section_type, "entry_index": payload.entry_index, "additional_request": payload.additional_request}, ensure_ascii=False),
+            operation_params=json.dumps(
+                {
+                    "section_type": payload.section_type,
+                    "entry_index": payload.entry_index,
+                    "additional_request": payload.additional_request,
+                },
+                ensure_ascii=False,
+            ),
         )
         session.add(task)
         await session.commit()
-        return {"task_id": task_id, "input_snapshot": snapshot, "service": config.base_url, "config_revision": config.config_revision, "status": "created"}
+        return {
+            "task_id": task_id,
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+            "status": "created",
+        }
 
 
 @app.get("/api/optimization-tasks/{task_id}")
@@ -736,7 +823,13 @@ async def get_optimization_task(task_id: str) -> dict[str, Any]:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
-        return {"task_id": task.id, "status": task.status, "output": task.output_text if task.status == "succeeded" else None, "error_category": task.error_category, "record": json.loads(task.record_json) if task.record_json else None}
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "output": task.output_text if task.status == "succeeded" else None,
+            "error_category": task.error_category,
+            "record": json.loads(task.record_json) if task.record_json else None,
+        }
 
 
 @app.get("/api/optimization-tasks/{task_id}/events")
@@ -746,9 +839,14 @@ async def stream_optimization_task(task_id: str) -> StreamingResponse:
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
                 if task is None:
-                    yield "event: error\ndata: {\"category\":\"任务不存在\"}\n\n"
+                    yield 'event: error\ndata: {"category":"任务不存在"}\n\n'
                     return
-                payload = {"task_id": task.id, "status": task.status, "output": task.output_text, "error_category": task.error_category}
+                payload = {
+                    "task_id": task.id,
+                    "status": task.status,
+                    "output": task.output_text,
+                    "error_category": task.error_category,
+                }
                 yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
                     return
@@ -760,9 +858,11 @@ async def stream_optimization_task(task_id: str) -> StreamingResponse:
                 task.output_text = None
                 task.error_category = "生成任务超时"
                 await session.commit()
-        yield "event: status\ndata: {\"status\":\"timeout\",\"error_category\":\"生成任务超时\"}\n\n"
+        yield 'event: status\ndata: {"status":"timeout","error_category":"生成任务超时"}\n\n'
 
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 async def diagnosis_request_context(
@@ -774,7 +874,12 @@ async def diagnosis_request_context(
         raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
     if not config.is_selected:
         raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起诊断。")
-    if resume is None or resume.parse_status != "parsed" or resume.parsed_from_raw_revision != resume.raw_revision or resume.raw_revision != payload.raw_revision:
+    if (
+        resume is None
+        or resume.parse_status != "parsed"
+        or resume.parsed_from_raw_revision != resume.raw_revision
+        or resume.raw_revision != payload.raw_revision
+    ):
         raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起诊断。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
@@ -803,7 +908,9 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     for dimension in dimensions:
         score = dimension.get("score")
         evidence = dimension.get("evidence")
-        if score is not None and (not isinstance(score, (int, float)) or isinstance(score, bool) or score < 0 or score > 100):
+        if score is not None and (
+            not isinstance(score, (int, float)) or isinstance(score, bool) or score < 0 or score > 100
+        ):
             raise ValueError("诊断分数必须在 0 到 100 之间，或标记为信息不足。")
         if score is not None:
             scores.append(float(score))
@@ -811,7 +918,11 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
             raise ValueError("每个诊断维度都必须有名称。")
         if not isinstance(dimension.get("basis"), str) or not dimension["basis"].strip():
             raise ValueError("每个诊断维度都必须说明可观察的判断依据。")
-        if not isinstance(evidence, list) or not evidence or not all(isinstance(item, str) and item.strip() for item in evidence):
+        if (
+            not isinstance(evidence, list)
+            or not evidence
+            or not all(isinstance(item, str) and item.strip() for item in evidence)
+        ):
             raise ValueError("每个诊断维度都必须提供可观察证据。")
         normalized.append({**dimension, "status": "insufficient" if score is None else "scored", "score": score})
     issues = parsed.get("issues")
@@ -830,7 +941,11 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     overall = parsed.get("overall_score")
     if len(scores) == 3:
         expected = sum(scores) / 3
-        if not isinstance(overall, (int, float)) or isinstance(overall, bool) or abs(float(overall) - expected) > 0.000001:
+        if (
+            not isinstance(overall, (int, float))
+            or isinstance(overall, bool)
+            or abs(float(overall) - expected) > 0.000001
+        ):
             raise ValueError("综合分必须是三个维度分数的算术平均值。")
     elif overall is not None:
         raise ValueError("任一维度信息不足时不计算综合分。")
@@ -897,7 +1012,12 @@ async def run_diagnosis_task(task_id: str) -> None:
         content_parts: list[str] = []
         completed = False
         async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream("POST", f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body) as response:
+            async with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            ) as response:
                 if response.is_error:
                     category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
                     raise ValueError(category)
@@ -940,11 +1060,31 @@ async def run_diagnosis_task(task_id: str) -> None:
                     task.output_text = None
                 else:
                     record_id = uuid.uuid4().hex
-                    record = DiagnosisRecordRow(id=record_id, task_id=task.id, raw_revision=task.raw_revision, structure_revision=structure_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), diagnosis_json=json.dumps(diagnosis, ensure_ascii=False), config_revision=task.config_revision, created_at=datetime.now(timezone.utc).isoformat())
+                    record = DiagnosisRecordRow(
+                        id=record_id,
+                        task_id=task.id,
+                        raw_revision=task.raw_revision,
+                        structure_revision=structure_revision,
+                        input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+                        diagnosis_json=json.dumps(diagnosis, ensure_ascii=False),
+                        config_revision=task.config_revision,
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                    )
                     session.add(record)
                     task.status = "succeeded"
                     task.output_text = None
-                    task.record_json = json.dumps({"id": record_id, "type": "resume_diagnosis", "raw_revision": task.raw_revision, "structure_revision": structure_revision, "input_snapshot": snapshot, "diagnosis": diagnosis, "config_revision": task.config_revision}, ensure_ascii=False)
+                    task.record_json = json.dumps(
+                        {
+                            "id": record_id,
+                            "type": "resume_diagnosis",
+                            "raw_revision": task.raw_revision,
+                            "structure_revision": structure_revision,
+                            "input_snapshot": snapshot,
+                            "diagnosis": diagnosis,
+                            "config_revision": task.config_revision,
+                        },
+                        ensure_ascii=False,
+                    )
             await session.commit()
     except (httpx.HTTPError, ValueError, json.JSONDecodeError):
         async with SessionFactory() as session:
@@ -972,7 +1112,6 @@ async def run_optimization_task(task_id: str) -> None:
             return
         base_url = config.base_url
         model_name = config.model_name
-        config_revision = config.config_revision
         try:
             api_key = decrypt_api_key(config.api_key_ciphertext)
         except RuntimeError:
@@ -988,10 +1127,21 @@ async def run_optimization_task(task_id: str) -> None:
         else:
             request_content = json.dumps(snapshot, ensure_ascii=False)
             system_instruction = "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"
-        request_body = {"model": model_name, "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": request_content}], "stream": False}
+        request_body = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": request_content},
+            ],
+            "stream": False,
+        }
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=request_body)
+            response = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            )
         if response.is_error:
             category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
             async with SessionFactory() as session:
@@ -1004,7 +1154,7 @@ async def run_optimization_task(task_id: str) -> None:
             return
         data = response.json()
         choices = data.get("choices") or []
-        content = ((choices[0].get("message") or {}).get("content") if choices else None)
+        content = (choices[0].get("message") or {}).get("content") if choices else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("模型响应没有完整内容")
         async with SessionFactory() as session:
@@ -1020,11 +1170,31 @@ async def run_optimization_task(task_id: str) -> None:
                 record_id = uuid.uuid4().hex
                 operation_type = "full_resume_polish" if is_full_resume else "entry_optimization"
                 structure_revision = json.loads(task.operation_params or "{}").get("structure_revision", 1)
-                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type=operation_type, raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision, structure_revision=structure_revision, created_at=datetime.now(timezone.utc).isoformat())
+                record = OptimizationRecordRow(
+                    id=record_id,
+                    task_id=task.id,
+                    operation_type=operation_type,
+                    raw_revision=task.raw_revision,
+                    input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+                    output_text=content,
+                    config_revision=task.config_revision,
+                    structure_revision=structure_revision,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
                 session.add(record)
                 task.output_text = content
                 task.status = "succeeded"
-                task.record_json = json.dumps({"id": record_id, "type": operation_type, "input_snapshot": snapshot, "output": content, "raw_revision": task.raw_revision, "config_revision": task.config_revision}, ensure_ascii=False)
+                task.record_json = json.dumps(
+                    {
+                        "id": record_id,
+                        "type": operation_type,
+                        "input_snapshot": snapshot,
+                        "output": content,
+                        "raw_revision": task.raw_revision,
+                        "config_revision": task.config_revision,
+                    },
+                    ensure_ascii=False,
+                )
             await session.commit()
     except (httpx.HTTPError, ValueError):
         async with SessionFactory() as session:
@@ -1051,7 +1221,9 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
 @app.post("/api/diagnosis-preview")
 async def preview_diagnosis(payload: DiagnosisPreviewInput) -> dict[str, Any]:
     async with SessionFactory() as session:
-        config, resume, snapshot = await diagnosis_request_context(session, payload, require_outbound_confirmation=False)
+        config, resume, snapshot = await diagnosis_request_context(
+            session, payload, require_outbound_confirmation=False
+        )
         if resume.structure_revision != payload.structure_revision:
             raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后预览。")
         return {
@@ -1076,7 +1248,14 @@ async def create_diagnosis_task(payload: DiagnosisInput) -> dict[str, Any]:
             config_id=config.id,
             config_revision=config.config_revision,
             input_snapshot=json.dumps(snapshot, ensure_ascii=False),
-            operation_params=json.dumps({"section_type": "full_current_resume", "allow_identity_info": payload.allow_identity_info, "structure_revision": resume.structure_revision}, ensure_ascii=False),
+            operation_params=json.dumps(
+                {
+                    "section_type": "full_current_resume",
+                    "allow_identity_info": payload.allow_identity_info,
+                    "structure_revision": resume.structure_revision,
+                },
+                ensure_ascii=False,
+            ),
         )
         session.add(task)
         await session.commit()
@@ -1149,9 +1328,15 @@ async def stream_diagnosis_task(task_id: str) -> StreamingResponse:
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
                 if task is None:
-                    yield "event: error\ndata: {\"category\":\"任务不存在\"}\n\n"
+                    yield 'event: error\ndata: {"category":"任务不存在"}\n\n'
                     return
-                payload = {"task_id": task.id, "status": task.status, "output": task.output_text if task.status == "running" else None, "record": json.loads(task.record_json) if task.record_json else None, "error_category": task.error_category}
+                payload = {
+                    "task_id": task.id,
+                    "status": task.status,
+                    "output": task.output_text if task.status == "running" else None,
+                    "record": json.loads(task.record_json) if task.record_json else None,
+                    "error_category": task.error_category,
+                }
                 yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
                     return
@@ -1164,9 +1349,11 @@ async def stream_diagnosis_task(task_id: str) -> StreamingResponse:
                 task.record_json = None
                 task.error_category = "生成任务超时"
                 await session.commit()
-        yield "event: status\ndata: {\"status\":\"timeout\",\"error_category\":\"生成任务超时\"}\n\n"
+        yield 'event: status\ndata: {"status":"timeout","error_category":"生成任务超时"}\n\n'
 
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 @app.post("/api/diagnosis-tasks/{task_id}/start")
@@ -1212,9 +1399,31 @@ async def list_results() -> dict[str, Any]:
             else:
                 title = "全文润色 · 全部模块"
                 scope = "当前结构化简历全文"
-            records.append({"id": row.id, "task_id": row.task_id, "type": row.operation_type, "title": title, "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": scope})
+            records.append(
+                {
+                    "id": row.id,
+                    "task_id": row.task_id,
+                    "type": row.operation_type,
+                    "title": title,
+                    "created_at": row.created_at,
+                    "raw_revision": row.raw_revision,
+                    "structure_revision": row.structure_revision,
+                    "scope": scope,
+                }
+            )
         for row in diagnosis_rows:
-            records.append({"id": row.id, "task_id": row.task_id, "type": "resume_diagnosis", "title": "全文诊断 · 全部模块", "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": "当前结构化简历全文"})
+            records.append(
+                {
+                    "id": row.id,
+                    "task_id": row.task_id,
+                    "type": "resume_diagnosis",
+                    "title": "全文诊断 · 全部模块",
+                    "created_at": row.created_at,
+                    "raw_revision": row.raw_revision,
+                    "structure_revision": row.structure_revision,
+                    "scope": "当前结构化简历全文",
+                }
+            )
         records.sort(key=lambda item: item["created_at"], reverse=True)
         return {"records": records}
 
@@ -1222,42 +1431,55 @@ async def list_results() -> dict[str, Any]:
 @app.get("/api/diagnosis-records")
 async def list_diagnosis_records() -> dict[str, Any]:
     async with SessionFactory() as session:
-        rows = (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.created_at.desc()))).scalars().all()
-        return {"records": [
-            {
-                "id": row.id,
-                "task_id": row.task_id,
-                "type": "resume_diagnosis",
-                "title": "全文诊断 · 全部模块",
-                "created_at": row.created_at,
-                "raw_revision": row.raw_revision,
-                "structure_revision": row.structure_revision,
-                "scope": "当前结构化简历全文",
-                "input_snapshot": json.loads(row.input_snapshot),
-                "diagnosis": json.loads(row.diagnosis_json),
-                "config_revision": row.config_revision,
-            }
-            for row in rows
-        ]}
+        rows = (
+            (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.created_at.desc())))
+            .scalars()
+            .all()
+        )
+        return {
+            "records": [
+                {
+                    "id": row.id,
+                    "task_id": row.task_id,
+                    "type": "resume_diagnosis",
+                    "title": "全文诊断 · 全部模块",
+                    "created_at": row.created_at,
+                    "raw_revision": row.raw_revision,
+                    "structure_revision": row.structure_revision,
+                    "scope": "当前结构化简历全文",
+                    "input_snapshot": json.loads(row.input_snapshot),
+                    "diagnosis": json.loads(row.diagnosis_json),
+                    "config_revision": row.config_revision,
+                }
+                for row in rows
+            ]
+        }
 
 
 @app.get("/api/optimization-records")
 async def list_optimization_records() -> dict[str, Any]:
     async with SessionFactory() as session:
-        rows = (await session.execute(select(OptimizationRecordRow).order_by(OptimizationRecordRow.created_at.desc()))).scalars().all()
-        return {"records": [
-            {
-                "id": row.id,
-                "task_id": row.task_id,
-                "type": row.operation_type,
-                "created_at": row.created_at,
-                "raw_revision": row.raw_revision,
-                "structure_revision": row.structure_revision,
-                "input_snapshot": json.loads(row.input_snapshot),
-                "output": row.output_text,
-                "config_revision": row.config_revision,
-            } for row in rows
-        ]}
+        rows = (
+            (await session.execute(select(OptimizationRecordRow).order_by(OptimizationRecordRow.created_at.desc())))
+            .scalars()
+            .all()
+        )
+        return {
+            "records": [
+                {
+                    "id": row.id,
+                    "task_id": row.task_id,
+                    "type": row.operation_type,
+                    "created_at": row.created_at,
+                    "raw_revision": row.raw_revision,
+                    "structure_revision": row.structure_revision,
+                    "input_snapshot": json.loads(row.input_snapshot),
+                    "output": row.output_text,
+                    "config_revision": row.config_revision,
+                }
+                for row in rows
+            ]
+        }
 
 
 @app.delete("/api/diagnosis-records/{record_id}")
@@ -1284,7 +1506,21 @@ async def get_diagnosis_record(record_id: str) -> dict[str, Any]:
         row = await session.get(DiagnosisRecordRow, record_id)
         if row is None:
             raise HTTPException(status_code=404, detail="诊断记录不存在。")
-        return {"record": {"id": row.id, "task_id": row.task_id, "type": "resume_diagnosis", "title": "全文诊断 · 全部模块", "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": "当前结构化简历全文", "input_snapshot": json.loads(row.input_snapshot), "diagnosis": json.loads(row.diagnosis_json), "config_revision": row.config_revision}}
+        return {
+            "record": {
+                "id": row.id,
+                "task_id": row.task_id,
+                "type": "resume_diagnosis",
+                "title": "全文诊断 · 全部模块",
+                "created_at": row.created_at,
+                "raw_revision": row.raw_revision,
+                "structure_revision": row.structure_revision,
+                "scope": "当前结构化简历全文",
+                "input_snapshot": json.loads(row.input_snapshot),
+                "diagnosis": json.loads(row.diagnosis_json),
+                "config_revision": row.config_revision,
+            }
+        }
 
 
 @app.get("/api/optimization-records/{record_id}")
@@ -1301,7 +1537,21 @@ async def get_optimization_record(record_id: str) -> dict[str, Any]:
         else:
             title = "全文润色 · 全部模块"
             scope = "当前结构化简历全文"
-        return {"record": {"id": row.id, "task_id": row.task_id, "type": row.operation_type, "title": title, "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": scope, "input_snapshot": snapshot, "output": row.output_text, "config_revision": row.config_revision}}
+        return {
+            "record": {
+                "id": row.id,
+                "task_id": row.task_id,
+                "type": row.operation_type,
+                "title": title,
+                "created_at": row.created_at,
+                "raw_revision": row.raw_revision,
+                "structure_revision": row.structure_revision,
+                "scope": scope,
+                "input_snapshot": snapshot,
+                "output": row.output_text,
+                "config_revision": row.config_revision,
+            }
+        }
 
 
 @app.delete("/api/optimization-records/{record_id}")
@@ -1355,9 +1605,15 @@ async def delete_current_resume() -> dict[str, Any]:
         resume = await current_row(session)
         if resume is None:
             raise HTTPException(status_code=404, detail="当前没有简历。")
-        running_tasks = (await session.execute(
-            select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
-        )).scalars().all()
+        running_tasks = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+                )
+            )
+            .scalars()
+            .all()
+        )
         for task in running_tasks:
             task.status = "cancelled"
             task.output_text = None
@@ -1380,9 +1636,15 @@ async def delete_current_resume() -> dict[str, Any]:
 @app.delete("/api/clear-all")
 async def clear_all_local_data() -> dict[str, Any]:
     async with SessionFactory() as session:
-        running_tasks = (await session.execute(
-            select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
-        )).scalars().all()
+        running_tasks = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+                )
+            )
+            .scalars()
+            .all()
+        )
         for task in running_tasks:
             task.status = "cancelled"
             task.output_text = None
@@ -1433,7 +1695,15 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
     async with SessionFactory() as session:
         row = await current_row(session)
         if row is None:
-            row = ResumeRow(id=1, raw_text=payload.raw_text, parsed_json=None, parse_status="parse_failed", raw_revision=1, structure_revision=0, parsed_from_raw_revision=0)
+            row = ResumeRow(
+                id=1,
+                raw_text=payload.raw_text,
+                parsed_json=None,
+                parse_status="parse_failed",
+                raw_revision=1,
+                structure_revision=0,
+                parsed_from_raw_revision=0,
+            )
             session.add(row)
         else:
             row.raw_revision += 1
@@ -1517,7 +1787,15 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
     async with SessionFactory() as session:
         row = await current_row(session)
         if row is None:
-            row = ResumeRow(id=1, raw_text=payload.raw_text, parsed_json=json.dumps(parsed, ensure_ascii=False), parse_status="parsed", raw_revision=1, structure_revision=1, parsed_from_raw_revision=1)
+            row = ResumeRow(
+                id=1,
+                raw_text=payload.raw_text,
+                parsed_json=json.dumps(parsed, ensure_ascii=False),
+                parse_status="parsed",
+                raw_revision=1,
+                structure_revision=1,
+                parsed_from_raw_revision=1,
+            )
             session.add(row)
         else:
             if payload.raw_revision != row.raw_revision or payload.structure_revision != row.structure_revision:
