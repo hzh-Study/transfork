@@ -50,6 +50,38 @@ npm run lint        # ESLint 前端代码
 npm run build       # TypeScript 检查 + Vite 生产构建
 npm run test:e2e    # Playwright 浏览器测试（需要 FastAPI + MySQL 运行）
 npm run test:e2e:mock  # Playwright 浏览器测试 + Mock API（无需 Python/Docker）
+pytest -q            # 后端 API/验收测试（需要 MySQL；见 backend/tests/）
 ```
 
-浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。`test:e2e:mock` 使用 Node.js Mock API 服务器模拟后端接口，可在无 Python/Docker 环境中验证前端交互逻辑。
+浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。`test:e2e:mock` 使用 Node.js Mock API 服务器模拟后端接口，可在无 Python/Docker 环境中验证前端交互逻辑（结构性依赖真实后端的 spec 在 mock 模式下按 `MOCK_API` 守卫跳过）。
+
+## 无 Docker 的便携验收环境（本机替代方案）
+
+本机没有 Docker 时，用便携 ZIP 版 MySQL + 用户级 Python 搭出与 Compose 等价的验收环境（曾用于完成 offresume-mvp 全部票据的真实环境验收）。目录约定（`offresume-env/` 与仓库同级，不入库）：
+
+```
+offresume-env/
+├── mysql/mysql-8.0.42-winx64/   # MySQL ZIP 解压（无 unzip 时用 python -m zipfile -e）
+├── mysql-data/                  # mysqld --initialize-insecure 生成的数据目录
+├── enc.key                      # OFFRESUME_ENCRYPTION_KEY（Fernet 密钥，不入库）
+└── put-resume.json 等           # 验收时的请求体临时文件
+```
+
+```sh
+# 1. 启动 MySQL（等价 docker compose up -d mysql；端口 3306，凭据同 compose 默认值）
+mysql/mysql-8.0.42-winx64/bin/mysqld.exe --no-defaults \
+  --basedir=<abs>/mysql/mysql-8.0.42-winx64 --datadir=<abs>/mysql-data \
+  --port=3306 --bind-address=127.0.0.1 --console
+
+# 2. 建库建用户（root 初始无密码）
+mysql.exe -u root -e "CREATE DATABASE offresume; CREATE USER 'offresume'@'%' IDENTIFIED BY 'offresume'; GRANT ALL ON offresume.* TO 'offresume'@'%';"
+
+# 3. venv + 依赖（Python 3.12；WindowsApps 里的 python 是商店假桩，用绝对路径）
+python -m venv .venv && .venv/Scripts/python.exe -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+# 4. 启动后端（密钥从 enc.key 读）
+export OFFRESUME_ENCRYPTION_KEY=$(cat ../offresume-env/enc.key)
+.venv/Scripts/python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+约定：pytest 默认库 `offresume_test_a`（并行套件用 `_b`），验收子进程用 `offresume_acc`，E2E 用 `offresume_e2e`；端口 8001 留给重启持久化测试、8002 给验收 E2E、18080 给 mock。Windows 怪癖：GBK 控制台跑 pip/pytest 前设 `PYTHONIOENCODING=utf-8` 可消编码报错；Git Bash 的 `/tmp` 路径 Windows Python 看不见。验收报告与代码地图存放在仓库外 `offresume-impl-notes/`（exploration.md、acceptance-api.md、acceptance-e2e.md）。
