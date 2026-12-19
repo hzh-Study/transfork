@@ -152,6 +152,7 @@ class GenerationTaskRow(Base):
     output_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_category: Mapped[str | None] = mapped_column(String(128), nullable=True)
     record_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_deleted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class ResumeRow(Base):
@@ -307,8 +308,11 @@ async def lifespan(_: FastAPI):
             "CREATE TABLE IF NOT EXISTS generation_tasks ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_type VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL, "
             "raw_revision INT NOT NULL, config_id INT NOT NULL, config_revision INT NOT NULL, input_snapshot TEXT NOT NULL, "
-            "operation_params TEXT NOT NULL, output_text TEXT NULL, error_category VARCHAR(128) NULL, record_json TEXT NULL)"
+            "operation_params TEXT NOT NULL, output_text TEXT NULL, error_category VARCHAR(128) NULL, record_json TEXT NULL, result_deleted_at VARCHAR(40) NULL)"
         )
+        result_col = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks LIKE 'result_deleted_at'")
+        if result_col.first() is None:
+            await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN result_deleted_at VARCHAR(40) NULL")
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS optimization_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
@@ -1262,6 +1266,13 @@ async def delete_diagnosis_record(record_id: str) -> dict[str, bool]:
         row = await session.get(DiagnosisRecordRow, record_id)
         if row is None:
             raise HTTPException(status_code=404, detail="诊断记录不存在。")
+        task = await session.get(GenerationTaskRow, row.task_id)
+        if task is not None:
+            task.status = "result_deleted"
+            task.output_text = None
+            task.record_json = None
+            task.input_snapshot = json.dumps({"scope": "deleted"})
+            task.result_deleted_at = datetime.now(timezone.utc).isoformat()
         await session.delete(row)
         await session.commit()
         return {"deleted": True}
@@ -1299,6 +1310,13 @@ async def delete_optimization_record(record_id: str) -> dict[str, bool]:
         row = await session.get(OptimizationRecordRow, record_id)
         if row is None:
             raise HTTPException(status_code=404, detail="优化记录不存在。")
+        task = await session.get(GenerationTaskRow, row.task_id)
+        if task is not None:
+            task.status = "result_deleted"
+            task.output_text = None
+            task.record_json = None
+            task.input_snapshot = json.dumps({"scope": "deleted"})
+            task.result_deleted_at = datetime.now(timezone.utc).isoformat()
         await session.delete(row)
         await session.commit()
         return {"deleted": True}
@@ -1316,6 +1334,73 @@ async def cancel_optimization_task(task_id: str) -> dict[str, str]:
             task.error_category = "用户已取消"
             await session.commit()
         return {"task_id": task.id, "status": task.status}
+
+
+@app.delete("/api/generation-tasks/{task_id}")
+async def delete_generation_task(task_id: str) -> dict[str, bool]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status in {"created", "running"}:
+            raise HTTPException(status_code=409, detail="只能删除已进入终态的任务。")
+        await session.delete(task)
+        await session.commit()
+        return {"deleted": True}
+
+
+@app.delete("/api/resume/current")
+async def delete_current_resume() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        resume = await current_row(session)
+        if resume is None:
+            raise HTTPException(status_code=404, detail="当前没有简历。")
+        running_tasks = (await session.execute(
+            select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+        )).scalars().all()
+        for task in running_tasks:
+            task.status = "cancelled"
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "简历已被删除"
+        optimization_rows = (await session.execute(select(OptimizationRecordRow))).scalars().all()
+        for row in optimization_rows:
+            await session.delete(row)
+        diagnosis_rows = (await session.execute(select(DiagnosisRecordRow))).scalars().all()
+        for row in diagnosis_rows:
+            await session.delete(row)
+        tasks = (await session.execute(select(GenerationTaskRow))).scalars().all()
+        for task in tasks:
+            await session.delete(task)
+        await session.delete(resume)
+        await session.commit()
+        return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
+
+
+@app.delete("/api/clear-all")
+async def clear_all_local_data() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        running_tasks = (await session.execute(
+            select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+        )).scalars().all()
+        for task in running_tasks:
+            task.status = "cancelled"
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "本地数据已清空"
+        for model_config in (await session.execute(select(ModelConfigRow))).scalars().all():
+            await session.delete(model_config)
+        for row in (await session.execute(select(OptimizationRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(DiagnosisRecordRow))).scalars().all():
+            await session.delete(row)
+        for task in (await session.execute(select(GenerationTaskRow))).scalars().all():
+            await session.delete(task)
+        resume = await current_row(session)
+        if resume is not None:
+            await session.delete(resume)
+        await session.commit()
+        return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
 
 
 @app.get("/api/health")

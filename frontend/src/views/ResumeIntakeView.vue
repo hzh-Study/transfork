@@ -5,6 +5,7 @@ import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
 import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, startOptimizationTask } from '../domain/optimization-api'
+import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
 import type { FullResumePreview, OptimizationTask } from '../domain/optimization-api'
 
 const store = useResumeStore()
@@ -260,11 +261,37 @@ async function copyUnsavedDraft() {
 }
 
 watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
+
+const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
+
+function beginDeleteResume() { confirmDialog.value = 'delete-resume' }
+function beginClearAll() { confirmDialog.value = 'clear-all' }
+
+async function confirmDeleteResume() {
+  try {
+    await deleteCurrentResume()
+    store.resume = null
+    draft.value = ''
+    store.error = '当前简历及其关联数据已永久删除。'
+  } catch (cause) { store.error = cause instanceof Error ? cause.message : '删除失败。' }
+  finally { confirmDialog.value = null }
+}
+
+async function confirmClearAll() {
+  try {
+    await clearAllLocalData()
+    store.resume = null
+    draft.value = ''
+    modelConfigs.value = []
+    store.error = '全部本地数据已清空。已发送到模型服务的内容无法由本地清除撤回。'
+  } catch (cause) { store.error = cause instanceof Error ? cause.message : '清空失败。' }
+  finally { confirmDialog.value = null }
+}
 </script>
 
 <template>
   <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-10 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6"><div><p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">OffResume 简历录入</h1><p class="mt-2 max-w-2xl text-slate-600">简历保存在此实例的本地数据库。首次解析由本地规则完成，不会调用模型服务。</p></div><span class="rounded-full bg-teal-50 px-4 py-2 text-sm font-medium text-teal-800">本地存储 · 无模型请求</span></header>
+    <header class="mb-10 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6"><div><p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">OffResume 简历录入</h1><p class="mt-2 max-w-2xl text-slate-600">简历保存在此实例的本地数据库。首次解析由本地规则完成，不会调用模型服务。</p></div><div class="flex items-center gap-3"><el-button v-if="hasResume" size="small" type="danger" plain @click="beginDeleteResume">删除当前简历</el-button><el-button size="small" type="danger" @click="beginClearAll">清空全部数据</el-button><span class="rounded-full bg-teal-50 px-4 py-2 text-sm font-medium text-teal-800">本地存储 · 无模型请求</span></div></header>
     <section class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(320px,0.8fr)]">
       <el-card shadow="never" class="!rounded-2xl !border-slate-200"><template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
         <form @submit.prevent="submit"><label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
@@ -280,5 +307,19 @@ watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resu
     <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
     <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><el-button v-if="!optimizationTask" @click="cancelOptimizationPreview">取消</el-button><el-button v-if="!optimizationTask" type="primary" @click="confirmOptimization">确认并发送</el-button><el-button v-else @click="optimizationOpen = false">关闭</el-button></template></el-dialog>
     <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><el-button v-if="!polishTask" @click="cancelFullResumePolish">取消</el-button><el-button v-if="!polishTask && polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button><el-button v-if="polishTask" @click="cancelFullResumePolish">关闭</el-button></template></el-dialog>
+
+    <el-dialog v-model="confirmDialog" title="确认操作" width="min(480px, 92vw)" :close-on-click-modal="false">
+      <template v-if="confirmDialog === 'delete-resume'">
+        <p class="leading-6 text-slate-700">确认永久删除当前简历及其关联的全部优化记录、诊断记录和生成任务吗？此操作不可撤销，应用内不提供恢复。</p>
+      </template>
+      <template v-else-if="confirmDialog === 'clear-all'">
+        <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除简历、全部优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>
+      </template>
+      <template #footer>
+        <el-button @click="confirmDialog = null">取消</el-button>
+        <el-button v-if="confirmDialog === 'delete-resume'" type="danger" @click="confirmDeleteResume">确认删除</el-button>
+        <el-button v-else type="danger" @click="confirmClearAll">确认清空</el-button>
+      </template>
+    </el-dialog>
   </main>
 </template>

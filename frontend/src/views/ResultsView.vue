@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults } from '../domain/results-api'
+import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults, deleteOptimizationRecord, deleteDiagnosisRecord } from '../domain/results-api'
 import type { CurrentResumeSource, DiagnosisResult, OptimizationResult, ResultRecord } from '../domain/results-api'
 
 const records = ref<ResultRecord[]>([])
@@ -67,6 +67,25 @@ async function openRecord(record: ResultRecord) {
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '读取结果详情失败。' }
 }
 
+const pendingDelete = ref<ResultRecord | null>(null)
+
+function beginDelete(record: ResultRecord) {
+  pendingDelete.value = record
+}
+
+async function confirmDelete() {
+  if (!pendingDelete.value) return
+  const record = pendingDelete.value
+  try {
+    if (record.type === 'resume_diagnosis') await deleteDiagnosisRecord(record.id)
+    else await deleteOptimizationRecord(record.id)
+    records.value = records.value.filter((r) => r.id !== record.id)
+    if (selected.value?.id === record.id) selected.value = null
+    error.value = `已永久删除记录：${record.title}`
+  } catch (cause) { error.value = cause instanceof Error ? cause.message : '删除失败。' }
+  finally { pendingDelete.value = null }
+}
+
 function chooseSource(event: Event) {
   const id = (event.target as HTMLSelectElement).value
   sourceId.value = id === '__current__' ? '' : id
@@ -115,7 +134,7 @@ function exportSelectedOptimization() {
         <p v-if="loading" class="py-10 text-center text-slate-500">正在读取结果记录…</p>
         <p v-else-if="!records.length" class="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-slate-500">暂无结果记录。</p>
         <article v-for="record in records" :key="record.id" class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-xs font-medium text-slate-500">{{ typeLabel(record) }} · {{ displayTime(record.created_at) }}</p><h2 class="mt-1 font-semibold text-slate-900">{{ record.title }}</h2><p class="mt-1 text-sm text-slate-600">{{ record.scope }} · 原文版本 {{ record.raw_revision }}</p></div><el-button size="small" @click="openRecord(record)">查看</el-button></div>
+          <div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-xs font-medium text-slate-500">{{ typeLabel(record) }} · {{ displayTime(record.created_at) }}</p><h2 class="mt-1 font-semibold text-slate-900">{{ record.title }}</h2><p class="mt-1 text-sm text-slate-600">{{ record.scope }} · 原文版本 {{ record.raw_revision }}</p></div><div class="flex gap-2"><el-button size="small" @click="openRecord(record)">查看</el-button><el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button></div></div>
         </article>
       </section>
 
@@ -137,5 +156,13 @@ function exportSelectedOptimization() {
         </section>
       </aside>
     </div>
+
+    <el-dialog v-model="pendingDelete" title="永久删除记录" width="min(480px, 92vw)" :close-on-click-modal="false">
+      <p class="leading-6 text-slate-700">确认永久删除记录“{{ pendingDelete?.title }}”吗？该记录及其输入快照将被永久移除，无法在应用内恢复。当前简历和其他记录不受影响。</p>
+      <template #footer>
+        <el-button @click="pendingDelete = null">取消</el-button>
+        <el-button type="danger" @click="confirmDelete">确认删除</el-button>
+      </template>
+    </el-dialog>
   </main>
 </template>
