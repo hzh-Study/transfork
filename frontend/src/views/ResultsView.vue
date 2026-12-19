@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults, deleteOptimizationRecord, deleteDiagnosisRecord } from '../domain/results-api'
-import type { CurrentResumeSource, DiagnosisResult, OptimizationResult, ResultRecord } from '../domain/results-api'
+import type { CurrentResumeSource, OptimizationResult, ResultRecord } from '../domain/results-api'
 
 const records = ref<ResultRecord[]>([])
 const loading = ref(false)

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
-import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, retryDiagnosisTask, startDiagnosisTask } from '../domain/diagnosis-api'
+import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, startDiagnosisTask } from '../domain/diagnosis-api'
 import type { DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
@@ -16,7 +16,6 @@ const status = ref('')
 const error = ref('')
 const finalPreview = ref('')
 const taskStatus = ref('')
-const retryPreview = ref<{ service: string; input_snapshot: unknown } | null>(null)
 const expectedOverall = computed<number | null>(() => {
   const dimensions = task.value?.record?.diagnosis.dimensions ?? []
   if (dimensions.length !== 3 || dimensions.some((dimension) => dimension.status === 'insufficient' || dimension.score === null)) return null

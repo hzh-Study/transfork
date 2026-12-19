@@ -46,8 +46,10 @@ Vite 在 `127.0.0.1:5173` 提供前端，并将 `/api` 请求代理到 `127.0.0.
 ## 检查
 
 ```sh
-npm run build
-npm run test:e2e
+npm run lint        # ESLint 前端代码
+npm run build       # TypeScript 检查 + Vite 生产构建
+npm run test:e2e    # Playwright 浏览器测试（需要 FastAPI + MySQL 运行）
+npm run test:e2e:mock  # Playwright 浏览器测试 + Mock API（无需 Python/Docker）
 ```
 
-浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。
+浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。`test:e2e:mock` 使用 Node.js Mock API 服务器模拟后端接口，可在无 Python/Docker 环境中验证前端交互逻辑。
