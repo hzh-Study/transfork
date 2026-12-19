@@ -1,3 +1,6 @@
+# 直接依赖必须 == 精确钉住。传递依赖若造成过破坏性升级（如 PyMySQL 1.2.x 改
+# ping(reconnect) 默认值打断 aiomysql 连接预检），必须显式列入本文件钉住其版本。
+# 任何改动后同步重新生成 requirements.lock.txt（命令见该文件头）。
 fastapi==0.115.12
 uvicorn[standard]==0.34.0
 sqlalchemy[asyncio]==2.0.40

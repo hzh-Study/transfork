@@ -42,7 +42,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+      # 从 lock 安装（含全部传递依赖，保证可复现；改依赖后按 lock 文件头重新生成）
+      - run: pip install -r backend/requirements.lock.txt
       - run: ruff check backend/
       - run: ruff format --check backend/
       # compileall（compile()）会校验 await 上下文；ast.parse 不会——不能改回

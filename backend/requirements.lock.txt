@@ -1,0 +1,46 @@
+# 完整锁定文件（pip freeze：直接依赖 + 全部传递依赖 + 开发工具）。CI 从本文件安装。
+# 重新生成（改 requirements.txt 或 requirements-dev.txt 之后必须同步）：
+#   .venv/Scripts/python.exe -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+#   .venv/Scripts/python.exe -m pip freeze > backend/requirements.lock.txt
+# 在 Windows 上生成；colorama 等平台专属包在 Linux 安装无害。
+aiomysql==0.2.0
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+colorama==0.4.6
+cryptography==44.0.2
+distro==1.9.0
+fastapi==0.115.12
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.28.1
+idna==3.22
+iniconfig==2.3.1
+jiter==0.21.0
+openai==1.76.0
+packaging==26.4
+pluggy==1.7.0
+pycparser==3.12
+pydantic==2.14.4
+pydantic-settings==2.9.1
+pydantic_core==2.50.5
+Pygments==2.21.0
+PyMySQL==1.1.3
+pytest==9.2.0
+pytest-asyncio==1.5.0
+python-dotenv==1.2.4
+PyYAML==6.0.5
+ruff==0.17.8
+sniffio==1.3.1
+SQLAlchemy==2.0.40
+starlette==0.46.2
+tqdm==4.70.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.34.0
+watchfiles==1.3.0
+websockets==17.4
