@@ -20,6 +20,8 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
   await page.getByRole('button', { name: '删除', exact: true }).first().click()
   await expect(confirmDialog).toBeVisible()
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
+  // 状态提示在 DELETE 响应返回后才渲染；等它出现即表示删除已完成，避免与异步请求竞态
+  await expect(page.getByText(/已永久删除记录/)).toBeVisible()
 
   const afterDelete = await page.evaluate(async () => {
     const r = await fetch('/api/results')
@@ -71,6 +73,8 @@ test('用户可清空全部本地数据，确认后简历、记录、任务和�
   await expect(confirmDialog).toBeVisible()
   await expect(confirmDialog).toContainText('不可撤销')
   await confirmDialog.getByRole('button', { name: '确认清空' }).click()
+  // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；等它出现再校验，避免与异步请求竞态
+  await expect(page.getByText('全部本地数据已清空')).toBeVisible()
 
   const afterClear = await page.evaluate(async () => {
     const [resume, configs, results] = await Promise.all([

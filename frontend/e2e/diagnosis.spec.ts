@@ -141,6 +141,9 @@ diagnosisFixture('用户可以预览并完成全文诊断，保存三维证据�
   await page.getByRole('button', { name: /保存并解析/ }).click()
   await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible()
 
+  // 首页按钮跳转到 /diagnosis；诊断页的“全文诊断”按钮才打开预览对话框
+  await page.getByRole('button', { name: '全文诊断' }).click()
+  await expect(page.getByRole('heading', { name: '全文诊断', level: 1 })).toBeVisible()
   await page.getByRole('button', { name: '全文诊断' }).click()
   const preview = page.getByRole('dialog', { name: '确认全文诊断' })
   await expect(preview).toBeVisible()
@@ -150,12 +153,12 @@ diagnosisFixture('用户可以预览并完成全文诊断，保存三维证据�
   await expect(preview).not.toContainText('zhangsan@example.com')
   await preview.getByRole('button', { name: '确认并发送' }).click()
 
-  await expect(page.getByText('诊断记录已保存')).toBeVisible()
+  await expect(page.getByText('诊断记录已保存', { exact: true })).toBeVisible()
   await expect(page.getByText('结构完整性').last()).toBeVisible()
   await expect(page.getByText('内容量化程度').last()).toBeVisible()
   await expect(page.getByText('语言专业性').last()).toBeVisible()
   await expect(page.getByText('项目经历').last()).toBeVisible()
-  await expect(page.getByText('不是招聘结果预测')).toBeVisible()
+  await expect(page.getByLabel('诊断结果').getByText('不是招聘结果预测')).toBeVisible()
 
   expect(diagnosisService.requests).toHaveLength(1)
   expect(diagnosisService.requests[0]?.authorization).toBe(`Bearer ${apiKey}`)
@@ -173,6 +176,12 @@ diagnosisFixture('任一维度信息不足时不计算综合分', async ({ page,
   const configName = `信息不足配置-${Date.now()}`
   diagnosisService.setInsufficient(true)
 
+  // 前序用例可能留下当前简历；本旅程从干净状态开始
+  await page.goto('/')
+  await page.evaluate(async () => {
+    try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无简历时忽略 */ }
+  })
+
   await page.goto('/settings/models')
   await page.getByRole('button', { name: '新建配置' }).click()
   await page.getByLabel('配置名称').fill(configName)
@@ -185,12 +194,16 @@ diagnosisFixture('任一维度信息不足时不计算综合分', async ({ page,
   await page.goto('/')
   await page.getByLabel('原始简历文本').fill('## 工作经历\n某公司｜工程师\n• 负责开发')
   await page.getByRole('button', { name: /保存并解析/ }).click()
+  // 首页按钮跳转到 /diagnosis；诊断页的“全文诊断”按钮才打开预览对话框
+  await page.getByRole('button', { name: '全文诊断' }).click()
+  await expect(page.getByRole('heading', { name: '全文诊断', level: 1 })).toBeVisible()
   await page.getByRole('button', { name: '全文诊断' }).click()
   await page.getByRole('dialog', { name: '确认全文诊断' }).getByRole('button', { name: '确认并发送' }).click()
 
   await expect(page.getByText('内容量化程度').last()).toBeVisible()
   await expect(page.getByText('信息不足', { exact: true }).last()).toBeVisible()
   await expect(page.getByText('任一维度信息不足时不计算综合分')).toBeVisible()
-  await expect(page.getByText(/综合分[:：]/)).toHaveCount(0)
+  // 不显示任何计算出的综合分数值（UI 可显示“综合分：信息不足，不计算”的状态说明）
+  await expect(page.getByText(/综合分[:：]\s*\d/)).toHaveCount(0)
   expect(diagnosisService.requests).toHaveLength(1)
 })

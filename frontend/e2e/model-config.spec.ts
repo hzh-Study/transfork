@@ -69,14 +69,16 @@ modelServiceTest('用户可以管理多套模型配置，连接测试只发送�
   const firstConfig = page.getByRole('article', { name: firstName })
   await expect(firstConfig).toBeVisible()
   await expect(firstConfig.getByText('••••••••', { exact: true })).toBeVisible()
-  await expect(page.getByLabel('API Key')).toHaveValue('')
+  // 保存成功后新建对话框关闭，表单（含 API Key 输入框）随之移除，明文不残留在页面上
+  await expect(page.getByLabel('API Key')).toHaveCount(0)
   await expect(page.getByText(firstKey, { exact: false })).toHaveCount(0)
 
   await firstConfig.getByRole('button', { name: '测试连接' }).click()
   const confirmation = page.getByRole('dialog', { name: '连接测试说明' })
-  await expect(confirmation).toContainText('会向目标服务发送 API Key 和最小测试请求')
-  await expect(confirmation).toContainText('不会发送简历')
-  await expect(confirmation).toContainText('不代表同意发送简历')
+  // 覆盖 ticket 03 三项披露：发送 API Key 与最小测试请求、不发送简历、不替代简历外发确认
+  await expect(confirmation).toContainText('会向目标模型服务发送 API Key 和最小测试请求')
+  await expect(confirmation).toContainText('不会发送任何简历')
+  await expect(confirmation).toContainText('不会授予简历外发授权')
   await confirmation.getByRole('button', { name: '确认并测试' }).click()
   await expect(page.getByRole('status')).toContainText('连接成功')
   expect(modelService.requests).toHaveLength(1)
@@ -115,7 +117,8 @@ modelServiceTest('用户可以管理多套模型配置，连接测试只发送�
   modelService.setFailure(true)
   await editedSecondConfig.getByRole('button', { name: '测试连接' }).click()
   await page.getByRole('dialog', { name: '连接测试说明' }).getByRole('button', { name: '确认并测试' }).click()
-  await expect(page.getByRole('alert')).toContainText('认证失败')
+  // 页面同时渲染主错误与技术详情两个 role=alert，两者都包含错误类别
+  await expect(page.getByRole('alert').first()).toContainText('认证失败')
   await page.getByRole('button', { name: '查看技术错误详情' }).click()
   await expect(page.getByText(/HTTP 401/)).toBeVisible()
   await expect(page.getByText(/UPSTREAM-SECRET-LEAK-CHECK|sk-test-secret-92|RESUME-LEAK-CHECK/)).toHaveCount(0)
@@ -123,7 +126,8 @@ modelServiceTest('用户可以管理多套模型配置，连接测试只发送�
   expect(modelService.requests[1]?.authorization).toBe(`Bearer ${secondKey}`)
   expect(JSON.stringify(modelService.requests[1]?.body)).not.toContain('RESUME-LEAK-CHECK')
 
-  await page.getByRole('article', { name: firstName }).getByRole('button', { name: '删除' }).click()
+  // 卡片上还有“删除 API Key”按钮，需用 exact 匹配“删除”
+  await page.getByRole('article', { name: firstName }).getByRole('button', { name: '删除', exact: true }).click()
   const deletion = page.getByRole('dialog', { name: '删除模型配置' })
   await expect(deletion).toContainText(firstName)
   await deletion.getByRole('button', { name: '确认删除' }).click()
