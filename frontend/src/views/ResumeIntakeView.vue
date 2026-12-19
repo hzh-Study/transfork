@@ -7,6 +7,7 @@ import type { ModelConfig } from '../domain/model-config-api'
 import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, retryOptimizationTask, startOptimizationTask } from '../domain/optimization-api'
 import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
 import type { FullResumePreview, OptimizationTask, RetryPreview } from '../domain/optimization-api'
+import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
 const draft = ref('')
@@ -26,14 +27,19 @@ const additionalRequest = ref('')
 const allowIdentityInfo = ref(false)
 const optimizationTask = ref<OptimizationTask | null>(null)
 const optimizationPreview = ref('')
-let optimizationSource: EventSource | null = null
 const polishOpen = ref(false)
 const polishPreview = ref<FullResumePreview | null>(null)
 const polishAllowIdentityInfo = ref(false)
 const polishTask = ref<OptimizationTask | null>(null)
-let polishSource: EventSource | null = null
 const optimizationRetryPreview = ref(false)
 const polishRetryPreview = ref(false)
+
+type WatchTarget = 'optimization' | 'polish'
+// 按 key 存任务与事件源：两个目标共享同一套监听逻辑
+const optimizationWatchers: Record<WatchTarget, { task: typeof optimizationTask; source: EventSource | null }> = {
+  optimization: { task: optimizationTask, source: null },
+  polish: { task: polishTask, source: null },
+}
 
 onMounted(async () => {
   await store.load()
@@ -43,7 +49,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
-  optimizationSource?.close()
+  optimizationWatchers.optimization.source?.close()
+  optimizationWatchers.polish.source?.close()
 })
 
 function beginOptimization(sectionIndex: number, entryIndex: number, sectionType: string, text: string) {
@@ -59,28 +66,19 @@ function beginOptimization(sectionIndex: number, entryIndex: number, sectionType
   optimizationOpen.value = true
 }
 
-function beginWatchOptimizationTask(task: OptimizationTask, target: 'optimization' | 'polish') {
-  const setTask = (value: OptimizationTask) => {
-    if (target === 'optimization') optimizationTask.value = value
-    else polishTask.value = value
-  }
-  const currentTask = () => (target === 'optimization' ? optimizationTask.value : polishTask.value)
-  const closeSource = () => {
-    if (target === 'optimization') optimizationSource?.close()
-    else polishSource?.close()
-  }
-  setTask(task)
-  closeSource()
+function beginWatchOptimizationTask(task: OptimizationTask, target: WatchTarget) {
+  const watcher = optimizationWatchers[target]
+  watcher.task.value = task
+  watcher.source?.close()
   const source = new EventSource(optimizationEventsUrl(task.task_id))
-  if (target === 'optimization') optimizationSource = source
-  else polishSource = source
+  watcher.source = source
   source.addEventListener('status', (event) => {
     const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
-    setTask({ ...currentTask()!, ...status })
+    watcher.task.value = { ...watcher.task.value!, ...status }
     if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) source.close()
   })
   source.onerror = () => {
-    setTask({ ...currentTask()!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' })
+    watcher.task.value = { ...watcher.task.value!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' }
     source.close()
   }
 }
@@ -109,7 +107,9 @@ async function confirmOptimization() {
   }
 }
 
-function openOptimizationRetryPreview() {
+async function openOptimizationRetryPreview() {
+  // 服务端重试读取最新 is_selected；打开预览前重新拉取，保证展示与实际使用一致
+  modelConfigs.value = await listModelConfigs().catch(() => modelConfigs.value)
   optimizationRetryPreview.value = true
 }
 
@@ -139,32 +139,7 @@ function cancelOptimizationPreview() {
   selectedEntry.value = null
   optimizationTask.value = null
   optimizationRetryPreview.value = false
-  optimizationSource?.close()
-}
-
-function retrySnapshotText(snapshot: Record<string, unknown> | undefined | null): string {
-  if (!snapshot) return '（原任务未保留输入快照）'
-  if (typeof snapshot.entry_text === 'string') {
-    const lines = [snapshot.entry_text]
-    if (typeof snapshot.additional_request === 'string' && snapshot.additional_request.trim()) {
-      lines.push(`补充要求：${snapshot.additional_request}`)
-    }
-    return lines.join('\n\n')
-  }
-  const sections = Array.isArray(snapshot.sections) ? (snapshot.sections as Array<Record<string, unknown>>) : []
-  const rendered: string[] = []
-  for (const section of sections) {
-    const entries = Array.isArray(section.entries) ? (section.entries as string[]) : []
-    rendered.push(`## ${String(section.title ?? section.type ?? '')}`)
-    rendered.push(...entries)
-    rendered.push('')
-  }
-  const segments = Array.isArray(snapshot.unrecognized_segments) ? (snapshot.unrecognized_segments as string[]) : []
-  if (segments.length) {
-    rendered.push('## 未识别内容')
-    rendered.push(...segments)
-  }
-  return rendered.join('\n').trim() || JSON.stringify(snapshot, null, 2)
+  optimizationWatchers.optimization.source?.close()
 }
 
 const selectedModelConfig = computed(() => modelConfigs.value.find((config) => config.is_selected))
@@ -227,7 +202,9 @@ async function confirmFullResumePolish() {
   }
 }
 
-function openPolishRetryPreview() {
+async function openPolishRetryPreview() {
+  // 服务端重试读取最新 is_selected；打开预览前重新拉取，保证展示与实际使用一致
+  modelConfigs.value = await listModelConfigs().catch(() => modelConfigs.value)
   polishRetryPreview.value = true
 }
 
@@ -257,7 +234,7 @@ function cancelFullResumePolish() {
   polishPreview.value = null
   polishTask.value = null
   polishRetryPreview.value = false
-  polishSource?.close()
+  optimizationWatchers.polish.source?.close()
 }
 
 async function submit() {

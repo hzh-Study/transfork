@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
 import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, retryDiagnosisTask, startDiagnosisTask } from '../domain/diagnosis-api'
-import type { DiagnosisInputSnapshot, DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
+import type { DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
+import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
 const configs = ref<ModelConfig[]>([])
@@ -138,7 +139,9 @@ async function confirm() {
   }
 }
 
-function openRetryPreview() {
+async function openRetryPreview() {
+  // 服务端重试读取最新 is_selected；打开预览前重新拉取，保证展示与实际使用一致
+  configs.value = await listModelConfigs().catch(() => configs.value)
   retryPreview.value = true
 }
 
@@ -161,23 +164,6 @@ async function confirmRetry() {
     error.value = cause instanceof Error ? cause.message : '无法重试诊断任务。'
     retryPreview.value = false
   }
-}
-
-function retrySnapshotText(snapshot: DiagnosisInputSnapshot | undefined | null): string {
-  if (!snapshot) return '（原任务未保留输入快照）'
-  const sections = Array.isArray(snapshot.sections) ? snapshot.sections : []
-  const lines: string[] = []
-  for (const section of sections) {
-    lines.push(`## ${section.title || section.type}`)
-    lines.push(...section.entries)
-    lines.push('')
-  }
-  const segments = Array.isArray(snapshot.unrecognized_segments) ? snapshot.unrecognized_segments : []
-  if (segments.length) {
-    lines.push('## 未识别内容')
-    lines.push(...segments)
-  }
-  return lines.join('\n').trim() || JSON.stringify(snapshot, null, 2)
 }
 
 async function recover() {
