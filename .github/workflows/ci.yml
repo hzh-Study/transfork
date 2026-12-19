@@ -49,3 +49,52 @@ jobs:
       # compileall（compile()）会校验 await 上下文；ast.parse 不会——不能改回
       - run: python -m compileall -q backend
       - run: pytest -q
+
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: offresume
+          MYSQL_USER: offresume
+          MYSQL_PASSWORD: offresume
+          MYSQL_ROOT_PASSWORD: ci-root-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume?charset=utf8mb4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - run: pip install -r backend/requirements.lock.txt
+      - name: Generate encryption key
+        run: echo "OFFRESUME_ENCRYPTION_KEY=$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" >> "$GITHUB_ENV"
+      - name: Install Playwright chromium
+        run: npx playwright install --with-deps chromium
+      - name: Start FastAPI backend
+        run: |
+          python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 > uvicorn-e2e.log 2>&1 &
+          for i in $(seq 30); do curl -sf http://127.0.0.1:8000/api/health > /dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:8000/api/health > /dev/null
+      - name: Playwright E2E (real backend)
+        run: npx playwright test --workers=1
+        env:
+          API_PROXY_TARGET: http://127.0.0.1:8000
+      - name: Playwright E2E (mock API regression)
+        run: npm run test:e2e:mock -- --workers=1
+      - name: Backend log on failure
+        if: failure()
+        run: cat uvicorn-e2e.log
