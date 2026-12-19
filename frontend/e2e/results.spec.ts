@@ -11,7 +11,7 @@ test('结果页通过真实统一记录接口显示优化和诊断记录', async
   expect(response.status).toBe(200)
   expect(Array.isArray(response.body.records)).toBe(true)
   for (const record of response.body.records ?? []) {
-    expect(['optimization', 'diagnosis']).toContain(record.type)
+    expect(['entry_optimization', 'full_resume_polish', 'resume_diagnosis']).toContain(record.type)
     expect(record.id).toBeTruthy()
     expect(record.title).toBeTruthy()
     expect(record.created_at).toBeTruthy()

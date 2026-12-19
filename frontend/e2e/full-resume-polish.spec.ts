@@ -62,6 +62,12 @@ modelServiceTest('全文润色预览并发送当前简历，默认过滤身份�
     '补充说明：开源贡献经历',
   ].join('\n')
 
+  // 前序用例可能留下当前简历；本旅程从干净状态开始
+  await page.goto('/')
+  await page.evaluate(async () => {
+    try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无后端时由真实后端用例的 skip 守卫处理 */ }
+  })
+
   await page.goto('/settings/models')
   await expect(page.getByRole('heading', { name: '模型配置' })).toBeVisible()
   await page.getByRole('button', { name: '新建配置' }).click()
@@ -83,10 +89,10 @@ modelServiceTest('全文润色预览并发送当前简历，默认过滤身份�
 
   const preview = page.getByRole('dialog', { name: '确认全文润色' })
   await expect(preview).toContainText(modelService.baseUrl)
-  await expect(preview).toContainText('当前结构化简历和未识别内容')
+  await expect(preview).toContainText('当前结构化简历的全部模块和本次实际发送的未识别内容')
   await expect(preview).toContainText('模型服务方数据处理政策')
   await expect(preview).toContainText('潜在费用')
-  await expect(preview.getByText('补充说明：开源贡献经历', { exact: true })).toBeVisible()
+  await expect(preview).toContainText('补充说明：开源贡献经历')
   await expect(preview).not.toContainText('zhangsan@example.com')
   await expect(preview).not.toContainText('13800138000')
   await expect(preview).toContainText('[已过滤身份信息]')

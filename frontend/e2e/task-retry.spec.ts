@@ -59,6 +59,12 @@ controlledModelTest(
       '星河科技｜工程师\n- 负责服务开发',
     ].join('\n')
 
+    // 前序用例可能留下当前简历；本旅程从干净状态开始
+    await page.goto('/')
+    await page.evaluate(async () => {
+      try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无后端时由 skip 守卫处理 */ }
+    })
+
     await page.goto('/settings/models')
     await expect(page.getByRole('heading', { name: '模型配置' })).toBeVisible()
     await page.getByRole('button', { name: '新建配置' }).click()
