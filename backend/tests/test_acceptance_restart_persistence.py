@@ -1,0 +1,152 @@
+"""验收：ticket01 第6条 —— 可启动的应用与本地持久化；服务重启后已保存简历仍可查看。
+
+方式：以 uvicorn 子进程（端口 8001，DATABASE_URL 指向 offresume_acc，加密密钥从
+C:/Users/20992/Desktop/xm/code/offresume-env/enc.key 读取）创建简历 → 终止进程 →
+重新启动 → 简历仍在且内容一致。
+"""
+
+import asyncio
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = REPO_ROOT / "backend"
+PORT = 8001
+BASE_URL = f"http://127.0.0.1:{PORT}"
+ENC_KEY_FILE = Path("C:/Users/20992/Desktop/xm/code/offresume-env/enc.key")
+DATABASE_URL = "mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume_acc?charset=utf8mb4"
+
+RAW_RESUME = """## 教育经历
+
+星河大学｜计算机科学与技术｜2018-2022
+
+## 工作经历
+
+星河科技｜工程师
+- 负责服务开发与稳定性建设
+
+## 技能清单
+
+Python、FastAPI、MySQL
+"""
+
+
+def _port_is_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _spawn_uvicorn(log_path: Path) -> subprocess.Popen:
+    assert ENC_KEY_FILE.exists(), f"缺少加密密钥文件: {ENC_KEY_FILE}"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = DATABASE_URL
+    env["OFFRESUME_ENCRYPTION_KEY"] = ENC_KEY_FILE.read_text(encoding="utf-8").strip()
+    log_file = open(log_path, "ab")
+    return subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT)],
+        cwd=str(BACKEND_DIR),
+        env=env,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+
+
+async def _wait_healthy(timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    async with httpx.AsyncClient(timeout=3.0) as http:
+        while time.monotonic() < deadline:
+            try:
+                resp = await http.get(f"{BASE_URL}/api/health")
+                if resp.status_code == 200 and resp.json().get("status") == "ok":
+                    return
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(0.3)
+    raise AssertionError(f"uvicorn 未在 {timeout}s 内就绪: {BASE_URL}/api/health")
+
+
+async def _stop(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            await asyncio.to_thread(proc.wait, timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            await asyncio.to_thread(proc.wait, timeout=15)
+
+
+@pytest.mark.asyncio
+async def test_restart_keeps_saved_resume_visible(tmp_path):
+    assert _port_is_free(PORT), f"端口 {PORT} 已被占用，无法进行重启验收"
+
+    log_path = tmp_path / "uvicorn-restart.log"
+    proc = _spawn_uvicorn(log_path)
+    try:
+        await _wait_healthy()
+
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            # 清空历史数据，保证从干净状态开始
+            resp = await http.get(f"{BASE_URL}/api/resume/current")
+            assert resp.status_code == 200, resp.text
+            if resp.json()["resume"] is not None:
+                resp = await http.delete(f"{BASE_URL}/api/resume/current")
+                assert resp.status_code == 200, resp.text
+
+            # 创建简历并读取快照
+            resp = await http.put(f"{BASE_URL}/api/resume/current", json={"raw_text": RAW_RESUME})
+            assert resp.status_code == 200, resp.text
+            before = resp.json()["resume"]
+            assert before["parseStatus"] == "parsed"
+            assert before["rawText"] == RAW_RESUME
+
+            resp = await http.get(f"{BASE_URL}/api/resume/current")
+            assert resp.status_code == 200
+            read_back = resp.json()["resume"]
+            assert read_back["rawText"] == before["rawText"]
+            assert read_back["rawRevision"] == before["rawRevision"]
+            assert read_back["structureRevision"] == before["structureRevision"]
+            assert read_back["sections"] == before["sections"]
+    finally:
+        await _stop(proc)
+
+    # 服务已终止：端口应释放、接口不可达
+    assert _port_is_free(PORT), "进程终止后端口应释放"
+    async with httpx.AsyncClient(timeout=2.0) as http:
+        with pytest.raises(httpx.HTTPError):
+            await http.get(f"{BASE_URL}/api/health")
+
+    # 重新启动服务，校验持久化
+    proc = _spawn_uvicorn(log_path)
+    try:
+        await _wait_healthy()
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            resp = await http.get(f"{BASE_URL}/api/resume/current")
+            assert resp.status_code == 200, resp.text
+            after = resp.json()["resume"]
+            assert after is not None, "重启后已保存简历仍应可查看"
+            assert after["rawText"] == RAW_RESUME
+            assert after["rawText"] == before["rawText"]
+            assert after["rawRevision"] == before["rawRevision"]
+            assert after["structureRevision"] == before["structureRevision"]
+            assert after["parseStatus"] == "parsed"
+            assert after["sections"] == before["sections"]
+
+            # 结构化模块可逐项比对：教育/工作/技能三段与条目内容一致
+            titles = [section["title"] for section in after["sections"] if section["entries"]]
+            assert titles, "重启后结构化模块不应为空"
+            work = next(s for s in after["sections"] if s["type"] == "work_experience")
+            assert any("负责服务开发与稳定性建设" in entry for entry in work["entries"])
+    finally:
+        await _stop(proc)

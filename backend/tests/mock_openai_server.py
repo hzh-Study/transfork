@@ -1,0 +1,207 @@
+"""可控 OpenAI 兼容测试服务（验收辅助）。
+
+模式（mode）：
+- ok           ：流式返回完整诊断 JSON + [DONE]；非流式返回完整优化结果
+- http500      ：一律返回 HTTP 500
+- truncated    ：流式发若干 chunk 但不发 [DONE]；非流式返回被截断的非法 JSON
+- slow         ：先 sleep delay 秒，再按 ok 行为响应（非流式为主）
+- stream_slow  ：流式按 chunk_interval 慢速发 chunk，共 chunk_count 个后发 [DONE]
+- stream_hang  ：流式按 chunk_interval 永久发 chunk，不发 [DONE]（用于 SSE 超时路径）
+
+requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
+"""
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+OPTIMIZATION_OK_CONTENT = "优化后的经历表述：负责服务开发与系统稳定性建设，覆盖需求交付与线上保障。"
+
+DIAGNOSIS_OK: dict[str, Any] = {
+    "dimensions": [
+        {
+            "key": "structure_completeness",
+            "name": "结构完整性",
+            "score": 80,
+            "basis": "依据可识别的标准模块与经历条目判断",
+            "evidence": ["包含工作经历模块", "教育经历模块存在"],
+        },
+        {
+            "key": "quantified_content",
+            "name": "内容量化程度",
+            "score": 70,
+            "basis": "依据数量、比例或可核对结果判断",
+            "evidence": ["职责描述缺少数字指标"],
+        },
+        {
+            "key": "professional_language",
+            "name": "语言专业性",
+            "score": 90,
+            "basis": "依据表达清晰度与动作结果表达判断",
+            "evidence": ["表达清晰、动作明确"],
+        },
+    ],
+    "issues": [
+        {
+            "location": "工作经历",
+            "problem": "成果缺少可核对的量化指标",
+            "reason": "未见数字、比例或规模描述",
+            "suggestion": "补充可核对的成果数字",
+            "priority": "high",
+        }
+    ],
+    "overall_score": 80.0,
+    "disclaimer": "评分、优先级和建议是基于当前简历内容的辅助判断，不是招聘结果预测。",
+}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args: Any) -> None:  # 静默访问日志
+        pass
+
+    def _read_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def _send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server 命名约定
+        server = self.server  # type: ignore[assignment]
+        body = self._read_body()
+        with server.lock:
+            server.requests.append(body)
+            mode = server.mode
+        try:
+            if mode == "http500":
+                self._send(500, b'{"error":"internal"}')
+                return
+            if mode == "slow":
+                time.sleep(server.delay)
+                mode = "ok"
+            stream = bool(body.get("stream"))
+            if stream:
+                self._handle_stream(mode, server)
+            else:
+                self._handle_json(mode, server)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # 客户端已断开（超时/取消场景）
+
+    def _handle_json(self, mode: str, server: Any) -> None:
+        if mode == "truncated":
+            # 响应体被截断：json 解析失败 → 应用侧应判失败
+            payload = b'{"choices":[{"message":{"content":"trunc'
+        else:
+            payload = json.dumps(
+                {"choices": [{"message": {"content": OPTIMIZATION_OK_CONTENT}}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+        self._send(200, payload)
+
+    def _handle_stream(self, mode: str, server: Any) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def emit(content: str) -> None:
+            chunk = json.dumps({"choices": [{"delta": {"content": content}}]}, ensure_ascii=False)
+            self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        if mode == "ok":
+            full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "truncated":
+            for part in ('{"dimensions":[', '{"key":"structure_completeness"'):
+                emit(part)
+                time.sleep(0.05)
+            return  # 不发 [DONE]
+        if mode == "stream_slow":
+            full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
+            step = max(1, len(full) // max(1, server.chunk_count))
+            parts = [full[i : i + step] for i in range(0, len(full), step)]
+            for part in parts:
+                emit(part)
+                time.sleep(server.chunk_interval)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "stream_hang":
+            index = 0
+            while not server.hang_stop.is_set():
+                emit(f'{{"partial":{index}}}')
+                index += 1
+                if server.hang_stop.wait(server.chunk_interval):
+                    break
+            return  # 不发 [DONE]，连接关闭即等价于流被截断
+        # 未知模式按 ok 处理
+        full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
+        emit(full)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class MockOpenAIServer:
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.delay = 0.0
+        self.chunk_interval = 0.3
+        self.chunk_count = 12
+        self.hang_stop = threading.Event()
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.mode = self.mode  # type: ignore[attr-defined]
+        self._server.delay = self.delay  # type: ignore[attr-defined]
+        self._server.chunk_interval = self.chunk_interval  # type: ignore[attr-defined]
+        self._server.chunk_count = self.chunk_count  # type: ignore[attr-defined]
+        self._server.hang_stop = self.hang_stop  # type: ignore[attr-defined]
+        self._server.requests = self.requests  # type: ignore[attr-defined]
+        self._server.lock = self.lock  # type: ignore[attr-defined]
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def port(self) -> int:
+        return self._server.server_address[1]
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    @property
+    def request_count(self) -> int:
+        with self.lock:
+            return len(self.requests)
+
+    def set_mode(self, mode: str, **kwargs: Any) -> None:
+        with self.lock:
+            self.mode = mode
+            self._server.mode = mode  # type: ignore[attr-defined]
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+                setattr(self._server, key, value)
+
+    def reset(self) -> None:
+        with self.lock:
+            self.requests.clear()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
