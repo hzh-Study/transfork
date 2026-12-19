@@ -656,7 +656,7 @@ async def preview_full_resume_polish(payload: FullResumePreviewInput) -> dict[st
         config = await session.get(ModelConfigRow, payload.config_id)
         if config is None or not config.api_key_ciphertext:
             raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
-        snapshot = full_resume_snapshot(resume, payload.allow_identity_info)
+        snapshot = full_resume_snapshot(json.loads(resume.parsed_json or "{}"), payload.allow_identity_info)
         return {
             "final_text": render_full_resume_text(snapshot),
             "service": config.base_url,
@@ -674,7 +674,7 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
     async with SessionFactory() as session:
         resume = await require_usable_resume(session, payload.resume_id, payload.raw_revision)
         config = await require_model_config_for_resume(session, payload.config_id)
-        snapshot = full_resume_snapshot(resume, payload.allow_identity_info)
+        snapshot = full_resume_snapshot(json.loads(resume.parsed_json or "{}"), payload.allow_identity_info)
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -823,11 +823,15 @@ async def get_optimization_task(task_id: str) -> dict[str, Any]:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
+        config = await session.get(ModelConfigRow, task.config_id)
         return {
             "task_id": task.id,
             "status": task.status,
             "output": task.output_text if task.status == "succeeded" else None,
             "error_category": task.error_category,
+            "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "service": config.base_url if config else None,
+            "config_revision": task.config_revision,
             "record": json.loads(task.record_json) if task.record_json else None,
         }
 
@@ -1218,6 +1222,45 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
     return {"task_id": task_id, "status": "running"}
 
 
+@app.post("/api/optimization-tasks/{task_id}/retry")
+async def retry_optimization_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        previous = await session.get(GenerationTaskRow, task_id)
+        if previous is None or previous.task_type not in {"entry_optimization", "full_resume_polish"}:
+            raise HTTPException(status_code=404, detail="找不到可重试的优化任务。")
+        if previous.status != "failed":
+            raise HTTPException(status_code=409, detail="只有失败的优化任务可以重试。")
+        selected = await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
+        config = selected.scalar_one_or_none()
+        if config is None:
+            raise HTTPException(status_code=409, detail="请先选择模型配置后再重试优化。")
+        if not config.api_key_ciphertext:
+            raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
+        if config.consented_base_url != config.base_url:
+            raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
+        new_task_id = uuid.uuid4().hex
+        retry_task = GenerationTaskRow(
+            id=new_task_id,
+            task_type=previous.task_type,
+            status="created",
+            raw_revision=previous.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=previous.input_snapshot,
+            operation_params=previous.operation_params,
+        )
+        session.add(retry_task)
+        await session.commit()
+        return {
+            "task_id": new_task_id,
+            "status": "created",
+            "retried_from": previous.id,
+            "input_snapshot": json.loads(retry_task.input_snapshot),
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+        }
+
+
 @app.post("/api/diagnosis-preview")
 async def preview_diagnosis(payload: DiagnosisPreviewInput) -> dict[str, Any]:
     async with SessionFactory() as session:
@@ -1313,11 +1356,15 @@ async def get_diagnosis_task(task_id: str) -> dict[str, Any]:
         task = await session.get(GenerationTaskRow, task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
+        config = await session.get(ModelConfigRow, task.config_id)
         return {
             "task_id": task.id,
             "status": task.status,
             "record": json.loads(task.record_json) if task.record_json else None,
             "error_category": task.error_category,
+            "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "service": config.base_url if config else None,
+            "config_revision": task.config_revision,
         }
 
 

@@ -4,9 +4,9 @@ import { useResumeStore } from '../stores/resume'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
-import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, startOptimizationTask } from '../domain/optimization-api'
+import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, retryOptimizationTask, startOptimizationTask } from '../domain/optimization-api'
 import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
-import type { FullResumePreview, OptimizationTask } from '../domain/optimization-api'
+import type { FullResumePreview, OptimizationTask, RetryPreview } from '../domain/optimization-api'
 
 const store = useResumeStore()
 const draft = ref('')
@@ -32,6 +32,8 @@ const polishPreview = ref<FullResumePreview | null>(null)
 const polishAllowIdentityInfo = ref(false)
 const polishTask = ref<OptimizationTask | null>(null)
 let polishSource: EventSource | null = null
+const optimizationRetryPreview = ref(false)
+const polishRetryPreview = ref(false)
 
 onMounted(async () => {
   await store.load()
@@ -57,6 +59,32 @@ function beginOptimization(sectionIndex: number, entryIndex: number, sectionType
   optimizationOpen.value = true
 }
 
+function beginWatchOptimizationTask(task: OptimizationTask, target: 'optimization' | 'polish') {
+  const setTask = (value: OptimizationTask) => {
+    if (target === 'optimization') optimizationTask.value = value
+    else polishTask.value = value
+  }
+  const currentTask = () => (target === 'optimization' ? optimizationTask.value : polishTask.value)
+  const closeSource = () => {
+    if (target === 'optimization') optimizationSource?.close()
+    else polishSource?.close()
+  }
+  setTask(task)
+  closeSource()
+  const source = new EventSource(optimizationEventsUrl(task.task_id))
+  if (target === 'optimization') optimizationSource = source
+  else polishSource = source
+  source.addEventListener('status', (event) => {
+    const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
+    setTask({ ...currentTask()!, ...status })
+    if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) source.close()
+  })
+  source.onerror = () => {
+    setTask({ ...currentTask()!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' })
+    source.close()
+  }
+}
+
 async function confirmOptimization() {
   if (!selectedEntry.value || !store.resume) return
   const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
@@ -73,21 +101,36 @@ async function confirmOptimization() {
       allow_identity_info: allowIdentityInfo.value,
       config_id: selectedConfig.id,
     })
-    optimizationTask.value = task
     await startOptimizationTask(task.task_id)
-    optimizationSource?.close()
-    optimizationSource = new EventSource(optimizationEventsUrl(task.task_id))
-    optimizationSource.addEventListener('status', (event) => {
-      const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
-      optimizationTask.value = { ...optimizationTask.value!, ...status }
-      if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) optimizationSource?.close()
-    })
-    optimizationSource.onerror = () => {
-      optimizationTask.value = { ...optimizationTask.value!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' }
-      optimizationSource?.close()
-    }
+    optimizationRetryPreview.value = false
+    beginWatchOptimizationTask(task, 'optimization')
   } catch (cause) {
     store.error = cause instanceof Error ? cause.message : '无法创建优化任务。'
+  }
+}
+
+function openOptimizationRetryPreview() {
+  optimizationRetryPreview.value = true
+}
+
+function cancelOptimizationRetryPreview() {
+  optimizationRetryPreview.value = false
+}
+
+async function confirmOptimizationRetry() {
+  const failedTask = optimizationTask.value
+  if (!failedTask) return
+  try {
+    const retried: RetryPreview = await retryOptimizationTask(failedTask.task_id)
+    optimizationRetryPreview.value = false
+    await startOptimizationTask(retried.task_id)
+    beginWatchOptimizationTask(
+      { task_id: retried.task_id, status: 'created', input_snapshot: retried.input_snapshot, service: retried.service, config_revision: retried.config_revision },
+      'optimization',
+    )
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '无法重试优化任务。'
+    optimizationRetryPreview.value = false
   }
 }
 
@@ -95,8 +138,36 @@ function cancelOptimizationPreview() {
   optimizationOpen.value = false
   selectedEntry.value = null
   optimizationTask.value = null
+  optimizationRetryPreview.value = false
   optimizationSource?.close()
 }
+
+function retrySnapshotText(snapshot: Record<string, unknown> | undefined | null): string {
+  if (!snapshot) return '（原任务未保留输入快照）'
+  if (typeof snapshot.entry_text === 'string') {
+    const lines = [snapshot.entry_text]
+    if (typeof snapshot.additional_request === 'string' && snapshot.additional_request.trim()) {
+      lines.push(`补充要求：${snapshot.additional_request}`)
+    }
+    return lines.join('\n\n')
+  }
+  const sections = Array.isArray(snapshot.sections) ? (snapshot.sections as Array<Record<string, unknown>>) : []
+  const rendered: string[] = []
+  for (const section of sections) {
+    const entries = Array.isArray(section.entries) ? (section.entries as string[]) : []
+    rendered.push(`## ${String(section.title ?? section.type ?? '')}`)
+    rendered.push(...entries)
+    rendered.push('')
+  }
+  const segments = Array.isArray(snapshot.unrecognized_segments) ? (snapshot.unrecognized_segments as string[]) : []
+  if (segments.length) {
+    rendered.push('## 未识别内容')
+    rendered.push(...segments)
+  }
+  return rendered.join('\n').trim() || JSON.stringify(snapshot, null, 2)
+}
+
+const selectedModelConfig = computed(() => modelConfigs.value.find((config) => config.is_selected))
 
 async function beginFullResumePolish() {
   const resume = store.resume
@@ -148,21 +219,36 @@ async function confirmFullResumePolish() {
       allow_identity_info: polishAllowIdentityInfo.value,
       config_id: selectedConfig.id,
     })
-    polishTask.value = task
     await startOptimizationTask(task.task_id)
-    polishSource?.close()
-    polishSource = new EventSource(optimizationEventsUrl(task.task_id))
-    polishSource.addEventListener('status', (event) => {
-      const status = JSON.parse((event as MessageEvent).data) as OptimizationTask
-      polishTask.value = { ...polishTask.value!, ...status }
-      if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(status.status)) polishSource?.close()
-    })
-    polishSource.onerror = () => {
-      polishTask.value = { ...polishTask.value!, status: 'disconnected', error_category: '连接中断，可重新打开页面恢复任务。' }
-      polishSource?.close()
-    }
+    polishRetryPreview.value = false
+    beginWatchOptimizationTask(task, 'polish')
   } catch (cause) {
     store.error = cause instanceof Error ? cause.message : '无法创建全文润色任务。'
+  }
+}
+
+function openPolishRetryPreview() {
+  polishRetryPreview.value = true
+}
+
+function cancelPolishRetryPreview() {
+  polishRetryPreview.value = false
+}
+
+async function confirmPolishRetry() {
+  const failedTask = polishTask.value
+  if (!failedTask) return
+  try {
+    const retried: RetryPreview = await retryOptimizationTask(failedTask.task_id)
+    polishRetryPreview.value = false
+    await startOptimizationTask(retried.task_id)
+    beginWatchOptimizationTask(
+      { task_id: retried.task_id, status: 'created', input_snapshot: retried.input_snapshot, service: retried.service, config_revision: retried.config_revision },
+      'polish',
+    )
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '无法重试全文润色任务。'
+    polishRetryPreview.value = false
   }
 }
 
@@ -170,6 +256,7 @@ function cancelFullResumePolish() {
   polishOpen.value = false
   polishPreview.value = null
   polishTask.value = null
+  polishRetryPreview.value = false
   polishSource?.close()
 }
 
@@ -309,8 +396,8 @@ async function confirmClearAll() {
       </section>
     </section>
     <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
-    <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><el-button v-if="!optimizationTask" @click="cancelOptimizationPreview">取消</el-button><el-button v-if="!optimizationTask" type="primary" @click="confirmOptimization">确认并发送</el-button><el-button v-else @click="optimizationOpen = false">关闭</el-button></template></el-dialog>
-    <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><el-button v-if="!polishTask" @click="cancelFullResumePolish">取消</el-button><el-button v-if="!polishTask && polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button><el-button v-if="polishTask" @click="cancelFullResumePolish">关闭</el-button></template></el-dialog>
+    <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else-if="optimizationRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(optimizationTask?.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“优化此条经历”或“全文润色”。</p></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><template v-if="!optimizationTask"><el-button @click="cancelOptimizationPreview">取消</el-button><el-button type="primary" @click="confirmOptimization">确认并发送</el-button></template><template v-else-if="optimizationRetryPreview"><el-button @click="cancelOptimizationRetryPreview">返回</el-button><el-button type="primary" @click="confirmOptimizationRetry">确认重试</el-button></template><template v-else><el-button v-if="optimizationTask.status === 'failed'" type="primary" @click="openOptimizationRetryPreview">重试</el-button><el-button @click="optimizationOpen = false">关闭</el-button></template></template></el-dialog>
+    <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask && polishRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(polishTask.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文润色”。</p></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><template v-if="!polishTask"><el-button @click="cancelFullResumePolish">取消</el-button><el-button v-if="polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button></template><template v-else-if="polishRetryPreview"><el-button @click="cancelPolishRetryPreview">返回</el-button><el-button type="primary" @click="confirmPolishRetry">确认重试</el-button></template><template v-else><el-button v-if="polishTask.status === 'failed'" type="primary" @click="openPolishRetryPreview">重试</el-button><el-button @click="cancelFullResumePolish">关闭</el-button></template></template></el-dialog>
 
     <el-dialog v-model="confirmDialog" title="确认操作" width="min(480px, 92vw)" :close-on-click-modal="false">
       <template v-if="confirmDialog === 'delete-resume'">

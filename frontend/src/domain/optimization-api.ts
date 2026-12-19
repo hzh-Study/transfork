@@ -74,3 +74,16 @@ export function optimizationEventsUrl(taskId: string): string {
 export async function cancelOptimizationTask(taskId: string): Promise<OptimizationTask> {
   return json(await fetch(`${apiBase}/optimization-tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }))
 }
+
+export type RetryPreview = {
+  task_id: string
+  status: string
+  retried_from: string
+  input_snapshot: Record<string, unknown>
+  service: string
+  config_revision: number
+}
+
+export async function retryOptimizationTask(taskId: string): Promise<RetryPreview> {
+  return json(await fetch(`${apiBase}/optimization-tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' }))
+}

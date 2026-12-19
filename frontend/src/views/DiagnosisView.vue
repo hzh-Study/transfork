@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
-import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, startDiagnosisTask } from '../domain/diagnosis-api'
-import type { DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
+import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, retryDiagnosisTask, startDiagnosisTask } from '../domain/diagnosis-api'
+import type { DiagnosisInputSnapshot, DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
 
@@ -28,6 +28,7 @@ const overallIsValid = computed(() => {
   return diagnosis.overall_score === expectedOverall.value
 })
 let source: EventSource | null = null
+const retryPreview = ref(false)
 const selectedConfig = computed(() => configs.value.find((config) => config.is_selected))
 const canStart = computed(() => Boolean(store.resume && !store.isStale && store.saveStatus === 'saved' && store.resume.parseStatus === 'parsed' && selectedConfig.value))
 const sortedIssues = computed(() => {
@@ -71,6 +72,7 @@ async function begin() {
   task.value = null
   error.value = ''
   status.value = ''
+  retryPreview.value = false
   open.value = true
   finalPreview.value = refreshSnapshotPreview()
 }
@@ -79,6 +81,28 @@ function cancel() {
   source?.close()
   open.value = false
   task.value = null
+  retryPreview.value = false
+}
+
+function beginWatchDiagnosisTask(created: DiagnosisTask) {
+  task.value = created
+  taskStatus.value = 'running'
+  source?.close()
+  source = new EventSource(diagnosisEventsUrl(created.task_id))
+  source.addEventListener('status', (event) => {
+    const update = JSON.parse((event as MessageEvent).data) as DiagnosisTask
+    taskStatus.value = update.status
+    task.value = { ...task.value!, ...update }
+    if (update.record) status.value = '诊断记录已保存'
+    if (update.error_category) error.value = update.error_category
+    if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(update.status)) source?.close()
+  })
+  source.onerror = () => {
+    taskStatus.value = 'disconnected'
+    task.value = { ...task.value!, status: 'disconnected', error_category: '连接中断，可重新连接同一诊断任务。' }
+    error.value = '连接中断；任务已保留，可重新连接同一任务，不会自动重新提交请求。'
+    source?.close()
+  }
 }
 
 async function confirm() {
@@ -104,30 +128,56 @@ async function confirm() {
     await confirmResumeOutbound(config.id)
     configs.value = configs.value.map((item) => item.id === config.id ? { ...item, ...config } : item)
     const created = await createDiagnosisTask(request)
-    task.value = created
     status.value = '正在诊断当前结构化简历…'
+    retryPreview.value = false
     await startDiagnosisTask(created.task_id)
-    taskStatus.value = 'running'
-    source?.close()
-    source = new EventSource(diagnosisEventsUrl(created.task_id))
-    source.addEventListener('status', (event) => {
-      const update = JSON.parse((event as MessageEvent).data) as DiagnosisTask
-      taskStatus.value = update.status
-      task.value = { ...task.value!, ...update }
-      if (update.record) status.value = '诊断记录已保存'
-      if (update.error_category) error.value = update.error_category
-      if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(update.status)) source?.close()
-    })
-    source.onerror = () => {
-      taskStatus.value = 'disconnected'
-      task.value = { ...task.value!, status: 'disconnected', error_category: '连接中断，可重新连接同一诊断任务。' }
-      error.value = '连接中断；任务已保留，可重新连接同一任务，不会自动重新提交请求。'
-      source?.close()
-    }
+    beginWatchDiagnosisTask(created)
   } catch (cause) {
     status.value = ''
     error.value = cause instanceof Error ? cause.message : '无法创建诊断任务。'
   }
+}
+
+function openRetryPreview() {
+  retryPreview.value = true
+}
+
+function cancelRetryPreview() {
+  retryPreview.value = false
+}
+
+async function confirmRetry() {
+  const failedTask = task.value
+  if (!failedTask) return
+  status.value = '正在创建重试诊断任务…'
+  try {
+    const retried = await retryDiagnosisTask(failedTask.task_id)
+    retryPreview.value = false
+    await startDiagnosisTask(retried.task_id)
+    status.value = '正在诊断当前结构化简历…'
+    beginWatchDiagnosisTask(retried)
+  } catch (cause) {
+    status.value = ''
+    error.value = cause instanceof Error ? cause.message : '无法重试诊断任务。'
+    retryPreview.value = false
+  }
+}
+
+function retrySnapshotText(snapshot: DiagnosisInputSnapshot | undefined | null): string {
+  if (!snapshot) return '（原任务未保留输入快照）'
+  const sections = Array.isArray(snapshot.sections) ? snapshot.sections : []
+  const lines: string[] = []
+  for (const section of sections) {
+    lines.push(`## ${section.title || section.type}`)
+    lines.push(...section.entries)
+    lines.push('')
+  }
+  const segments = Array.isArray(snapshot.unrecognized_segments) ? snapshot.unrecognized_segments : []
+  if (segments.length) {
+    lines.push('## 未识别内容')
+    lines.push(...segments)
+  }
+  return lines.join('\n').trim() || JSON.stringify(snapshot, null, 2)
 }
 
 async function recover() {
@@ -216,7 +266,15 @@ async function cancelTask() {
     </section>
 
     <el-dialog v-model="open" title="确认全文诊断" width="min(760px, 92vw)" :close-on-click-modal="false">
-      <template v-if="!task?.record">
+      <template v-if="!task?.record && retryPreview">
+        <p class="text-sm font-medium text-slate-700">重试将创建新的诊断任务，原任务状态保留不变。</p>
+        <p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p>
+        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
+        <p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p>
+        <p class="mt-1 text-sm text-slate-700">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
+        <p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文诊断”。</p>
+      </template>
+      <template v-else-if="!task?.record">
         <p class="leading-6 text-slate-700">本次将发送当前结构化简历和未识别内容，接收服务：{{ selectedConfig?.base_url }}</p>
         <p class="mt-2 text-sm leading-6 text-slate-600">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前简历诊断，不会写回当前简历。</p>
         <p class="mt-4 text-sm font-medium text-slate-700">实际发送文本预览：</p>
@@ -230,9 +288,18 @@ async function cancelTask() {
         <p class="mt-3 text-sm text-slate-700">三维证据、问题位置、优先级理由和建议已显示在页面下方。</p>
       </template>
       <template #footer>
-        <el-button v-if="!task?.record && task" @click="cancelTask">取消任务</el-button>
-        <el-button v-else @click="cancel">关闭</el-button>
-        <el-button v-if="!task?.record && !task" type="primary" @click="confirm">确认并发送</el-button>
+        <template v-if="retryPreview && !task?.record">
+          <el-button @click="cancelRetryPreview">返回</el-button>
+          <el-button type="primary" @click="confirmRetry">确认重试</el-button>
+        </template>
+        <template v-else-if="!task?.record && task">
+          <el-button v-if="task.status === 'failed'" type="primary" @click="openRetryPreview">重试</el-button>
+          <el-button @click="cancelTask">取消任务</el-button>
+        </template>
+        <template v-else>
+          <el-button @click="cancel">关闭</el-button>
+        </template>
+        <el-button v-if="!task?.record && !task && !retryPreview" type="primary" @click="confirm">确认并发送</el-button>
       </template>
     </el-dialog>
   </main>
