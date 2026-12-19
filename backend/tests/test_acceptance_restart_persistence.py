@@ -1,8 +1,7 @@
 """验收：ticket01 第6条 —— 可启动的应用与本地持久化；服务重启后已保存简历仍可查看。
 
-方式：以 uvicorn 子进程（端口 8001，DATABASE_URL 指向 offresume_acc，加密密钥从
-C:/Users/20992/Desktop/xm/code/offresume-env/enc.key 读取）创建简历 → 终止进程 →
-重新启动 → 简历仍在且内容一致。
+方式：以 uvicorn 子进程（端口 8001，DATABASE_URL 与加密密钥继承自当前 pytest 运行
+环境）创建简历 → 终止进程 → 重新启动 → 简历仍在且内容一致。可移植：不依赖本机路径。
 """
 
 import asyncio
@@ -20,8 +19,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
 PORT = 8001
 BASE_URL = f"http://127.0.0.1:{PORT}"
-ENC_KEY_FILE = Path("C:/Users/20992/Desktop/xm/code/offresume-env/enc.key")
-DATABASE_URL = "mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume_acc?charset=utf8mb4"
+
+
+def _encryption_key() -> str:
+    """子进程需要与本进程一致的密钥：优先继承环境变量，缺失时生成一次性密钥。"""
+    key = os.environ.get("OFFRESUME_ENCRYPTION_KEY")
+    if key:
+        return key
+    from cryptography.fernet import Fernet
+
+    return Fernet.generate_key().decode()
 
 RAW_RESUME = """## 教育经历
 
@@ -49,10 +56,8 @@ def _port_is_free(port: int) -> bool:
 
 
 def _spawn_uvicorn(log_path: Path) -> subprocess.Popen:
-    assert ENC_KEY_FILE.exists(), f"缺少加密密钥文件: {ENC_KEY_FILE}"
     env = os.environ.copy()
-    env["DATABASE_URL"] = DATABASE_URL
-    env["OFFRESUME_ENCRYPTION_KEY"] = ENC_KEY_FILE.read_text(encoding="utf-8").strip()
+    env["OFFRESUME_ENCRYPTION_KEY"] = _encryption_key()
     log_file = open(log_path, "ab")
     return subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(PORT)],

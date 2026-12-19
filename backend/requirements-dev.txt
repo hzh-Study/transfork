@@ -1,0 +1,4 @@
+# 开发与 CI 测试依赖（安装：pip install -r backend/requirements.txt -r backend/requirements-dev.txt）
+pytest==9.2.0
+pytest-asyncio==1.5.0
+ruff==0.17.8

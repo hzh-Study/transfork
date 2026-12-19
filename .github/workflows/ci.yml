@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'integration/*']
   pull_request:
 
 jobs:
@@ -20,13 +20,31 @@ jobs:
 
   backend:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: offresume
+          MYSQL_USER: offresume
+          MYSQL_PASSWORD: offresume
+          MYSQL_ROOT_PASSWORD: ci-root-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume?charset=utf8mb4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install ruff
+      - run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
       - run: ruff check backend/
       - run: ruff format --check backend/
-      - run: pip install -r backend/requirements.txt
-      - run: python -c "import ast; [ast.parse(open(f).read(), f) for f in __import__('glob').glob('backend/**/*.py', recursive=True)]"
+      # compileall（compile()）会校验 await 上下文；ast.parse 不会——不能改回
+      - run: python -m compileall -q backend
+      - run: pytest -q
