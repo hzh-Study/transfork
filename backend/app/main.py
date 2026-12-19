@@ -566,7 +566,7 @@ def filter_identity_info(text: str, allow_identity_info: bool) -> str:
 
 
 
-def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
+async def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
     row = await session.get(ResumeRow, payload_resume_id)
     if row is None:
         raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
