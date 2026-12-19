@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 import asyncio
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -108,6 +109,7 @@ class DiagnosisRecordRow(Base):
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
     diagnosis_json: Mapped[str] = mapped_column(Text, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class DiagnosisInput(BaseModel):
@@ -132,6 +134,8 @@ class OptimizationRecordRow(Base):
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
     output_text: Mapped[str] = mapped_column(Text, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False, default=1)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class GenerationTaskRow(Base):
@@ -308,14 +312,28 @@ async def lifespan(_: FastAPI):
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS optimization_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
-            "raw_revision INT NOT NULL, input_snapshot TEXT NOT NULL, output_text TEXT NOT NULL, config_revision INT NOT NULL)"
+            "raw_revision INT NOT NULL, input_snapshot TEXT NOT NULL, output_text TEXT NOT NULL, config_revision INT NOT NULL, "
+            "structure_revision INT NOT NULL DEFAULT 1, created_at VARCHAR(40) NOT NULL DEFAULT '' )"
         )
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS diagnosis_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, "
             "raw_revision INT NOT NULL, structure_revision INT NOT NULL, input_snapshot TEXT NOT NULL, "
-            "diagnosis_json TEXT NOT NULL, config_revision INT NOT NULL)"
+            "diagnosis_json TEXT NOT NULL, config_revision INT NOT NULL, created_at VARCHAR(40) NOT NULL DEFAULT '')"
         )
+        diagnosis_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM diagnosis_records")
+        diagnosis_names = {row[0] for row in diagnosis_columns.fetchall()}
+        if "created_at" not in diagnosis_names:
+            await connection.exec_driver_sql("ALTER TABLE diagnosis_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''")
+        optimization_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM optimization_records")
+        optimization_names = {row[0] for row in optimization_columns.fetchall()}
+        if "structure_revision" not in optimization_names:
+            await connection.exec_driver_sql("ALTER TABLE optimization_records ADD COLUMN structure_revision INT NOT NULL DEFAULT 1")
+        if "created_at" not in optimization_names:
+            await connection.exec_driver_sql("ALTER TABLE optimization_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''")
+        await connection.exec_driver_sql("UPDATE optimization_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''")
+        await connection.exec_driver_sql("UPDATE diagnosis_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''")
+        await connection.exec_driver_sql("UPDATE optimization_records SET structure_revision = 1 WHERE structure_revision = 0")
         task_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks")
         task_column_names = {row[0] for row in task_columns.fetchall()}
         if "record_json" not in task_column_names:
@@ -551,23 +569,6 @@ def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_rev
     if row.parse_status != "parsed" or row.parsed_from_raw_revision != row.raw_revision or row.raw_revision != raw_revision:
         raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能发起全文润色。")
     return row
-
-
-def full_resume_snapshot(resume: ResumeRow, allow_identity_info: bool) -> dict[str, Any]:
-    parsed = json.loads(resume.parsed_json or "{}")
-    sections: list[dict[str, Any]] = []
-    for section in parsed.get("sections") or []:
-        sections.append({
-            "type": section.get("type"),
-            "title": section.get("title"),
-            "entries": [filter_identity_info(entry, allow_identity_info) for entry in section.get("entries") or []],
-        })
-    unrecognized = [filter_identity_info(segment, allow_identity_info) for segment in parsed.get("unrecognizedSegments") or []]
-    return {
-        "sections": sections,
-        "unrecognized_segments": unrecognized,
-        "allow_identity_info": allow_identity_info,
-    }
 
 
 def render_full_resume_text(snapshot: dict[str, Any]) -> str:
@@ -935,7 +936,7 @@ async def run_diagnosis_task(task_id: str) -> None:
                     task.output_text = None
                 else:
                     record_id = uuid.uuid4().hex
-                    record = DiagnosisRecordRow(id=record_id, task_id=task.id, raw_revision=task.raw_revision, structure_revision=structure_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), diagnosis_json=json.dumps(diagnosis, ensure_ascii=False), config_revision=task.config_revision)
+                    record = DiagnosisRecordRow(id=record_id, task_id=task.id, raw_revision=task.raw_revision, structure_revision=structure_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), diagnosis_json=json.dumps(diagnosis, ensure_ascii=False), config_revision=task.config_revision, created_at=datetime.now(timezone.utc).isoformat())
                     session.add(record)
                     task.status = "succeeded"
                     task.output_text = None
@@ -1014,7 +1015,8 @@ async def run_optimization_task(task_id: str) -> None:
             else:
                 record_id = uuid.uuid4().hex
                 operation_type = "full_resume_polish" if is_full_resume else "entry_optimization"
-                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type=operation_type, raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision)
+                structure_revision = json.loads(task.operation_params or "{}").get("structure_revision", 1)
+                record = OptimizationRecordRow(id=record_id, task_id=task.id, operation_type=operation_type, raw_revision=task.raw_revision, input_snapshot=json.dumps(snapshot, ensure_ascii=False), output_text=content, config_revision=task.config_revision, structure_revision=structure_revision, created_at=datetime.now(timezone.utc).isoformat())
                 session.add(record)
                 task.output_text = content
                 task.status = "succeeded"
@@ -1190,22 +1192,116 @@ async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
         return {"task_id": task.id, "status": task.status}
 
 
+@app.get("/api/results")
+async def list_results() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        optimization_rows = (await session.execute(select(OptimizationRecordRow))).scalars().all()
+        diagnosis_rows = (await session.execute(select(DiagnosisRecordRow))).scalars().all()
+        records: list[dict[str, Any]] = []
+        for row in optimization_rows:
+            snapshot = json.loads(row.input_snapshot)
+            if row.operation_type == "entry_optimization":
+                section_type = snapshot.get("section_type", "")
+                section_title = LABELS.get(section_type, section_type)
+                title = f"单条经历优化 · {section_title} · 条目 {int(snapshot.get('entry_index', 0)) + 1}"
+                scope = f"{section_title} · 条目 {int(snapshot.get('entry_index', 0)) + 1}"
+            else:
+                title = "全文润色 · 全部模块"
+                scope = "当前结构化简历全文"
+            records.append({"id": row.id, "task_id": row.task_id, "type": row.operation_type, "title": title, "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": scope})
+        for row in diagnosis_rows:
+            records.append({"id": row.id, "task_id": row.task_id, "type": "resume_diagnosis", "title": "全文诊断 · 全部模块", "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": "当前结构化简历全文"})
+        records.sort(key=lambda item: item["created_at"], reverse=True)
+        return {"records": records}
+
+
 @app.get("/api/diagnosis-records")
 async def list_diagnosis_records() -> dict[str, Any]:
     async with SessionFactory() as session:
-        rows = (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.id.desc()))).scalars().all()
+        rows = (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.created_at.desc()))).scalars().all()
         return {"records": [
             {
                 "id": row.id,
                 "task_id": row.task_id,
+                "type": "resume_diagnosis",
+                "title": "全文诊断 · 全部模块",
+                "created_at": row.created_at,
                 "raw_revision": row.raw_revision,
                 "structure_revision": row.structure_revision,
+                "scope": "当前结构化简历全文",
                 "input_snapshot": json.loads(row.input_snapshot),
                 "diagnosis": json.loads(row.diagnosis_json),
                 "config_revision": row.config_revision,
             }
             for row in rows
         ]}
+
+
+@app.get("/api/optimization-records")
+async def list_optimization_records() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(OptimizationRecordRow).order_by(OptimizationRecordRow.created_at.desc()))).scalars().all()
+        return {"records": [
+            {
+                "id": row.id,
+                "task_id": row.task_id,
+                "type": row.operation_type,
+                "created_at": row.created_at,
+                "raw_revision": row.raw_revision,
+                "structure_revision": row.structure_revision,
+                "input_snapshot": json.loads(row.input_snapshot),
+                "output": row.output_text,
+                "config_revision": row.config_revision,
+            } for row in rows
+        ]}
+
+
+@app.delete("/api/diagnosis-records/{record_id}")
+async def delete_diagnosis_record(record_id: str) -> dict[str, bool]:
+    async with SessionFactory() as session:
+        row = await session.get(DiagnosisRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="诊断记录不存在。")
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+@app.get("/api/diagnosis-records/{record_id}")
+async def get_diagnosis_record(record_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await session.get(DiagnosisRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="诊断记录不存在。")
+        return {"record": {"id": row.id, "task_id": row.task_id, "type": "resume_diagnosis", "title": "全文诊断 · 全部模块", "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": "当前结构化简历全文", "input_snapshot": json.loads(row.input_snapshot), "diagnosis": json.loads(row.diagnosis_json), "config_revision": row.config_revision}}
+
+
+@app.get("/api/optimization-records/{record_id}")
+async def get_optimization_record(record_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await session.get(OptimizationRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="优化记录不存在。")
+        snapshot = json.loads(row.input_snapshot)
+        if row.operation_type == "entry_optimization":
+            section_title = LABELS.get(snapshot.get("section_type", ""), snapshot.get("section_type", ""))
+            title = f"单条经历优化 · {section_title} · 条目 {int(snapshot.get('entry_index', 0)) + 1}"
+            scope = f"{section_title} · 条目 {int(snapshot.get('entry_index', 0)) + 1}"
+        else:
+            title = "全文润色 · 全部模块"
+            scope = "当前结构化简历全文"
+        return {"record": {"id": row.id, "task_id": row.task_id, "type": row.operation_type, "title": title, "created_at": row.created_at, "raw_revision": row.raw_revision, "structure_revision": row.structure_revision, "scope": scope, "input_snapshot": snapshot, "output": row.output_text, "config_revision": row.config_revision}}
+
+
+@app.delete("/api/optimization-records/{record_id}")
+async def delete_optimization_record(record_id: str) -> dict[str, bool]:
+    async with SessionFactory() as session:
+        row = await session.get(OptimizationRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="优化记录不存在。")
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
 
 
 @app.post("/api/optimization-tasks/{task_id}/cancel")
