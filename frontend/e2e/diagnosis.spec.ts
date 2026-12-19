@@ -103,6 +103,8 @@ const diagnosisFixture = test.extend<{ diagnosisService: DiagnosisService }>({
 })
 
 diagnosisFixture('用户可以预览并完成全文诊断，保存三维证据和独立诊断记录', async ({ page, diagnosisService }) => {
+  test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟诊断旅程，需要真实后端')
+
   const configName = `诊断测试配置-${Date.now()}`
   const apiKey = 'sk-diagnosis-test-secret'
 
@@ -173,6 +175,8 @@ diagnosisFixture('用户可以预览并完成全文诊断，保存三维证据�
 })
 
 diagnosisFixture('任一维度信息不足时不计算综合分', async ({ page, diagnosisService }) => {
+  test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟诊断旅程，需要真实后端')
+
   const configName = `信息不足配置-${Date.now()}`
   diagnosisService.setInsufficient(true)
 

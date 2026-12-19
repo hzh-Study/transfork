@@ -7,6 +7,23 @@ let diagnosisRecords = []
 let tasks = []
 let nextId = 1
 
+// retry 路由共享的 404/409 校验链：任务 → 失败状态 → 选定配置 → 密钥 → 外发确认
+function retryFailedTask(res, previous, { notFoundDetail, notFailedDetail, noConfigDetail, newTaskId, inputSnapshot, retriedFrom }) {
+  if (!previous) { res.statusCode = 404; res.end(JSON.stringify({ detail: notFoundDetail })) }
+  else if (previous.status !== 'failed') { res.statusCode = 409; res.end(JSON.stringify({ detail: notFailedDetail })) }
+  else {
+    const config = configs.find((c) => c.is_selected)
+    if (!config) { res.statusCode = 409; res.end(JSON.stringify({ detail: noConfigDetail })) }
+    else if (!config.has_api_key) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型配置尚未设置 API Key，请补充密钥后再重试。' })) }
+    else if (config.consented_base_url !== config.base_url) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。' })) }
+    else {
+      const task = { task_id: newTaskId(), status: 'created', input_snapshot: inputSnapshot, service: config.base_url, config_revision: config.config_revision, retried_from: retriedFrom }
+      tasks.push(task)
+      res.end(JSON.stringify(task))
+    }
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost')
   const path = url.pathname
@@ -133,19 +150,14 @@ const server = http.createServer((req, res) => {
     } else if (path.match(/^\/api\/optimization-tasks\/[^/]+\/retry$/) && method === 'POST') {
       const taskId = path.split('/')[3]
       const previous = tasks.find((t) => t.task_id === taskId)
-      if (!previous) { res.statusCode = 404; res.end(JSON.stringify({ detail: '找不到可重试的优化任务。' })) }
-      else if (previous.status !== 'failed') { res.statusCode = 409; res.end(JSON.stringify({ detail: '只有失败的优化任务可以重试。' })) }
-      else {
-        const config = configs.find((c) => c.is_selected)
-        if (!config) { res.statusCode = 409; res.end(JSON.stringify({ detail: '请先选择模型配置后再重试优化。' })) }
-        else if (!config.has_api_key) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型配置尚未设置 API Key，请补充密钥后再重试。' })) }
-        else if (config.consented_base_url !== config.base_url) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。' })) }
-        else {
-          const task = { task_id: `task-${nextId++}`, status: 'created', input_snapshot: previous.input_snapshot, service: config.base_url, config_revision: config.config_revision, retried_from: taskId }
-          tasks.push(task)
-          res.end(JSON.stringify(task))
-        }
-      }
+      retryFailedTask(res, previous, {
+        notFoundDetail: '找不到可重试的优化任务。',
+        notFailedDetail: '只有失败的优化任务可以重试。',
+        noConfigDetail: '请先选择模型配置后再重试优化。',
+        newTaskId: () => `task-${nextId++}`,
+        inputSnapshot: previous?.input_snapshot,
+        retriedFrom: taskId,
+      })
     } else if (path.match(/^\/api\/diagnosis-tasks\/[^/]+\/start$/) && method === 'POST') {
       const taskId = path.split('/')[3]
       const task = tasks.find((t) => t.task_id === taskId)
@@ -159,19 +171,14 @@ const server = http.createServer((req, res) => {
     } else if (path.match(/^\/api\/diagnosis-tasks\/[^/]+\/retry$/) && method === 'POST') {
       const taskId = path.split('/')[3]
       const previous = tasks.find((t) => t.task_id === taskId)
-      if (!previous) { res.statusCode = 404; res.end(JSON.stringify({ detail: '找不到可重试的诊断任务。' })) }
-      else if (previous.status !== 'failed') { res.statusCode = 409; res.end(JSON.stringify({ detail: '只有失败的诊断任务可以重试。' })) }
-      else {
-        const config = configs.find((c) => c.is_selected)
-        if (!config) { res.statusCode = 409; res.end(JSON.stringify({ detail: '请先选择模型配置后再重试诊断。' })) }
-        else if (!config.has_api_key) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型配置尚未设置 API Key，请补充密钥后再重试。' })) }
-        else if (config.consented_base_url !== config.base_url) { res.statusCode = 409; res.end(JSON.stringify({ detail: '当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。' })) }
-        else {
-          const task = { task_id: `diag-${nextId++}`, status: 'created', input_snapshot: previous.input_snapshot ?? {}, service: config.base_url, config_revision: config.config_revision, retried_from: taskId }
-          tasks.push(task)
-          res.end(JSON.stringify(task))
-        }
-      }
+      retryFailedTask(res, previous, {
+        notFoundDetail: '找不到可重试的诊断任务。',
+        notFailedDetail: '只有失败的诊断任务可以重试。',
+        noConfigDetail: '请先选择模型配置后再重试诊断。',
+        newTaskId: () => `diag-${nextId++}`,
+        inputSnapshot: previous?.input_snapshot ?? {},
+        retriedFrom: taskId,
+      })
     } else if (path.match(/^\/api\/diagnosis-tasks\/[^/]+\/cancel$/) && method === 'POST') {
       res.end(JSON.stringify({ task_id: path.split('/')[3], status: 'cancelled' }))
     }

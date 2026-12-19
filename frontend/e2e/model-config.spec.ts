@@ -51,6 +51,8 @@ const modelServiceTest = test.extend<{ modelService: ModelService }>({
 })
 
 modelServiceTest('用户可以管理多套模型配置，连接测试只发送密钥和最小请求且错误脱敏', async ({ page, modelService }) => {
+  test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟模型配置旅程，需要真实后端')
+
   const firstKey = 'sk-test-secret-91'
   const secondKey = 'sk-test-secret-92'
   const firstName = `浏览器测试配置甲-${Date.now()}`

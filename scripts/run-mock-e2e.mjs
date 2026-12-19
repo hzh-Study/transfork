@@ -4,7 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 process.env.API_PROXY_TARGET = 'http://127.0.0.1:18080'
 process.env.MOCK_API = '1'
 
-const mock = spawn('node', ['scripts/mock-api.mjs'], { stdio: 'inherit', detached: true })
+// mock 常驻进程不继承 stdio：管道模式下 'inherit' 会阻止 stdout EOF 导致脚本挂起
+const mock = spawn('node', ['scripts/mock-api.mjs'], { stdio: 'ignore', detached: true })
 await delay(2000)
 
 const playwright = spawn('npx', ['playwright', 'test', ...process.argv.slice(2)], { stdio: 'inherit', shell: true })

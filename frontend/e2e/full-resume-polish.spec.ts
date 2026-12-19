@@ -47,6 +47,8 @@ const modelServiceTest = test.extend<{ modelService: ModelService }>({
 })
 
 modelServiceTest('全文润色预览并发送当前简历，默认过滤身份信息且原样保留实际发送的未识别内容', async ({ page, modelService }) => {
+  test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟全文润色旅程，需要真实后端')
+
   const apiKey = 'sk-full-polish-test'
   const configName = `全文润色测试-${Date.now()}`
   const rawResume = [
