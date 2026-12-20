@@ -99,25 +99,6 @@ const matchingFixture = test.extend<{ matchingService: MatchingService }>({
   },
 })
 
-/** V1 空状态首次保存会先要求填写版本名称；版本已存在时无此对话框。 */
-async function handleFirstVersionDialog(page: Page, versionName: string) {
-  const count = await page
-    .evaluate(async () => {
-      try {
-        return ((await (await fetch('/api/resume-versions')).json()) as { versions: unknown[] }).versions.length
-      } catch {
-        return -1
-      }
-    })
-    .catch(() => -1)
-  if (count !== 0) return
-  const dialog = page.getByRole('dialog', { name: '先填写版本名称' })
-  await dialog.waitFor({ state: 'visible' })
-  await dialog.getByLabel('版本名称').fill(versionName)
-  await dialog.getByRole('button', { name: '确认并保存' }).click()
-  await dialog.waitFor({ state: 'hidden' })
-}
-
 async function seedConfig(page: Page, baseUrl: string) {
   const configName = `匹配测试配置-${Date.now()}`
   await page.goto('/settings/models')
@@ -129,30 +110,44 @@ async function seedConfig(page: Page, baseUrl: string) {
   await page.getByRole('button', { name: '保存配置' }).click()
   const config = page.getByRole('article', { name: configName })
   await expect(config).toBeVisible()
-  await config.getByRole('button', { name: '设为当前配置' }).click()
+  // 真实后端新建不选中，需手动选择；mock 首个配置自动选中（按钮 v-if 隐藏），两种状态都断言为当前配置
+  const selectButton = config.getByRole('button', { name: '设为当前配置' })
+  if ((await selectButton.count()) > 0) await selectButton.click()
+  await expect(config.getByText('当前配置')).toBeVisible()
 }
 
+const RESUME_TEXT = [
+  '# 张三',
+  '邮箱：zhangsan@example.com',
+  '',
+  '## 工作经历',
+  '2022-2024 星河科技｜后端工程师',
+  '• 负责服务开发',
+  '',
+  '## 教育经历',
+  '某大学｜计算机科学',
+  '',
+  '## 技能清单',
+  'Python、TypeScript',
+  '',
+  '## 未归类标题',
+  '保留的未识别片段',
+].join('\n')
+
 async function seedResumeAndTarget(page: Page, versionName: string) {
+  // 以 API 播种简历（job-targets.spec 同款）：UI fill 会与录入页 onMounted 的
+  // store.load 回写草稿竞态（load 完成后 draft 被重置为空），本旅程焦点是匹配流程
+  await page.evaluate(
+    async ({ text, name }) => {
+      await fetch('/api/resume/current', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw_text: text, version_name: name }),
+      })
+    },
+    { text: RESUME_TEXT, name: versionName },
+  )
   await page.goto('/')
-  await page.getByLabel('原始简历文本').fill([
-    '# 张三',
-    '邮箱：zhangsan@example.com',
-    '',
-    '## 工作经历',
-    '2022-2024 星河科技｜后端工程师',
-    '• 负责服务开发',
-    '',
-    '## 教育经历',
-    '某大学｜计算机科学',
-    '',
-    '## 技能清单',
-    'Python、TypeScript',
-    '',
-    '## 未归类标题',
-    '保留的未识别片段',
-  ].join('\n'))
-  await page.getByRole('button', { name: /保存并解析/ }).click()
-  await handleFirstVersionDialog(page, versionName)
   // 解析成功信号：首页出现「全文诊断」入口（仅在已保存且解析成功时渲染）
   await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible()
 
@@ -254,7 +249,8 @@ matchingFixture('任一维度信息不足时不计算综合分', async ({ page, 
 
   await expect(page.getByText('匹配记录已保存', { exact: true })).toBeVisible()
   await expect(page.getByText('信息不足', { exact: true }).last()).toBeVisible()
-  await expect(page.getByText('综合分：信息不足，不计算')).toBeVisible()
+  // 结果区主标题与记录列表摘要行都含此文案，限定在匹配结果容器内断言
+  await expect(page.getByLabel('匹配结果').getByText('综合分：信息不足，不计算')).toBeVisible()
   await expect(page.getByText(/综合分[:：]\s*\d/)).toHaveCount(0)
   // 信息不足 ≠ 未匹配：缺失岗位要求仍列出
   await expect(page.getByText('未匹配的岗位要求')).toBeVisible()
@@ -323,8 +319,9 @@ matchingFixture('匹配失败不保存记录且可重试绑定原版本与目标
     await page.getByTestId('start-matching-button').click()
     await page.getByRole('dialog', { name: '确认岗位匹配分析' }).getByRole('button', { name: '确认并发送' }).click()
 
-    // 失败：不保存记录
-    await expect(page.getByText('模型服务错误')).toBeVisible()
+    // 失败：不保存记录（页面告警与对话框内状态同文案，限定在对话框内断言）
+    const failDialog = page.getByRole('dialog', { name: '确认岗位匹配分析' })
+    await expect(failDialog.getByText('模型服务错误')).toBeVisible()
     await expect(page.getByTestId('matching-record-item')).toHaveCount(0)
 
     // 用户主动重试 → 成功 → 保存记录
@@ -359,6 +356,11 @@ matchingFixture('岗位目标编辑后旧匹配记录标记基于旧目标且快
   await page.getByTestId('start-matching-button').click()
   await page.getByRole('dialog', { name: '确认岗位匹配分析' }).getByRole('button', { name: '确认并发送' }).click()
   await expect(page.getByText('匹配记录已保存', { exact: true })).toBeVisible()
+
+  // 成功后确认对话框按设计保持打开，需显式关闭再操作页面（否则遮挡导航按钮）
+  const successDialog = page.getByRole('dialog', { name: '确认岗位匹配分析' })
+  await successDialog.getByRole('button', { name: '关闭' }).click()
+  await expect(successDialog).toBeHidden()
 
   // 编辑岗位目标 JD → 旧记录标记基于旧目标，创建时快照保留
   await page.getByTestId('job-targets-button').click()
