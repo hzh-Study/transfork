@@ -105,7 +105,9 @@ async function setVersionDefaultCategory(page: Page, versionName: string, catego
   await dialog.getByRole('listitem').filter({ hasText: versionName }).getByRole('button', { name: '编辑' }).click()
   const form = dialog.locator(`form[aria-label="编辑${versionName}信息"]`)
   await expect(form).toBeVisible()
-  await form.getByLabel('默认岗位类别').click()
+  // el-select 的可访问名落在内部 readonly input 上，占位 span 会拦截指针；
+  // 与 resume-versions.spec.ts 相同，点击占位文本打开下拉
+  await form.getByText('七类岗位或通用').click()
   await page.getByRole('option', { name: category, exact: true }).click()
   await expect(form.getByText('已保存')).toBeVisible()
   await form.getByRole('button', { name: '完成编辑' }).click()
@@ -144,6 +146,7 @@ recordingModelTest('单条优化可覆盖版本默认岗位类别与强度，实
 
   await resetToVersion(page, '规则强度简历', RAW_RESUME)
   await createModelConfig(page, recordingModel.baseUrl, `规则强度配置-${Date.now()}`)
+  await page.goto('/')
   await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toBeVisible()
 
   // 版本默认岗位类别 = 前端开发
@@ -189,6 +192,7 @@ recordingModelTest('自我评价优化与全文润色同样使用类别与强度
 
   await resetToVersion(page, '润色规则简历', RAW_RESUME)
   await createModelConfig(page, recordingModel.baseUrl, `润色规则配置-${Date.now()}`)
+  await page.goto('/')
   await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toBeVisible()
   await setVersionDefaultCategory(page, '润色规则简历', '产品经理')
 
@@ -227,6 +231,7 @@ recordingModelTest('失败重试沿用原任务的岗位类别与优化强度参
   recordingModel.failFirst = true
   await resetToVersion(page, '重试规则简历', RAW_RESUME)
   await createModelConfig(page, recordingModel.baseUrl, `重试规则配置-${Date.now()}`)
+  await page.goto('/')
   await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toBeVisible()
   await setVersionDefaultCategory(page, '重试规则简历', '运营')
 
