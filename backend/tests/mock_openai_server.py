@@ -10,6 +10,7 @@
 - diagnosis_drifted：流式返回真实模型常见漂移形态的诊断 JSON（无 key、severity、综合分两位小数、围栏包裹）
 - matching_ok          ：流式返回完整岗位匹配 JSON + [DONE]（三维均评分）
 - matching_insufficient：流式返回岗位匹配 JSON，技能维 score=null（信息不足，不算综合分）
+- targeted_optimization_ok：流式返回岗位定向优化 JSON（resume_text + 缺失关键词/技能）+ [DONE]
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -128,6 +129,19 @@ def _matching_payload(insufficient: bool) -> dict[str, Any]:
     return payload
 
 
+# 岗位定向优化（工单 10）：完整简历 Markdown + JD 缺失关键词/技能（仅作建议）
+TARGETED_OK: dict[str, Any] = {
+    "resume_text": (
+        "## 教育经历\n\n星河大学｜计算机科学与技术\n\n"
+        "## 工作经历\n\n星河科技｜工程师\n- 负责服务开发，覆盖团队核心页面方向\n\n"
+        "## 自我评价\n\n认真负责的工程师，注重团队核心页面交付体验。\n\n"
+        "## 技能清单\n\nPython\n"
+    ),
+    "missing_keywords": ["页面开发"],
+    "missing_skills": ["React"],
+}
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:  # 静默访问日志
         pass
@@ -207,6 +221,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if mode in {"matching_ok", "matching_insufficient"}:
             full = json.dumps(_matching_payload(insufficient=mode == "matching_insufficient"), ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "targeted_optimization_ok":
+            full = json.dumps(TARGETED_OK, ensure_ascii=False)
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])
