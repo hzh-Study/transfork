@@ -2,7 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
-import type { ResumeVersion, ResumeVersionImpact } from '../domain/resume-versions-api'
+import type {
+  CompareModule,
+  CompareStatus,
+  ResumeVersion,
+  ResumeVersionCompare,
+  ResumeVersionImpact,
+} from '../domain/resume-versions-api'
 
 const versionsStore = useResumeVersionsStore()
 const router = useRouter()
@@ -18,6 +24,10 @@ const impactLoading = ref(false)
 const impact = ref<ResumeVersionImpact | null>(null)
 const impactError = ref('')
 const actionError = ref('')
+const compareOpen = ref(false)
+const compareLoading = ref(false)
+const compareError = ref('')
+const compareResult = ref<ResumeVersionCompare | null>(null)
 const metaStatusText = computed(() => {
   if (versionsStore.metaSaveStatus === 'saving') return '保存中…'
   if (versionsStore.metaSaveStatus === 'failed') return '保存失败'
@@ -31,7 +41,37 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   resume_diagnosis: '全文诊断',
 }
 
+const COMPARE_LABELS: Record<CompareStatus, string> = {
+  added: '新增',
+  removed: '删除',
+  modified: '修改',
+  unchanged: '无变化',
+}
+const COMPARE_TAG_TYPES: Record<CompareStatus, 'success' | 'danger' | 'warning' | 'info'> = {
+  added: 'success',
+  removed: 'danger',
+  modified: 'warning',
+  unchanged: 'info',
+}
+
 const selectedName = computed(() => versionsStore.selected?.name ?? '暂无版本')
+const changedModules = computed(
+  () => (compareResult.value?.modules ?? []).filter((module) => module.status !== 'unchanged'),
+)
+const unchangedModuleCount = computed(
+  () => (compareResult.value?.modules ?? []).filter((module) => module.status === 'unchanged').length,
+)
+const rawDiffRows = computed(() => {
+  const rows: Array<{ op: 'equal' | 'insert' | 'delete'; line: string }> = []
+  for (const op of compareResult.value?.raw_text.ops ?? []) {
+    for (const line of op.lines) rows.push({ op: op.op, line })
+  }
+  return rows
+})
+
+function changedEntries(module: CompareModule) {
+  return module.entries.filter((entry) => entry.status !== 'unchanged')
+}
 
 onMounted(async () => {
   await versionsStore.load()
@@ -154,6 +194,36 @@ async function confirmDeleteVersion() {
   }
 }
 
+/** 打开比较对话框：当前选中版本 对照 该版本（只读，由服务端保证）。 */
+async function beginCompare(version: ResumeVersion) {
+  compareOpen.value = true
+  compareLoading.value = true
+  compareError.value = ''
+  compareResult.value = null
+  try {
+    compareResult.value = await versionsStore.fetchCompare(version.id)
+  } catch (cause) {
+    compareError.value = cause instanceof Error ? cause.message : '读取比较结果失败。'
+  } finally {
+    compareLoading.value = false
+  }
+}
+
+/** 从差异回到对应版本查看内容：对照版本需先切换为当前选中。 */
+async function viewComparedContent(side: { id: number }) {
+  compareError.value = ''
+  try {
+    if (side.id !== compareResult.value?.base.id) {
+      await versionsStore.select(side.id)
+    }
+    compareOpen.value = false
+    versionsOpen.value = false
+    await router.push('/')
+  } catch (cause) {
+    compareError.value = cause instanceof Error ? cause.message : '切换简历版本失败。'
+  }
+}
+
 async function viewRunningVersion(taskResumeId: number | null) {
   runningOpen.value = false
   if (taskResumeId === null) return
@@ -228,6 +298,15 @@ async function viewRunningVersion(taskResumeId: number | null) {
           </div>
           <div class="flex flex-wrap gap-2">
             <el-button v-if="!version.is_selected" size="small" :aria-label="`切换到${version.name}`" @click="switchTo(version.id)">切换</el-button>
+            <el-button
+              v-if="!version.is_selected"
+              size="small"
+              :aria-label="`比较${version.name}`"
+              data-testid="compare-version-button"
+              @click="beginCompare(version)"
+            >
+              比较
+            </el-button>
             <el-button size="small" :aria-label="`复制${version.name}`" @click="duplicateVersion(version.id)">复制</el-button>
             <el-button size="small" :aria-label="`编辑${version.name}信息`" @click="beginEdit(version)">编辑</el-button>
             <el-button size="small" type="danger" plain :aria-label="`删除${version.name}`" @click="beginDelete(version)">删除</el-button>
@@ -284,6 +363,105 @@ async function viewRunningVersion(taskResumeId: number | null) {
     </ul>
     <template #footer>
       <el-button @click="versionsOpen = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="compareOpen" title="比较简历版本" width="min(880px, 94vw)" :close-on-click-modal="false">
+    <div v-if="compareLoading" class="py-6 text-center text-sm text-slate-500">正在读取比较结果…</div>
+    <p v-else-if="compareError" role="alert" class="text-sm text-rose-600">{{ compareError }}</p>
+    <template v-else-if="compareResult">
+      <p class="mb-3 text-xs text-slate-500">
+        以下为对照版本相对当前选中版本的差异：新增＝仅对照版本有，删除＝仅当前版本有，修改＝两边内容不同。比较为只读操作，不修改任何版本或记录。
+      </p>
+
+      <div class="mb-4 grid gap-2 sm:grid-cols-2">
+        <div class="rounded-xl border border-teal-200 bg-teal-50 p-3" data-testid="compare-base-panel">
+          <p class="flex flex-wrap items-center gap-2 font-semibold text-slate-900">
+            <span>当前版本：{{ compareResult.base.name }}</span>
+            <el-tag v-if="compareResult.base.is_stale" type="warning" effect="dark" size="small">已过期</el-tag>
+          </p>
+          <el-button
+            class="mt-2"
+            size="small"
+            :aria-label="`查看${compareResult.base.name}内容`"
+            @click="viewComparedContent(compareResult.base)"
+          >
+            查看该版本内容
+          </el-button>
+        </div>
+        <div class="rounded-xl border border-slate-200 bg-slate-50 p-3" data-testid="compare-other-panel">
+          <p class="flex flex-wrap items-center gap-2 font-semibold text-slate-900">
+            <span>对照版本：{{ compareResult.other.name }}</span>
+            <el-tag v-if="compareResult.other.is_stale" type="warning" effect="dark" size="small">已过期</el-tag>
+          </p>
+          <el-button
+            class="mt-2"
+            size="small"
+            :aria-label="`查看${compareResult.other.name}内容`"
+            @click="viewComparedContent(compareResult.other)"
+          >
+            查看该版本内容
+          </el-button>
+        </div>
+      </div>
+
+      <section aria-label="模块与条目差异" class="mb-4">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">模块与条目差异</h3>
+        <div
+          v-for="module in changedModules"
+          :key="module.type"
+          class="mb-3 rounded-xl border border-slate-200 p-3"
+          :data-testid="`compare-module-${module.type}`"
+        >
+          <p class="flex flex-wrap items-center gap-2 font-medium text-slate-900">
+            <span>{{ module.title }}</span>
+            <el-tag size="small" :type="COMPARE_TAG_TYPES[module.status]">{{ COMPARE_LABELS[module.status] }}</el-tag>
+          </p>
+          <div class="mt-2 grid gap-2 text-xs font-medium text-slate-500 sm:grid-cols-2">
+            <span>当前版本</span>
+            <span>对照版本</span>
+          </div>
+          <div
+            v-for="(entry, index) in changedEntries(module)"
+            :key="index"
+            class="mt-2 rounded-lg border border-slate-100 bg-slate-50 p-2"
+            :data-testid="`compare-entry-${entry.status}`"
+          >
+            <el-tag size="small" :type="COMPARE_TAG_TYPES[entry.status]">{{ COMPARE_LABELS[entry.status] }}</el-tag>
+            <div class="mt-1 grid gap-2 sm:grid-cols-2">
+              <p class="whitespace-pre-wrap text-sm text-slate-700">{{ entry.base_text ?? '—' }}</p>
+              <p class="whitespace-pre-wrap text-sm text-slate-700">{{ entry.other_text ?? '—' }}</p>
+            </div>
+          </div>
+        </div>
+        <p v-if="!changedModules.length" class="text-sm text-slate-600">两个版本的模块与条目没有差异。</p>
+        <p v-else class="text-xs text-slate-500">{{ unchangedModuleCount }} 个模块无差异。</p>
+      </section>
+
+      <section aria-label="原始简历文本差异">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">原始简历文本差异</h3>
+        <p v-if="!compareResult.raw_text.changed" class="text-sm text-slate-600">原始文本无差异。</p>
+        <div v-else class="overflow-x-auto rounded-xl border border-slate-200" data-testid="compare-raw-diff">
+          <p
+            v-for="(row, index) in rawDiffRows"
+            :key="index"
+            class="px-3 py-0.5 font-mono text-xs"
+            :class="
+              row.op === 'delete'
+                ? 'bg-rose-50 text-rose-700'
+                : row.op === 'insert'
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'text-slate-600'
+            "
+            :data-testid="`compare-raw-${row.op}`"
+          >
+            <span class="select-none">{{ row.op === 'equal' ? ' ' : row.op === 'delete' ? '-' : '+' }}</span>{{ row.line }}
+          </p>
+        </div>
+      </section>
+    </template>
+    <template #footer>
+      <el-button data-testid="close-compare" @click="compareOpen = false">关闭</el-button>
     </template>
   </el-dialog>
 
