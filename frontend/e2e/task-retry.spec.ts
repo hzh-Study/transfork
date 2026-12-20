@@ -89,6 +89,9 @@ controlledModelTest(
     await dialog.getByRole('button', { name: '确认并发送' }).click()
 
     // 第一次模型请求返回 500 → 任务失败
+    // 已知瞬时抖动（2026-12-20 CI 一次，重跑即绿）：首轮偶发走传输层异常分支，
+    // 类别显示「模型服务未返回完整结果」而非本行断言的「模型服务错误」。
+    // 若复现：先查 httpx 与本 fixture 的500交互，禁止直接放宽本断言。
     await expect(dialog).toContainText('任务状态：failed', { timeout: 20000 })
     await expect(dialog).toContainText('模型服务错误')
 
