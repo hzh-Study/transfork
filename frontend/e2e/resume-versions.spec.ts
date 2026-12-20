@@ -459,3 +459,26 @@ controlledModelTest('已有版本时粘贴替换先预览，取消与确认都�
   count = await page.evaluate(async () => ((await (await fetch('/api/results')).json()) as { records: unknown[] }).records.length)
   expect(count).toBe(1)
 })
+
+controlledModelTest('清空后导入 Markdown 同样先填写版本名称，成功后创建并选中', async ({ page }) => {
+  test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
+
+  await page.goto('/')
+  await page.evaluate(() => fetch('/api/clear-all', { method: 'DELETE' }))
+  await page.reload()
+
+  await page
+    .getByLabel('选择 Markdown 文件')
+    .setInputFiles({ name: 'fresh.md', mimeType: 'text/markdown', buffer: Buffer.from('## 教育经历\n导入大学｜计算机科学') })
+
+  const dialog = page.getByRole('dialog', { name: '先填写版本名称', exact: true })
+  await expect(dialog).toBeVisible()
+  await dialog.getByTestId('first-version-name').fill('导入版本')
+  await dialog.getByTestId('confirm-first-version').click()
+  await expect(dialog).toBeHidden()
+
+  await expect(page.getByLabel('原始简历文本')).toHaveValue(/导入大学｜计算机科学/)
+  await expect(page.getByTestId('versions-button')).toContainText('当前版本：导入版本')
+  const versions = await page.evaluate(async () => ((await (await fetch('/api/resume-versions')).json()) as { versions: unknown[] }).versions.length)
+  expect(versions).toBe(1)
+})
