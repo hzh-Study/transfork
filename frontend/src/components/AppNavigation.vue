@@ -384,6 +384,7 @@ function targetJdPreview(target: JobTarget) {
       <RouterLink to="/" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">简历</RouterLink>
       <RouterLink to="/diagnosis" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">全文诊断</RouterLink>
       <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
+      <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
       <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
       <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
       <div class="ml-auto flex items-center gap-2">

@@ -25,6 +25,7 @@ TABLES = (
     "optimization_records",
     "diagnosis_records",
     "matching_records",
+    "ats_records",
     "model_configs",
     "current_resume",
     "resume_versions",
