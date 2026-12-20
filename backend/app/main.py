@@ -22,7 +22,14 @@ from sqlalchemy import Boolean, LargeBinary, String, Text, delete, select, text,
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from app.export_documents import blocks_from_text, build_document, document_blocks, meta_blocks
+from app.ats_rules import analyze_text_ats
+from app.export_documents import (
+    ats_document_blocks,
+    blocks_from_text,
+    build_document,
+    document_blocks,
+    meta_blocks,
+)
 from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
 
 DATABASE_URL = os.getenv(
@@ -468,6 +475,33 @@ class StructuredResumeInput(BaseModel):
     sections: list[dict[str, Any]]
     raw_revision: int
     structure_revision: int
+
+
+class AtsRecordRow(Base):
+    """ATS 检测记录（GLOSSARY「ATS 检测记录」）：用户主动发起的一次本地文本检测结果。
+
+    检测输入为当前结构化简历与未识别内容（不含原始简历文本）；四维评分、
+    逐项依据、覆盖与整改建议保存在 analysis_json，整改处理状态独立保存在
+    remediation_states（原始检测内容不可变）。内容变化后旧记录保留可查看，
+    读取时按 raw/structure 版本标记基于旧内容；可单独导出 PDF。
+    """
+
+    __tablename__ = "ats_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    # 检测输入快照：{"sections": [...], "unrecognizedSegments": [...]}（无原文）
+    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    analysis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    # 整改处理状态（JSON：remediation_id → {state, decided_at}）
+    remediation_states: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 本记录最近一次整改写入后的结构版本（同工单 04 applied_structure_revision）
+    applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
 
 
 def normalize_heading(line: str) -> str | None:
@@ -3338,7 +3372,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
-    for model in (OptimizationRecordRow, DiagnosisRecordRow, MatchingRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow, ResumeSourceFileRow):
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, MatchingRecordRow, AtsRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow, ResumeSourceFileRow):
         await session.execute(delete(model).where(model.resume_id == version_id))
     was_selected = target.is_selected
     await session.delete(target)
@@ -3412,6 +3446,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             "optimization_records": await count_of(OptimizationRecordRow),
             "diagnosis_records": await count_of(DiagnosisRecordRow),
             "matching_records": await count_of(MatchingRecordRow),
+            "ats_records": await count_of(AtsRecordRow),
             "tasks": task_count,
             "running_tasks": len(running),
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
@@ -3455,6 +3490,8 @@ async def clear_all_local_data() -> dict[str, Any]:
         for row in (await session.execute(select(DiagnosisRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(MatchingRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(AtsRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(JobTargetRow))).scalars().all():
             await session.delete(row)
@@ -4577,3 +4614,476 @@ async def apply_suggestion_actions(payload: SuggestionApplyInput) -> dict[str, A
             await session.refresh(selected)
             response["resume"] = serialize(selected)
         return response
+
+
+# ---------------------------------------------------------------------------
+# 工单 11：检测简历文本的 ATS 适配度（本地规则、检测记录、整改写回、PDF 导出）
+# ---------------------------------------------------------------------------
+# 检测完全在本地执行：只读当前结构化简历与未识别内容，不调用模型、不外发、
+# 不创建生成任务；只在用户主动发起 POST /api/ats/checks 时产生检测记录。
+# 整改写回镜像工单 04 的事务模式：逐条接受/拒绝/编辑、冲突整体阻止、
+# 一次批量写入恰好调用一次 record_edit_history。
+
+
+def record_remediation_states(record: AtsRecordRow) -> dict[str, dict[str, Any]]:
+    """读取 ATS 记录上独立保存的整改处理状态（坏数据按空处理）。"""
+    if not record.remediation_states:
+        return {}
+    try:
+        parsed = json.loads(record.remediation_states)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def ats_remediation_conflict(
+    record: AtsRecordRow, remediation: dict[str, Any], selected: ResumeVersionRow | None
+) -> dict[str, Any]:
+    """整改建议可否写回的冲突判定（镜像工单 04 的 suggestion_conflict）。
+
+    绑定：创建时简历版本 + 结构版本 + 目标单元。条目/章节被编辑、删除、
+    重解析或回退、版本不匹配或结构过期都会阻止写入并给出下一步提示。
+    """
+    if selected is None:
+        return {"blocked": True, "reason": "当前没有已保存的简历版本，请先录入简历。"}
+    if record.resume_id != selected.id:
+        return {"blocked": True, "reason": "该整改建议属于其他简历版本，请切换到对应版本后再处理。"}
+    if selected.parsed_from_raw_revision != selected.raw_revision:
+        return {"blocked": True, "reason": "原始简历文本已修改，过期结构化内容不可接受整改建议，请先重新解析。"}
+    allowed = {record.structure_revision}
+    if record.applied_structure_revision is not None:
+        allowed.add(record.applied_structure_revision)
+    if selected.structure_revision not in allowed:
+        return {
+            "blocked": True,
+            "reason": "简历结构已变化（内容可能已被编辑、重解析或回退），请刷新后重新检测或重新处理。",
+        }
+    target = remediation.get("target") or {}
+    try:
+        parsed = json.loads(selected.parsed_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    section = next(
+        (item for item in parsed.get("sections") or [] if item.get("type") == target.get("section_type")),
+        None,
+    )
+    if section is None:
+        return {"blocked": True, "reason": "目标章节已被删除，整改建议不能覆盖新内容，请重新发起检测。"}
+    if target.get("field") == "title":
+        return {"blocked": False, "reason": None}
+    entries = section.get("entries") or []
+    entry_index = target.get("entry_index")
+    if entry_index is None or int(entry_index) >= len(entries):
+        return {"blocked": True, "reason": "目标条目已被删除，整改建议不能覆盖新内容，请重新发起检测。"}
+    return {"blocked": False, "reason": None}
+
+
+def ats_unit_key(remediation: dict[str, Any]) -> tuple[str, str, int | None]:
+    """整改写回单元：(章节类型, 字段, 条目序号)；章节标题单元的序号为 None。"""
+    target = remediation.get("target") or {}
+    field = str(target.get("field") or "entry")
+    entry_index = target.get("entry_index")
+    return (
+        str(target.get("section_type") or ""),
+        field,
+        int(entry_index) if entry_index is not None else None,
+    )
+
+
+def serialize_ats_record(
+    row: AtsRecordRow,
+    *,
+    resume_name: str | None,
+    version: ResumeVersionRow | None,
+    selected: ResumeVersionRow | None,
+) -> dict[str, Any]:
+    """序列化 ATS 检测记录：分析快照原样保留，内容变化只在读取时标记旧内容。"""
+    analysis = json.loads(row.analysis_json)
+    states = record_remediation_states(row)
+    input_stale = (
+        version is None
+        or version.raw_revision != row.raw_revision
+        or version.structure_revision != row.structure_revision
+    )
+    remediations = []
+    for item in analysis.get("remediations") or []:
+        state_entry = states.get(item.get("id")) or {}
+        state = str(state_entry.get("state") or "pending")
+        if state not in {"pending", "accepted", "rejected", "edited"}:
+            state = "pending"
+        remediations.append(
+            {
+                **item,
+                "state": state,
+                "decided_at": state_entry.get("decided_at"),
+                "conflict": ats_remediation_conflict(row, item, selected),
+            }
+        )
+    return {
+        "id": row.id,
+        "type": "ats_check",
+        "created_at": row.created_at,
+        "resume_id": row.resume_id,
+        "resume_name": resume_name,
+        "raw_revision": row.raw_revision,
+        "structure_revision": row.structure_revision,
+        "source": analysis.get("source"),
+        "analysis": analysis,
+        "input_snapshot": json.loads(row.input_snapshot),
+        "remediation_states": states,
+        "remediations": remediations,
+        "input_stale": input_stale,
+    }
+
+
+@app.post("/api/ats/checks")
+async def create_ats_check() -> dict[str, Any]:
+    """用户主动发起一次本地 ATS 文本检测（不调用模型、不外发、不建任务）。
+
+    检测输入只有当前结构化简历与未识别内容；没有可用源文件时，字体与布局、
+    图片/表格/文本框等版式项标为无法检测。每次主动调用创建一条独立记录。
+    """
+    async with SessionFactory() as session:
+        selected = await require_selected_version(session)
+        if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+            raise HTTPException(
+                status_code=409,
+                detail="尚未完成简历解析或原文已修改（结构过期），请先重新解析再进行 ATS 检测。",
+            )
+        try:
+            parsed = json.loads(selected.parsed_json or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        snapshot = {
+            "sections": parsed.get("sections") or [],
+            "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
+        }
+        analysis = analyze_text_ats(snapshot)
+        row = AtsRecordRow(
+            id=uuid.uuid4().hex,
+            resume_id=selected.id,
+            raw_revision=selected.raw_revision,
+            structure_revision=selected.structure_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            analysis_json=json.dumps(analysis, ensure_ascii=False),
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {
+            "record": serialize_ats_record(
+                row, resume_name=selected.name, version=selected, selected=selected
+            )
+        }
+
+
+@app.get("/api/ats/records")
+async def list_ats_records() -> dict[str, Any]:
+    """当前选中简历版本的 ATS 检测记录，按创建时间倒序；读取时标记旧内容。"""
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": [], "resume_id": None, "resume_name": None}
+        rows = (
+            (
+                await session.execute(
+                    select(AtsRecordRow)
+                    .where(AtsRecordRow.resume_id == selected.id)
+                    .order_by(AtsRecordRow.created_at.desc(), AtsRecordRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        records = [
+            serialize_ats_record(row, resume_name=selected.name, version=selected, selected=selected)
+            for row in rows
+        ]
+        return {"records": records, "resume_id": selected.id, "resume_name": selected.name}
+
+
+@app.get("/api/ats/records/{record_id}")
+async def get_ats_record(record_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await session.get(AtsRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="ATS 检测记录不存在。")
+        version = await session.get(ResumeVersionRow, row.resume_id)
+        selected = await selected_version_row(session)
+        return {
+            "record": serialize_ats_record(
+                row,
+                resume_name=version.name if version else None,
+                version=version,
+                selected=selected,
+            )
+        }
+
+
+@app.delete("/api/ats/records/{record_id}")
+async def delete_ats_record(record_id: str) -> dict[str, bool]:
+    """单条 ATS 检测记录删除：立即移除且不可恢复（先由前端确认）。"""
+    async with SessionFactory() as session:
+        row = await session.get(AtsRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="ATS 检测记录不存在。")
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+class AtsSuggestionActionInput(BaseModel):
+    record_id: str
+    suggestion_id: str
+    action: Literal["accept", "reject", "edit"]
+    # accept 不带 text → 采用建议文本；edit 必须带 text
+    text: str | None = Field(default=None, max_length=50_000)
+
+
+class AtsSuggestionApplyInput(BaseModel):
+    actions: list[AtsSuggestionActionInput] = Field(min_length=1)
+
+
+def summarize_ats_write(units: list[tuple[str, str, int | None]]) -> str:
+    parts: list[str] = []
+    for section_type, field, entry_index in units:
+        label = LABELS.get(section_type, section_type)
+        if field == "title":
+            parts.append(f"〈{label}〉章节标题")
+        else:
+            parts.append(f"〈{label}〉条目 {int(entry_index or 0) + 1}")
+    return "接受 ATS 文本整改：" + "、".join(parts)
+
+
+@app.post("/api/ats/suggestions/apply")
+async def apply_ats_remediations(payload: AtsSuggestionApplyInput) -> dict[str, Any]:
+    """ATS 文本整改逐条接受/拒绝/编辑的统一写入口（镜像工单 04 的事务模式）。
+
+    - 只有 accept / edit 产生结构写入；写入目标仅限已识别的章节标题与条目，
+      未识别内容与版式问题（图片/表格/字体）不参与写回；一次调用内的全部
+      写入合并为一次结构保存，恰好调用一次 record_edit_history（一次批量
+      写入只生成一条修改历史）；
+    - reject 只翻转记录上独立保存的处理状态，不写简历、不留历史；
+    - 冲突（版本不匹配、结构变化、目标被删、结构过期）整体阻止本次调用并
+      返回下一步提示，已保存的处理状态保持不变；
+    - 目标单元上遗留的其他待处理建议（本流程或其他优化建议）先要求合并或
+      拒绝，避免写入后被搁置。
+    """
+    async with SessionFactory() as session:
+        selected = await require_selected_version(session)
+
+        records: dict[str, AtsRecordRow] = {}
+        for action in payload.actions:
+            if action.record_id in records:
+                continue
+            record = await session.get(AtsRecordRow, action.record_id)
+            if record is None:
+                raise HTTPException(status_code=404, detail="ATS 检测记录不存在。")
+            records[action.record_id] = record
+
+        # 每条动作解析到具体整改建议，校验状态与（写入动作的）冲突
+        resolved: list[tuple[AtsSuggestionActionInput, AtsRecordRow, dict[str, Any]]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for action in payload.actions:
+            key = (action.record_id, action.suggestion_id)
+            if key in seen_keys:
+                raise HTTPException(status_code=422, detail="同一条建议在一次操作中重复出现。")
+            seen_keys.add(key)
+            record = records[action.record_id]
+            try:
+                analysis = json.loads(record.analysis_json)
+            except (TypeError, ValueError):
+                analysis = {}
+            remediation = next(
+                (
+                    item
+                    for item in analysis.get("remediations") or []
+                    if item.get("id") == action.suggestion_id
+                ),
+                None,
+            )
+            if remediation is None:
+                raise HTTPException(status_code=404, detail="整改建议不存在。")
+            state = str(
+                (record_remediation_states(record).get(action.suggestion_id) or {}).get("state")
+                or "pending"
+            )
+            if state != "pending":
+                raise HTTPException(status_code=409, detail="该建议已处理，请刷新后查看最新状态。")
+            if action.action in {"accept", "edit"}:
+                conflict = ats_remediation_conflict(record, remediation, selected)
+                if conflict["blocked"]:
+                    raise HTTPException(status_code=409, detail=conflict["reason"])
+                if action.action == "edit" and not (action.text or "").strip():
+                    raise HTTPException(status_code=422, detail="编辑后的确认内容不能为空。")
+            resolved.append((action, record, remediation))
+
+        # 写入动作按结构化单元分组：同单元多条建议 = 合并为一次最终编辑；
+        # reject 动作只翻状态，不进入写入分组（单元顺序 = 请求中首次出现顺序）
+        write_groups: dict[
+            tuple[str, str, int | None], list[tuple[AtsSuggestionActionInput, AtsRecordRow, dict[str, Any]]]
+        ] = {}
+        for action, record, remediation in resolved:
+            if action.action == "reject":
+                continue
+            write_groups.setdefault(ats_unit_key(remediation), []).append((action, record, remediation))
+
+        final_texts: dict[tuple[str, str, int | None], str] = {}
+        for unit, items in write_groups.items():
+            texts = [
+                action.text if action.text is not None else remediation["proposed_text"]
+                for action, _record, remediation in items
+            ]
+            if len(items) > 1 and any(text != texts[0] for text in texts[1:]):
+                raise HTTPException(
+                    status_code=422,
+                    detail="同一单元存在多条不同整改建议，请先合并为一次最终编辑后再确认。",
+                )
+            final_texts[unit] = texts[0]
+
+        # 正在写入的单元上不得遗留未包含在本次操作中的待处理建议
+        if write_groups:
+            pending_units: set[tuple[str, str, int | None]] = set()
+            ats_rows = (
+                await session.execute(select(AtsRecordRow).where(AtsRecordRow.resume_id == selected.id))
+            ).scalars()
+            for other in ats_rows:
+                other_states = record_remediation_states(other)
+                try:
+                    other_analysis = json.loads(other.analysis_json)
+                except (TypeError, ValueError):
+                    other_analysis = {}
+                for item in other_analysis.get("remediations") or []:
+                    if (
+                        str((other_states.get(item.get("id")) or {}).get("state") or "pending")
+                        != "pending"
+                    ):
+                        continue
+                    unit = ats_unit_key(item)
+                    if unit in write_groups and (other.id, item.get("id")) not in seen_keys:
+                        pending_units.add(unit)
+            # 工单 04 的优化建议同样占用条目单元，先要求处理避免写入后被搁置
+            optimization_rows = (
+                await session.execute(
+                    select(OptimizationRecordRow).where(OptimizationRecordRow.resume_id == selected.id)
+                )
+            ).scalars()
+            for other in optimization_rows:
+                other_states = record_suggestion_states(other)
+                for item in derive_record_suggestions(other):
+                    if (
+                        str((other_states.get(item["id"]) or {}).get("state") or "pending")
+                        != "pending"
+                    ):
+                        continue
+                    unit = (str(item["section_type"]), "entry", int(item["entry_index"]))
+                    if unit in write_groups and (other.id, item["id"]) not in seen_keys:
+                        pending_units.add(unit)
+            if pending_units:
+                raise HTTPException(
+                    status_code=409,
+                    detail="目标单元还有其他待处理建议，请先合并为一次最终编辑或拒绝后再写入。",
+                )
+
+        now = datetime.now(timezone.utc).isoformat()
+        new_states: dict[str, dict[str, Any]] = {}
+        for action, record, remediation in resolved:
+            states = record_remediation_states(record)
+            if action.action == "reject":
+                state = "rejected"
+            else:
+                effective = action.text if action.text is not None else remediation["proposed_text"]
+                state = "accepted" if effective == remediation["proposed_text"] else "edited"
+            states[remediation["id"]] = {"state": state, "decided_at": now}
+            record.remediation_states = json.dumps(states, ensure_ascii=False)
+            new_states.setdefault(record.id, {})[remediation["id"]] = state
+
+        wrote = bool(write_groups)
+        if wrote:
+            parsed = json.loads(selected.parsed_json or "{}")
+            sections = parsed.get("sections") or []
+            for (section_type, field, entry_index), final_text in final_texts.items():
+                section = next((item for item in sections if item.get("type") == section_type), None)
+                if section is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="目标章节已被删除，整改建议不能覆盖新内容，请重新发起检测。",
+                    )
+                if field == "title":
+                    section["title"] = final_text
+                    continue
+                entries = section.get("entries") or []
+                if entry_index is None or entry_index >= len(entries):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="目标条目已被删除，整改建议不能覆盖新内容，请重新发起检测。",
+                    )
+                entries[entry_index] = final_text
+                section["entries"] = entries
+            parsed["sections"] = sections
+            selected.parsed_json = json.dumps(parsed, ensure_ascii=False)
+            selected.structure_revision += 1
+            touch_version(selected)
+            units = list(final_texts.keys())
+            await record_edit_history(
+                session,
+                selected,
+                summary=summarize_ats_write(units),
+                state=structured_state(parsed),
+            )
+            contributing_ids = {
+                record.id for items in write_groups.values() for _action, record, _remediation in items
+            }
+            for record_id in contributing_ids:
+                records[record_id].applied_structure_revision = selected.structure_revision
+
+        await session.commit()
+        response: dict[str, Any] = {
+            "wrote": wrote,
+            "states": new_states,
+            "history_added": 1 if wrote else 0,
+        }
+        if wrote:
+            await session.refresh(selected)
+            response["resume"] = serialize(selected)
+        return response
+
+
+class AtsRecordExportPayload(BaseModel):
+    """ATS 记录导出请求：单条记录单独导出 PDF（不进入完整优化报告）。"""
+
+    record_id: str
+    format: Literal["pdf"] = "pdf"
+
+
+@app.post("/api/exports/ats-record")
+async def export_ats_record(payload: AtsRecordExportPayload) -> Response:
+    """单条 ATS 检测记录 → PDF（复用工单 06 的单栏标准模板生成器）。"""
+    async with SessionFactory() as session:
+        row = await session.get(AtsRecordRow, payload.record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="ATS 检测记录不存在。")
+        version = await session.get(ResumeVersionRow, row.resume_id)
+        try:
+            analysis = json.loads(row.analysis_json)
+        except (TypeError, ValueError):
+            analysis = {}
+        stale = (
+            version is None
+            or version.raw_revision != row.raw_revision
+            or version.structure_revision != row.structure_revision
+        )
+        blocks = ats_document_blocks(
+            version_name=version.name if version else "（已删除的简历版本）",
+            analysis=analysis,
+            created_at=row.created_at,
+            stale=stale,
+            remediations=analysis.get("remediations") or [],
+            states=record_remediation_states(row),
+        )
+    data = build_document(payload.format, blocks)
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="offresume-ats-check.pdf"'},
+    )
