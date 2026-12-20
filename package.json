@@ -9,6 +9,7 @@
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint frontend/src --ext .ts,.vue --fix",
     "test:e2e": "playwright test",
+    "test:e2e:isolated": "node scripts/run-isolated-e2e.mjs",
     "test:e2e:mock": "node scripts/run-mock-e2e.mjs"
   },
   "dependencies": {
