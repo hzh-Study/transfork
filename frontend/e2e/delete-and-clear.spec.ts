@@ -61,10 +61,12 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
   // 重新加载让页面状态与归一化后的数据一致
   await page.reload()
 
-  // 删除前显示该版本及将一并删除的关联数据（工单 01 第 19 条）
+  // 删除前显示该版本及将一并删除的关联数据（工单 01 第 19 条）。
+  // 对话框出现后还要等 deletion-impact 返回才渲染「永久删除」文案；多 agent 负载下
+  // 后端偶发 >5s，快照证实卡在「正在读取删除影响…」——断言不变，只放宽等待。
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除' })
   await page.getByRole('button', { name: '删除当前简历' }).click()
-  await expect(confirmDialog).toBeVisible()
+  await expect(confirmDialog).toBeVisible({ timeout: 15000 })
   await expect(confirmDialog).toContainText('待删除版本')
   await expect(confirmDialog).toContainText('优化记录')
   await expect(confirmDialog).toContainText('生成任务')
@@ -99,8 +101,9 @@ test('用户可清空全部本地数据，确认后简历、记录、任务和�
   await expect(confirmDialog).toBeVisible()
   await expect(confirmDialog).toContainText('不可撤销')
   await confirmDialog.getByRole('button', { name: '确认清空' }).click()
-  // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；等它出现再校验，避免与异步请求竞态
-  await expect(page.getByText('全部本地数据已清空')).toBeVisible()
+  // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；多 agent 负载下清空偶发 >5s
+  // （快照证实失败时对话框仍开着），断言不变，只放宽等待
+  await expect(page.getByText('全部本地数据已清空')).toBeVisible({ timeout: 15000 })
 
   const afterClear = await page.evaluate(async () => {
     const [resume, configs, results] = await Promise.all([
