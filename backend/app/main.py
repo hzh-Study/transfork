@@ -3713,16 +3713,15 @@ async def apply_suggestion_actions(payload: SuggestionApplyInput) -> dict[str, A
                     raise HTTPException(status_code=422, detail="编辑后的确认内容不能为空。")
             resolved.append((action, record, suggestion))
 
-        # 写入动作按结构化单元（模块+条目）分组：同条目多条建议 = 合并为一次最终编辑
+        # 写入动作按结构化单元（模块+条目）分组：同条目多条建议 = 合并为一次最终编辑；
+        # reject 动作只翻状态，不进入写入分组
         write_groups: dict[tuple[str, int], list[tuple[SuggestionActionInput, OptimizationRecordRow, dict[str, Any]]]] = {}
-        reject_items: list[tuple[SuggestionActionInput, OptimizationRecordRow, dict[str, Any]]] = []
         for item in resolved:
             action, _record, suggestion = item
             if action.action == "reject":
-                reject_items.append(item)
-            else:
-                unit = (suggestion["section_type"], int(suggestion["entry_index"]))
-                write_groups.setdefault(unit, []).append(item)
+                continue
+            unit = (suggestion["section_type"], int(suggestion["entry_index"]))
+            write_groups.setdefault(unit, []).append(item)
 
         final_texts: dict[tuple[str, int], str] = {}
         merged_units: set[tuple[str, int]] = set()
@@ -3765,14 +3764,12 @@ async def apply_suggestion_actions(payload: SuggestionApplyInput) -> dict[str, A
         new_states: dict[str, dict[str, Any]] = {}
         for action, record, suggestion in resolved:
             states = record_suggestion_states(record)
-            entry = states.get(suggestion["id"]) or {}
             if action.action == "reject":
                 state = "rejected"
             else:
                 effective = action.text if action.text is not None else suggestion["proposed_text"]
                 state = "accepted" if effective == suggestion["proposed_text"] else "edited"
-            entry = {"state": state, "decided_at": now}
-            states[suggestion["id"]] = entry
+            states[suggestion["id"]] = {"state": state, "decided_at": now}
             record.suggestion_states = json.dumps(states, ensure_ascii=False)
             new_states.setdefault(record.id, {})[suggestion["id"]] = state
 

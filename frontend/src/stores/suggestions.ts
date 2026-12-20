@@ -43,9 +43,11 @@ export const useSuggestionsStore = defineStore('suggestions', () => {
       await Promise.all([load(), resumeStore.load().catch(() => undefined)])
       return result
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : '处理建议失败。'
+      const message = cause instanceof Error ? cause.message : '处理建议失败。'
       // 冲突/失败时刷新视图，保持未完成状态可见（后端事务回滚，状态仍为原值）
       await load().catch(() => undefined)
+      // load() 会清空 error，失败信息需在刷新后重新落回，界面才能展示下一步提示
+      error.value = message
       throw cause
     } finally {
       applying.value = false
