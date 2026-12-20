@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, String, Text, delete, select, update
+from sqlalchemy import Boolean, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -101,6 +101,9 @@ class EntryOptimizationInput(BaseModel):
     entry_index: int
     entry_text: str = Field(min_length=1, max_length=50_000)
     additional_request: str = Field(default="", max_length=10_000)
+    # 自我评价优化的目标岗位（工单 07 第 12 条）：预填岗位目标职位名称；
+    # 用户可编辑或清空，清空（不提供）时快照不带目标、走通用表达
+    target_position: str | None = Field(default=None, max_length=200)
     allow_identity_info: bool = False
     config_id: int
 
@@ -262,6 +265,40 @@ class ResumeVersionUpdateInput(BaseModel):
     job_category: str | None = Field(default=None, max_length=40)
     target_role: str | None = Field(default=None, max_length=200)
     industry: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
+class JobTargetRow(Base):
+    """岗位目标：简历版本的子概念，含职位名称、JD 与可选招聘公司（GLOSSARY「岗位目标」）。
+
+    不设全局当前岗位目标（is_selected 之类列一律不加）：每次匹配/定向优化
+    显式选一个已保存目标。记录侧的目标快照与 job_target_id 绑定列由 08/10 补充。
+    """
+
+    __tablename__ = "job_targets"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False)
+    position_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    jd: Mapped[str] = mapped_column(Text, nullable=False)
+    company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class JobTargetCreateInput(BaseModel):
+    jd: str = Field(min_length=1, max_length=50_000)
+    position_name: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
+class JobTargetUpdateInput(BaseModel):
+    position_name: str | None = Field(default=None, max_length=200)
+    jd: str | None = Field(default=None, max_length=50_000)
     company: str | None = Field(default=None, max_length=200)
 
 
@@ -693,6 +730,43 @@ def serialize_version(row: ResumeVersionRow) -> dict[str, Any]:
     }
 
 
+def first_nonempty_line(value: str) -> str:
+    """JD 第一行非空内容（岗位名称默认值来源）。"""
+    for line in value.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def validate_job_target_jd(jd: str | None) -> str:
+    """JD 必填：去首尾空白后不得为空；保留用户原文（含首行前空行）。"""
+    if jd is None or not jd.strip():
+        raise HTTPException(status_code=422, detail="JD 不能为空。")
+    return jd
+
+
+def default_position_name(jd: str) -> str:
+    """职位名称默认取 JD 第一行非空内容，超出列长截断。"""
+    return first_nonempty_line(jd)[:200]
+
+
+def touch_job_target(row: JobTargetRow) -> None:
+    row.updated_at = datetime.now(timezone.utc).isoformat()
+
+
+def serialize_job_target(row: JobTargetRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "resume_id": row.resume_id,
+        "position_name": row.position_name,
+        "jd": row.jd,
+        "company": row.company,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
 async def deselect_other_versions(session: AsyncSession, selected_id: int) -> None:
     await session.execute(
         update(ResumeVersionRow)
@@ -1097,6 +1171,9 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         if payload.entry_index < 0 or payload.entry_index >= len(entries):
             raise HTTPException(status_code=422, detail="经历条目不存在，请刷新后重试。")
         server_entry = entries[payload.entry_index]
+        if payload.section_type == "self_evaluation":
+            # 自我评价按整节优化：快照携带全部条目（目标岗位同样随快照外发）
+            server_entry = "\n\n".join(str(item) for item in entries)
         snapshot = {
             "section_type": payload.section_type,
             "entry_index": payload.entry_index,
@@ -1104,6 +1181,10 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
             "additional_request": payload.additional_request,
             "allow_identity_info": payload.allow_identity_info,
         }
+        target_position = (payload.target_position or "").strip()[:200]
+        if target_position:
+            # 只有用户提供目标岗位时才进快照；清空 → 快照不含目标（通用表达）
+            snapshot["target_position"] = target_position
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -1118,6 +1199,7 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
                     "section_type": payload.section_type,
                     "entry_index": payload.entry_index,
                     "additional_request": payload.additional_request,
+                    "target_position": target_position or None,
                 },
                 ensure_ascii=False,
             ),
@@ -2064,6 +2146,91 @@ async def delete_generation_task(task_id: str) -> dict[str, bool]:
         return {"deleted": True}
 
 
+async def job_target_bound_tables(session: AsyncSession) -> list[str]:
+    """发现绑定了 job_target_id 列的表（除 job_targets 自身）。
+
+    工单 08/10 会为匹配记录、岗位定向优化记录与任务补 job_target_id 绑定列；
+    删除路径按列存在性动态发现，届时无需修改删除端点——新表/新列自动接入级联。
+    """
+    tables = (await session.execute(text("SHOW TABLES"))).scalars().all()
+    bound: list[str] = []
+    for table in tables:
+        if table == "job_targets":
+            continue
+        columns = await session.execute(text(f"SHOW COLUMNS FROM `{table}` LIKE 'job_target_id'"))
+        if columns.first() is not None:
+            bound.append(str(table))
+    return bound
+
+
+async def purge_job_target_bound_rows(session: AsyncSession, target_id: int) -> dict[str, Any]:
+    """岗位目标删除级联：先取消绑定该目标的在途任务，再删除绑定行（规格：确认后先取消再级联）。"""
+    now = datetime.now(timezone.utc).isoformat()
+    cancelled = 0
+    for table in await job_target_bound_tables(session):
+        if table == "generation_tasks":
+            running = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT id FROM generation_tasks "
+                            "WHERE job_target_id = :target_id AND status IN ('created', 'running')"
+                        ),
+                        {"target_id": target_id},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            cancelled = len(running)
+            if running:
+                # 与 set_task_status 同语义：终态写 terminal_at、清空部分输出
+                await session.execute(
+                    text(
+                        "UPDATE generation_tasks SET status = 'cancelled', terminal_at = :now, "
+                        "error_category = '岗位目标已删除', output_text = NULL, record_json = NULL "
+                        "WHERE job_target_id = :target_id AND status IN ('created', 'running')"
+                    ),
+                    {"now": now, "target_id": target_id},
+                )
+        await session.execute(
+            text(f"DELETE FROM `{table}` WHERE job_target_id = :target_id"),
+            {"target_id": target_id},
+        )
+    return {"cancelled_running_tasks": cancelled}
+
+
+async def job_target_deletion_impact(session: AsyncSession, target: JobTargetRow) -> dict[str, Any]:
+    """删除前影响预览：绑定该目标的在途任务与记录计数（08/10 绑定列到位后自动增长）。"""
+    impact: dict[str, Any] = {"tasks": 0, "running_tasks": 0, "bound_records": {}}
+    for table in await job_target_bound_tables(session):
+        count = (
+            await session.execute(
+                text(f"SELECT COUNT(*) FROM `{table}` WHERE job_target_id = :target_id"),
+                {"target_id": target.id},
+            )
+        ).scalar()
+        count = int(count or 0)
+        if table == "generation_tasks":
+            impact["tasks"] = count
+            running = (
+                await session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM generation_tasks "
+                        "WHERE job_target_id = :target_id AND status IN ('created', 'running')"
+                    ),
+                    {"target_id": target.id},
+                )
+            ).scalar()
+            impact["running_tasks"] = int(running or 0)
+        else:
+            impact["bound_records"][table] = count
+    return {
+        "target": serialize_job_target(target),
+        **impact,
+    }
+
+
 async def delete_version_with_cascade(session: AsyncSession, version_id: int) -> dict[str, Any]:
     """删除一份简历版本：校验后先取消其在途任务，再级联删除记录、任务与快照。
 
@@ -2093,7 +2260,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
-    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow):
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow, JobTargetRow):
         await session.execute(delete(model).where(model.resume_id == version_id))
     was_selected = target.is_selected
     await session.delete(target)
@@ -2183,6 +2350,8 @@ async def clear_all_local_data() -> dict[str, Any]:
         for row in (await session.execute(select(OptimizationRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(DiagnosisRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(JobTargetRow))).scalars().all():
             await session.delete(row)
         for task in (await session.execute(select(GenerationTaskRow))).scalars().all():
             await session.delete(task)
@@ -2539,3 +2708,98 @@ async def retry_parse_current_resume() -> dict[str, Any]:
         touch_version(row)
         await session.commit()
         return {"resume": serialize(row)}
+
+
+# ---------------------------------------------------------------------------
+# 岗位目标（工单 07）：简历版本子概念的 CRUD、删除影响预览与级联
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/resume-versions/{version_id}/job-targets")
+async def list_job_targets(version_id: int) -> dict[str, Any]:
+    """某简历版本的岗位目标列表：按最近更新倒序；不提供全局当前目标。"""
+    async with SessionFactory() as session:
+        version = await session.get(ResumeVersionRow, version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        rows = (
+            (
+                await session.execute(
+                    select(JobTargetRow)
+                    .where(JobTargetRow.resume_id == version_id)
+                    .order_by(JobTargetRow.updated_at.desc(), JobTargetRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {"targets": [serialize_job_target(row) for row in rows]}
+
+
+@app.post("/api/resume-versions/{version_id}/job-targets")
+async def create_job_target(version_id: int, payload: JobTargetCreateInput) -> dict[str, Any]:
+    """新建岗位目标：JD 必填；职位名称默认取 JD 第一行非空内容（可显式提供）；公司可选。"""
+    async with SessionFactory() as session:
+        version = await session.get(ResumeVersionRow, version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        jd = validate_job_target_jd(payload.jd)
+        position_name = (payload.position_name or "").strip()[:200] or default_position_name(jd)
+        row = JobTargetRow(
+            resume_id=version_id,
+            position_name=position_name,
+            jd=jd,
+            company=(payload.company or "").strip()[:200] or None,
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"target": serialize_job_target(row)}
+
+
+@app.put("/api/job-targets/{target_id}")
+async def update_job_target(target_id: int, payload: JobTargetUpdateInput) -> dict[str, Any]:
+    """编辑岗位目标（自动保存）：部分更新，未提交字段不动；名称清空回落 JD 首行；公司可清空。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobTargetRow, target_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="岗位目标不存在。")
+        if "jd" in payload.model_fields_set:
+            row.jd = validate_job_target_jd(payload.jd)
+        if "position_name" in payload.model_fields_set:
+            name = (payload.position_name or "").strip()[:200]
+            # 名称必填：清空 → 回落当前 JD 第一行非空内容（默认规则）
+            row.position_name = name or default_position_name(row.jd)
+        if "company" in payload.model_fields_set:
+            row.company = (payload.company or "").strip()[:200] or None
+        touch_job_target(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"target": serialize_job_target(row)}
+
+
+@app.get("/api/job-targets/{target_id}/deletion-impact")
+async def job_target_deletion_impact_endpoint(target_id: int) -> dict[str, Any]:
+    """删除前影响预览：将一并取消/清除的关联任务与记录（08/10 绑定列到位后自动计数）。"""
+    async with SessionFactory() as session:
+        target = await session.get(JobTargetRow, target_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="岗位目标不存在。")
+        return await job_target_deletion_impact(session, target)
+
+
+@app.delete("/api/job-targets/{target_id}")
+async def delete_job_target(target_id: int) -> dict[str, Any]:
+    """删除岗位目标：先取消绑定该目标的在途任务，再级联删除绑定记录与任务，最后删目标本身。
+
+    08/10 补 job_target_id 绑定列后，级联自动覆盖其匹配/定向优化记录与任务，
+    本端点无需改动（见 job_target_bound_tables）。
+    """
+    async with SessionFactory() as session:
+        target = await session.get(JobTargetRow, target_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="岗位目标不存在。")
+        purged = await purge_job_target_bound_rows(session, target_id)
+        await session.delete(target)
+        await session.commit()
+        return {"deleted": True, "cancelled_running_tasks": purged["cancelled_running_tasks"]}
