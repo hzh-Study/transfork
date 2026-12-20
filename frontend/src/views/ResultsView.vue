@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults, deleteOptimizationRecord, deleteDiagnosisRecord } from '../domain/results-api'
 import type { CurrentResumeSource, OptimizationResult, ResultRecord } from '../domain/results-api'
+import { fetchResumeDocument } from '../domain/export-api'
 import { listRunningTasks } from '../domain/resume-versions-api'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
 
@@ -16,8 +17,29 @@ const currentVersionName = ref('')
 const runningCount = ref(0)
 const sourceKind = ref<'current' | 'full_optimization' | 'single_optimization'>('current')
 const sourceId = ref('')
-const exportFormat = ref<'text' | 'markdown'>('markdown')
+const exportFormat = ref<'markdown' | 'text' | 'pdf' | 'docx'>('markdown')
+// 单条优化记录导出固定纯文本/Markdown：不提供 PDF/Word，避免被误认为完整简历
+const singleExportFormat = ref<'markdown' | 'text'>('markdown')
+const formatOptions = computed(() => (
+  sourceKind.value === 'single_optimization'
+    ? [{ value: 'markdown', label: 'Markdown' }, { value: 'text', label: '纯文本' }]
+    : [
+        { value: 'markdown', label: 'Markdown' },
+        { value: 'text', label: '纯文本' },
+        { value: 'pdf', label: 'PDF' },
+        { value: 'docx', label: 'Word (.docx)' },
+      ]
+))
+watch(sourceKind, (kind) => {
+  if (kind === 'single_optimization' && (exportFormat.value === 'pdf' || exportFormat.value === 'docx')) {
+    exportFormat.value = 'markdown'
+  }
+})
 const sourceLabel = computed(() => sourceKind.value === 'current' ? '当前结构化简历' : records.value.find((record) => record.id === sourceId.value)?.title ?? '未选择来源')
+const exportVersionName = computed(() => {
+  if (sourceKind.value === 'current') return currentVersionName.value
+  return records.value.find((record) => record.id === sourceId.value)?.resume_name || currentVersionName.value
+})
 const currentSourceUnavailable = computed(() => !currentResume.value || currentResume.value.isStale === true || currentResume.value.parseStatus !== 'parsed')
 const sourceContent = computed(() => {
   if (sourceKind.value === 'current') return currentSourceUnavailable.value || !currentResume.value ? '' : renderFullResume(currentResume.value.sections, currentResume.value.unrecognizedSegments)
@@ -101,10 +123,19 @@ function chooseSource(event: Event) {
   sourceKind.value = id === '__current__' ? 'current' : records.value.find((record) => record.id === id)?.type === 'entry_optimization' ? 'single_optimization' : 'full_optimization'
 }
 
-function download(content: string, filename: string, type: 'text/plain' | 'text/markdown') {
-  const url = URL.createObjectURL(new Blob([content], { type: `${type};charset=utf-8` }))
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url; link.download = filename; link.click(); URL.revokeObjectURL(url)
+}
+
+function download(content: string, filename: string, type: 'text/plain' | 'text/markdown') {
+  triggerDownload(new Blob([content], { type: `${type};charset=utf-8` }), filename)
+}
+
+/** 导出文件头：写明所选来源与简历版本，下载结果内也可核对。 */
+function exportHeader(source: string, versionName: string) {
+  return `来源：${source}\n简历版本：${versionName || '未命名版本'}\n\n`
 }
 
 async function copySource() {
@@ -113,11 +144,25 @@ async function copySource() {
   catch { error.value = '复制失败，请检查浏览器剪贴板权限。' }
 }
 
-function exportSource() {
+async function exportSource() {
   if (sourceKind.value === 'single_optimization' || currentSourceUnavailable.value || !sourceContent.value) return
-  const markdown = exportFormat.value === 'markdown'
-  download(sourceContent.value, `offresume-${sourceKind.value === 'current' ? 'current-resume' : 'full-optimization'}.${markdown ? 'md' : 'txt'}`, markdown ? 'text/markdown' : 'text/plain')
-  error.value = `已导出来源：${sourceLabel.value}`
+  error.value = ''
+  const versionName = exportVersionName.value
+  const slug = sourceKind.value === 'current' ? 'current-resume' : 'full-optimization'
+  try {
+    if (exportFormat.value === 'pdf' || exportFormat.value === 'docx') {
+      const blob = await fetchResumeDocument({
+        format: exportFormat.value,
+        source: sourceKind.value === 'current' ? 'current_resume' : 'full_optimization',
+        record_id: sourceKind.value === 'full_optimization' ? sourceId.value : undefined,
+      })
+      triggerDownload(blob, `offresume-${slug}.${exportFormat.value}`)
+    } else {
+      const markdown = exportFormat.value === 'markdown'
+      download(`${exportHeader(sourceLabel.value, versionName)}${sourceContent.value}`, `offresume-${slug}.${markdown ? 'md' : 'txt'}`, markdown ? 'text/markdown' : 'text/plain')
+    }
+    error.value = `已导出来源：${sourceLabel.value} · 简历版本：${versionName || '未命名版本'}`
+  } catch (cause) { error.value = cause instanceof Error ? cause.message : '导出失败，请重试。' }
 }
 
 async function copySelectedOptimization() {
@@ -128,9 +173,15 @@ async function copySelectedOptimization() {
 
 function exportSelectedOptimization() {
   if (!selected.value || selected.value.type === 'resume_diagnosis') return
-  const markdown = exportFormat.value === 'markdown'
+  // 单条与详情导出仅纯文本/Markdown；PDF/Word 只经全文来源面板生成
+  const markdown = singleExportFormat.value === 'markdown'
   const suffix = selected.value.type === 'entry_optimization' ? 'single-entry' : 'full-optimization'
-  download(selected.value.output, `offresume-${suffix}.${markdown ? 'md' : 'txt'}`, markdown ? 'text/markdown' : 'text/plain')
+  const versionName = selected.value.resume_name || currentVersionName.value
+  download(
+    `${exportHeader(selected.value.title, versionName)}${selected.value.output}`,
+    `offresume-${suffix}.${markdown ? 'md' : 'txt'}`,
+    markdown ? 'text/markdown' : 'text/plain',
+  )
 }
 </script>
 
@@ -158,13 +209,14 @@ function exportSelectedOptimization() {
             <option value="__current__">当前结构化简历</option><option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }}</option>
           </select>
           <p class="mt-2 text-xs text-slate-500">来源：{{ sourceLabel }}</p>
+          <p class="mt-1 text-xs text-slate-500">简历版本：{{ exportVersionName || '未命名版本' }}</p>
           <p v-if="sourceKind === 'current' && currentSourceUnavailable" role="alert" class="mt-3 text-sm text-amber-800">当前简历不存在、未解析成功或已过期，不能作为复制、导出或比较来源。</p>
-          <template v-else><div class="mt-4 flex flex-wrap gap-2"><el-button size="small" @click="copySource">复制全文</el-button><select v-model="exportFormat" aria-label="导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportSource">导出</el-button></div><pre class="mt-4 max-h-64 overflow-auto rounded-xl bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ sourceContent }}</pre></template>
+          <template v-else><div class="mt-4 flex flex-wrap gap-2"><el-button size="small" @click="copySource">复制全文</el-button><select v-model="exportFormat" aria-label="导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option v-for="option in formatOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select><el-button size="small" @click="exportSource">导出</el-button></div><pre class="mt-4 max-h-64 overflow-auto rounded-xl bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ sourceContent }}</pre></template>
         </section>
 
         <section v-if="selected" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="结果详情">
           <template v-if="selected.type === 'resume_diagnosis'"><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-sm text-slate-500">诊断记录只查看，不提供复制或导出。</p><p v-if="selected.diagnosis.overall_score !== null" class="mt-4 text-lg font-semibold">综合分：{{ selected.diagnosis.overall_score }}</p><p v-else class="mt-4 font-semibold">综合分：信息不足，不计算</p><article v-for="dimension in selected.diagnosis.dimensions" :key="dimension.key" class="mt-3 rounded-xl bg-slate-50 p-3"><h3 class="font-semibold">{{ dimension.name }}：{{ dimension.score === null ? '信息不足' : dimension.score }}</h3><p class="mt-1 text-xs text-slate-600">{{ dimension.basis }}</p><ul class="mt-1 list-disc pl-5 text-sm"><li v-for="evidence in dimension.evidence" :key="evidence">{{ evidence }}</li></ul></article><article v-for="issue in selected.diagnosis.issues" :key="`${issue.location}-${issue.problem}`" class="mt-3 border-t pt-3"><p class="text-sm font-semibold">{{ issue.location }} · {{ priorityLabels[issue.priority] }}优先级</p><p class="mt-1 text-sm">{{ issue.problem }}</p><p class="mt-1 text-xs text-slate-600">{{ issue.reason }} {{ issue.suggestion }}</p></article><p class="mt-3 text-xs text-slate-500">{{ selected.diagnosis.disclaimer }}</p></template>
-          <template v-else><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-xs text-slate-500">对比基准：该记录自身输入快照 · 原文版本 {{ selected.raw_revision }}</p><h3 class="mt-4 text-sm font-semibold">输入快照</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ renderOptimizationInput(selected) }}</pre><h3 class="mt-4 text-sm font-semibold">优化结果</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ selected.output }}</pre><div class="mt-3 flex flex-wrap gap-2"><el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button><el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button></div></template>
+          <template v-else><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-xs text-slate-500">对比基准：该记录自身输入快照 · 原文版本 {{ selected.raw_revision }}</p><p class="mt-1 text-xs text-slate-500">简历版本：{{ selected.resume_name || currentVersionName || '未命名版本' }}</p><h3 class="mt-4 text-sm font-semibold">输入快照</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ renderOptimizationInput(selected) }}</pre><h3 class="mt-4 text-sm font-semibold">优化结果</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ selected.output }}</pre><div class="mt-3 flex flex-wrap gap-2"><el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button><select v-model="singleExportFormat" aria-label="详情导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button></div></template>
         </section>
       </aside>
     </div>

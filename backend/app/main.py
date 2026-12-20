@@ -9,16 +9,18 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from app.export_documents import blocks_from_text, build_document, document_blocks, meta_blocks
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -3220,3 +3222,55 @@ async def restore_resume_history_entry(entry_id: int, payload: HistoryRestoreInp
             )
         ).scalar_one()
         return {"resume": serialize(row), "entry": serialize_history_entry(new_entry)}
+class ResumeDocumentExportPayload(BaseModel):
+    """导出 PDF/DOCX 请求：来源限当前结构化简历或完整全文优化记录。"""
+
+    format: Literal["pdf", "docx"]
+    source: Literal["current_resume", "full_optimization"]
+    record_id: str | None = None
+
+
+@app.post("/api/exports/resume-document")
+async def export_resume_document(payload: ResumeDocumentExportPayload) -> Response:
+    """生成当前选中简历版本的结构化简历或全文优化记录的 PDF/DOCX 文件。
+
+    单栏标准模板，保持模块/条目/未识别内容顺序；文件头写明来源与简历版本。
+    过期或未解析的结构化内容、单条优化记录、诊断记录与原始文本不可导出。
+    """
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
+        if payload.source == "current_resume":
+            if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+                raise HTTPException(status_code=409, detail="当前结构化内容已过期或未解析成功，不能作为导出来源。")
+            parsed = json.loads(selected.parsed_json) if selected.parsed_json else {}
+            blocks = document_blocks(
+                source_label="当前结构化简历",
+                version_name=selected.name,
+                sections=parsed.get("sections") or [],
+                unrecognized_segments=parsed.get("unrecognizedSegments") or [],
+            )
+            filename = "offresume-current-resume"
+        else:
+            row = await session.get(OptimizationRecordRow, payload.record_id) if payload.record_id else None
+            if row is None or row.resume_id != selected.id:
+                raise HTTPException(status_code=404, detail="优化记录不存在。")
+            if row.operation_type != "full_resume_polish":
+                raise HTTPException(
+                    status_code=409,
+                    detail="单条优化记录仅支持纯文本与 Markdown 导出，不生成会被误认为完整简历的 PDF/Word 文件。",
+                )
+            blocks = meta_blocks("全文润色 · 全部模块", selected.name) + blocks_from_text(row.output_text)
+            filename = "offresume-full-optimization"
+    data = build_document(payload.format, blocks)
+    media_type = (
+        "application/pdf"
+        if payload.format == "pdf"
+        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
+    )
