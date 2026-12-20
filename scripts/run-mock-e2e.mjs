@@ -8,7 +8,13 @@ process.env.MOCK_API = '1'
 const mock = spawn('node', ['scripts/mock-api.mjs'], { stdio: 'ignore', detached: true })
 await delay(2000)
 
-const playwright = spawn('npx', ['playwright', 'test', ...process.argv.slice(2)], { stdio: 'inherit', shell: true })
+// 与 CI 对齐默认串行（ci.yml: `test:e2e:mock -- --workers=1`）：mock-api 是单进程
+// 有状态内存后端，并行 worker 会让跨文件用例互相清库/抢状态（如 delete-and-clear
+// 的 clear-all 擦掉 job-targets 正在断言的数据），也把 UI 等待拉长到断言超时。
+// 显式传入 --workers 时尊重调用方。
+const userArgs = process.argv.slice(2)
+if (!userArgs.includes('--workers')) userArgs.unshift('--workers=1')
+const playwright = spawn('npx', ['playwright', 'test', ...userArgs], { stdio: 'inherit', shell: true })
 
 playwright.on('exit', (code) => {
   try { process.kill(-mock.pid) } catch {}
