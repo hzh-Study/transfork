@@ -1,5 +1,10 @@
 import { expect, test } from '@playwright/test'
 
+// 主仓目录范围的宿主扫描（Defender/索引）下，前置步骤（页面加载+归一化+
+// 影响预览）实测可占 ~15s，30s 文件墙会吃掉各断言自带的15s 预算。
+// 放宽的是聚合墙；每个断言的5/15s 上限不变，仍约束真实挂起。
+test.describe.configure({ timeout: 60000 })
+
 test('用户可删除单条优化记录，删除后对应任务标记结果已删除', async ({ page }) => {
   await page.goto('/results')
 
