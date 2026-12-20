@@ -8,6 +8,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -725,6 +726,192 @@ async def deselect_other_versions(session: AsyncSession, selected_id: int) -> No
 async def select_version_row(session: AsyncSession, row: ResumeVersionRow) -> None:
     row.is_selected = True
     await deselect_other_versions(session, row.id)
+
+
+def version_compare_meta(row: ResumeVersionRow) -> dict[str, Any]:
+    """比较结果中单侧版本的摘要（名称与过期状态，供 UI 显著标记）。"""
+    return {
+        "id": row.id,
+        "name": row.name,
+        "is_stale": row.parsed_from_raw_revision != row.raw_revision,
+        "is_blank": not row.raw_text.strip(),
+    }
+
+
+def version_sections(row: ResumeVersionRow) -> list[dict[str, Any]]:
+    """比较所用的结构化模块列表；无解析结果时视为空（空白版本）。"""
+    if not row.parsed_json:
+        return []
+    try:
+        parsed = json.loads(row.parsed_json)
+    except (TypeError, ValueError):
+        return []
+    sections = parsed.get("sections")
+    return sections if isinstance(sections, list) else []
+
+
+def diff_entry_rows(
+    base_entries: list[str], other_entries: list[str]
+) -> list[dict[str, Any]]:
+    """条目级差异：先按顺序精确匹配，再在替换块内按相似度配对为“修改”，剩余为新增/删除。
+
+    状态方向（base=当前选中版本，other=对照版本）：
+    - added：仅对照版本有；removed：仅当前版本有；modified：两边都有但文本不同。
+    """
+    rows: list[dict[str, Any]] = []
+    matcher = SequenceMatcher(None, base_entries, other_entries, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                text = base_entries[i1 + offset]
+                rows.append({"status": "unchanged", "base_text": text, "other_text": text})
+        elif tag == "delete":
+            for text in base_entries[i1:i2]:
+                rows.append({"status": "removed", "base_text": text, "other_text": None})
+        elif tag == "insert":
+            for text in other_entries[j1:j2]:
+                rows.append({"status": "added", "base_text": None, "other_text": text})
+        else:  # replace：块内相似度配对为修改，配不上的分别记删除/新增
+            block_base = base_entries[i1:i2]
+            block_other = other_entries[j1:j2]
+            pairs: list[tuple[float, int, int]] = []
+            for bi, base_text in enumerate(block_base):
+                for oj, other_text in enumerate(block_other):
+                    ratio = SequenceMatcher(None, base_text, other_text).ratio()
+                    if ratio >= 0.5:
+                        pairs.append((ratio, bi, oj))
+            paired_base: dict[int, int] = {}
+            paired_other: set[int] = set()
+            for _ratio, bi, oj in sorted(pairs, key=lambda item: (-item[0], item[1], item[2])):
+                if bi in paired_base or oj in paired_other:
+                    continue
+                paired_base[bi] = oj
+                paired_other.add(oj)
+            for bi, base_text in enumerate(block_base):
+                if bi in paired_base:
+                    rows.append(
+                        {
+                            "status": "modified",
+                            "base_text": base_text,
+                            "other_text": block_other[paired_base[bi]],
+                        }
+                    )
+                else:
+                    rows.append({"status": "removed", "base_text": base_text, "other_text": None})
+            for oj, other_text in enumerate(block_other):
+                if oj not in paired_other:
+                    rows.append({"status": "added", "base_text": None, "other_text": other_text})
+    return rows
+
+
+def diff_raw_text(base_text: str, other_text: str) -> dict[str, Any]:
+    """原始简历文本的行级差异（unified 风格操作序列，仅读取不落库）。"""
+    base_lines = base_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    other_lines = other_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    matcher = SequenceMatcher(None, base_lines, other_lines, autojunk=False)
+    ops: list[dict[str, Any]] = []
+    changed = False
+
+    def push(op: str, lines: list[str]) -> None:
+        if not lines:
+            return
+        if ops and ops[-1]["op"] == op:
+            ops[-1]["lines"].extend(lines)
+        else:
+            ops.append({"op": op, "lines": list(lines)})
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            push("equal", base_lines[i1:i2])
+        elif tag == "delete":
+            push("delete", base_lines[i1:i2])
+            changed = True
+        elif tag == "insert":
+            push("insert", other_lines[j1:j2])
+            changed = True
+        else:  # replace：先删当前侧，再插对照侧
+            push("delete", base_lines[i1:i2])
+            push("insert", other_lines[j1:j2])
+            changed = True
+    return {"changed": changed, "ops": ops}
+
+
+def compare_version_rows(base: ResumeVersionRow, other: ResumeVersionRow) -> dict[str, Any]:
+    """当前选中版本（base）与对照版本（other）的只读比较结果。"""
+    base_sections = version_sections(base)
+    other_sections = version_sections(other)
+    base_by_type = {
+        section.get("type"): section for section in base_sections if isinstance(section, dict)
+    }
+    other_by_type = {
+        section.get("type"): section for section in other_sections if isinstance(section, dict)
+    }
+
+    ordered_types: list[Any] = []
+    for section in base_sections:
+        if isinstance(section, dict) and section.get("type") not in ordered_types:
+            ordered_types.append(section.get("type"))
+    for section in other_sections:
+        if isinstance(section, dict) and section.get("type") not in ordered_types:
+            ordered_types.append(section.get("type"))
+
+    modules: list[dict[str, Any]] = []
+    for section_type in ordered_types:
+        base_section = base_by_type.get(section_type)
+        other_section = other_by_type.get(section_type)
+        if base_section is None:
+            entries = [
+                {"status": "added", "base_text": None, "other_text": str(text)}
+                for text in (other_section.get("entries") or [])
+            ]
+            modules.append(
+                {
+                    "type": section_type,
+                    "title": other_section.get("title") or section_type,
+                    "status": "added",
+                    "entries": entries,
+                }
+            )
+            continue
+        if other_section is None:
+            entries = [
+                {"status": "removed", "base_text": str(text), "other_text": None}
+                for text in (base_section.get("entries") or [])
+            ]
+            modules.append(
+                {
+                    "type": section_type,
+                    "title": base_section.get("title") or section_type,
+                    "status": "removed",
+                    "entries": entries,
+                }
+            )
+            continue
+        entry_rows = diff_entry_rows(
+            [str(text) for text in (base_section.get("entries") or [])],
+            [str(text) for text in (other_section.get("entries") or [])],
+        )
+        title_changed = (base_section.get("title") or "") != (other_section.get("title") or "")
+        status = (
+            "modified"
+            if title_changed or any(row["status"] != "unchanged" for row in entry_rows)
+            else "unchanged"
+        )
+        modules.append(
+            {
+                "type": section_type,
+                "title": other_section.get("title") or base_section.get("title") or section_type,
+                "status": status,
+                "entries": entry_rows,
+            }
+        )
+
+    return {
+        "base": version_compare_meta(base),
+        "other": version_compare_meta(other),
+        "modules": modules,
+        "raw_text": diff_raw_text(base.raw_text, other.raw_text),
+    }
 
 
 def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
@@ -2136,6 +2323,25 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
 async def delete_resume_version(version_id: int) -> dict[str, Any]:
     async with SessionFactory() as session:
         return await delete_version_with_cascade(session, version_id)
+
+
+@app.get("/api/resume-versions/{version_id}/compare")
+async def compare_resume_version(version_id: int) -> dict[str, Any]:
+    """比较当前选中简历版本与另一版本（工单 02，严格只读）。
+
+    base = 当前选中版本，other = 路径中的对照版本；不能与自身比较。
+    返回模块/条目差异与原始文本差异，不做任何写入，也不做 AI 优劣评分。
+    """
+    async with SessionFactory() as session:
+        base = await selected_version_row(session)
+        if base is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+        other = await session.get(ResumeVersionRow, version_id)
+        if other is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        if other.id == base.id:
+            raise HTTPException(status_code=422, detail="不能与当前选中版本比较自身。")
+        return compare_version_rows(base, other)
 
 
 @app.get("/api/resume-versions/{version_id}/deletion-impact")

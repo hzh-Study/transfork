@@ -45,6 +45,41 @@ export type RunningTask = {
   resume_name: string | null
 }
 
+/** 差异状态：added=仅对照版本有，removed=仅当前版本有，modified=两边内容不同 */
+export type CompareStatus = 'unchanged' | 'modified' | 'added' | 'removed'
+
+export type CompareEntry = {
+  status: CompareStatus
+  base_text: string | null
+  other_text: string | null
+}
+
+export type CompareModule = {
+  type: string
+  title: string
+  status: CompareStatus
+  entries: CompareEntry[]
+}
+
+export type CompareRawOp = {
+  op: 'equal' | 'insert' | 'delete'
+  lines: string[]
+}
+
+export type ComparedVersionMeta = {
+  id: number
+  name: string
+  is_stale: boolean
+  is_blank: boolean
+}
+
+export type ResumeVersionCompare = {
+  base: ComparedVersionMeta
+  other: ComparedVersionMeta
+  modules: CompareModule[]
+  raw_text: { changed: boolean; ops: CompareRawOp[] }
+}
+
 const apiBase = import.meta.env.VITE_API_BASE_URL ?? '/api'
 
 async function json<T>(response: Response): Promise<T> {
@@ -158,4 +193,9 @@ export async function deleteSourceFile(versionId: number): Promise<void> {
     const body = (await response.json().catch(() => ({}))) as { detail?: string }
     throw new Error(typeof body.detail === 'string' ? body.detail : '删除导入源文件失败。')
   }
+}
+
+/** 只读比较：当前选中版本与另一版本的模块/条目及原始文本差异。 */
+export async function fetchResumeVersionCompare(versionId: number): Promise<ResumeVersionCompare> {
+  return json(await fetch(`${apiBase}/resume-versions/${versionId}/compare`))
 }
