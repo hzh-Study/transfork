@@ -65,6 +65,43 @@ def _server_responding(port: int) -> bool:
         return False
 
 
+def _port_owner(port: int) -> str:
+    """查询占用端口的进程身份，让「残留服务」报错时直接指认（来源此前未定位）。"""
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            pid = (out.stdout or "").strip().splitlines()
+            pid = pid[-1].strip() if pid else ""
+            if pid.isdigit():
+                name = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).ProcessName"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                return f"pid={pid} process={(name.stdout or '').strip() or '?'}"
+            return "pid 未检出"
+        out = subprocess.run(
+            ["sh", "-c", f"ss -ltnp 2>/dev/null | grep ':{port} ' || lsof -ti:{port} 2>/dev/null | head -1"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return (out.stdout or "").strip() or "占用者未检出"
+    except Exception as error:  # noqa: BLE001 — 指认失败不应掩盖原始断言
+        return f"查询失败: {error}"
+
+
 def _spawn_uvicorn(log_path: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["OFFRESUME_ENCRYPTION_KEY"] = _encryption_key()
@@ -104,7 +141,11 @@ async def _stop(proc: subprocess.Popen) -> None:
 
 @pytest.mark.asyncio
 async def test_restart_keeps_saved_resume_visible(tmp_path):
-    """失败时附带 uvicorn 日志尾部——本机曾出现间歇性启动失败且详情无处可查。"""
+    """失败时附带 uvicorn 日志尾部；开工前用连接探测拦截残留服务并指认其 PID。
+
+    残留 uvicorn 的来源至今未定位（Windows SO_REUSEADDR 双绑定曾让它隐身）——
+    若守卫触发，请把报错里的 pid/process 与产生该进程的操作对照记录。
+    """
     assert _port_is_free(PORT), f"端口 {PORT} 已被占用，无法进行重启验收"
     log_path = tmp_path / "uvicorn-restart.log"
     try:
@@ -121,8 +162,8 @@ async def test_restart_keeps_saved_resume_visible(tmp_path):
 async def _run_restart_check(log_path) -> None:
     if _server_responding(PORT):
         raise AssertionError(
-            f"端口 {PORT} 在测试开始前已有服务在应答（疑似上次残留的 uvicorn，Windows 双绑定会掩盖它）。"
-            "先结束占用该端口的进程再重跑。"
+            f"端口 {PORT} 在测试开始前已有服务在应答（Windows 双绑定会掩盖它）。占用者: {_port_owner(PORT)}。"
+            "残留来源此前未定位——请结束该进程并记录其身份。"
         )
     proc = _spawn_uvicorn(log_path)
     try:
