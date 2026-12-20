@@ -7,6 +7,7 @@ let configs = []
 let optimizationRecords = []
 let diagnosisRecords = []
 let tasks = []
+let jobTargets = []
 let nextId = 1
 
 const JOB_CATEGORIES = ['通用', '前端开发', '后端开发', '产品经理', '运营', '设计', '市场', '人事行政']
@@ -60,6 +61,25 @@ function makeVersion({ name, content = null, source = null }) {
 function touch(v) {
   versionSeq += 1
   v.updated_at = nowStamp()
+}
+
+// Job targets (V1 工单 07)
+function firstNonemptyLine(jd) {
+  for (const line of String(jd).split('\n')) {
+    const stripped = line.trim()
+    if (stripped) return stripped
+  }
+  return ''
+}
+
+function stripTarget(t) {
+  return { id: t.id, resume_id: t.resume_id, position_name: t.position_name, jd: t.jd, company: t.company, created_at: t.created_at, updated_at: t.updated_at }
+}
+
+function makeTarget(resumeId, { jd, position_name = '', company = null }) {
+  const name = String(position_name ?? '').trim() || firstNonemptyLine(jd).slice(0, 200)
+  const stamp = nowStamp()
+  return { id: nextId++, resume_id: resumeId, position_name: name, jd, company: company ? String(company).trim() : null, created_at: stamp, updated_at: stamp }
 }
 
 function resumeResponse() {
@@ -173,6 +193,7 @@ const server = http.createServer((req, res) => {
       tasks = tasks.filter((t) => t.resume_id !== id)
       optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
       diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      jobTargets = jobTargets.filter((t) => t.resume_id !== id)
       versions.splice(index, 1)
       let selectedId = null
       if (wasSelected) {
@@ -180,6 +201,49 @@ const server = http.createServer((req, res) => {
         if (remaining[0]) { remaining[0].is_selected = true; selectedId = remaining[0].id }
       }
       res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0, selected_id: selectedId }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+\/job-targets$/) && method === 'GET') {
+      const id = parseInt(path.split('/')[3])
+      if (!versions.find((v) => v.id === id)) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      const sorted = jobTargets.filter((t) => t.resume_id === id).sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+      res.end(JSON.stringify({ targets: sorted.map(stripTarget) }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+\/job-targets$/) && method === 'POST') {
+      const versionId = parseInt(path.split('/')[3])
+      if (!versions.find((v) => v.id === versionId)) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      const data = JSON.parse(body)
+      const jd = String(data.jd ?? '')
+      if (!jd.trim()) { res.statusCode = 422; res.end(JSON.stringify({ detail: 'JD 不能为空。' })); return }
+      const target = makeTarget(versionId, data)
+      jobTargets.push(target)
+      res.end(JSON.stringify({ target: stripTarget(target) }))
+    } else if (path.match(/^\/api\/job-targets\/\d+$/) && method === 'PUT') {
+      const id = parseInt(path.split('/')[3])
+      const target = jobTargets.find((t) => t.id === id)
+      if (!target) { res.statusCode = 404; res.end(JSON.stringify({ detail: '岗位目标不存在。' })); return }
+      const data = JSON.parse(body)
+      if ('jd' in data) {
+        const jd = String(data.jd ?? '')
+        if (!jd.trim()) { res.statusCode = 422; res.end(JSON.stringify({ detail: 'JD 不能为空。' })); return }
+        target.jd = jd
+      }
+      if ('position_name' in data) {
+        const name = String(data.position_name ?? '').trim()
+        target.position_name = name || firstNonemptyLine(target.jd).slice(0, 200)
+      }
+      if ('company' in data) target.company = data.company ? String(data.company).trim() : null
+      versionSeq += 1
+      target.updated_at = nowStamp()
+      res.end(JSON.stringify({ target: stripTarget(target) }))
+    } else if (path.match(/^\/api\/job-targets\/\d+\/deletion-impact$/) && method === 'GET') {
+      const id = parseInt(path.split('/')[3])
+      const target = jobTargets.find((t) => t.id === id)
+      if (!target) { res.statusCode = 404; res.end(JSON.stringify({ detail: '岗位目标不存在。' })); return }
+      res.end(JSON.stringify({ target: stripTarget(target), tasks: 0, running_tasks: 0, bound_records: {} }))
+    } else if (path.match(/^\/api\/job-targets\/\d+$/) && method === 'DELETE') {
+      const id = parseInt(path.split('/')[3])
+      const index = jobTargets.findIndex((t) => t.id === id)
+      if (index < 0) { res.statusCode = 404; res.end(JSON.stringify({ detail: '岗位目标不存在。' })); return }
+      jobTargets.splice(index, 1)
+      res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
     } else if (path === '/api/running-tasks' && method === 'GET') {
       const running = tasks.filter((t) => t.status === 'created' || t.status === 'running')
       res.end(JSON.stringify({
@@ -243,6 +307,7 @@ const server = http.createServer((req, res) => {
       tasks = tasks.filter((t) => t.resume_id !== id)
       optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
       diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      jobTargets = jobTargets.filter((t) => t.resume_id !== id)
       versions = versions.filter((v) => v.id !== id)
       const remaining = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
       if (remaining[0]) remaining[0].is_selected = true
@@ -378,7 +443,7 @@ const server = http.createServer((req, res) => {
     }
     // Clear all
     else if (path === '/api/clear-all' && method === 'DELETE') {
-      versions = []; configs = []; optimizationRecords = []; diagnosisRecords = []; tasks = []
+      versions = []; configs = []; optimizationRecords = []; diagnosisRecords = []; tasks = []; jobTargets = []
       res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
     }
     // Health

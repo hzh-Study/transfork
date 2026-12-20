@@ -27,6 +27,7 @@ TABLES = (
     "model_configs",
     "current_resume",
     "resume_versions",
+    "job_targets",
 )
 
 

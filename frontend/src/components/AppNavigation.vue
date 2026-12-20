@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
+import { useJobTargetsStore } from '../stores/jobTargets'
 import type {
   CompareModule,
   CompareStatus,
@@ -9,8 +10,10 @@ import type {
   ResumeVersionCompare,
   ResumeVersionImpact,
 } from '../domain/resume-versions-api'
+import type { JobTarget, JobTargetImpact } from '../domain/job-targets-api'
 
 const versionsStore = useResumeVersionsStore()
+const jobTargetsStore = useJobTargetsStore()
 const router = useRouter()
 
 const versionsOpen = ref(false)
@@ -33,6 +36,24 @@ const metaStatusText = computed(() => {
   if (versionsStore.metaSaveStatus === 'failed') return '保存失败'
   return '已保存'
 })
+
+// 岗位目标管理（工单 07）
+const targetsOpen = ref(false)
+const targetCreateForm = ref({ jd: '', position_name: '', company: '' })
+const targetCreateError = ref('')
+const targetActionError = ref('')
+const targetEditingId = ref<number | null>(null)
+const targetEditForm = ref({ position_name: '', jd: '', company: '' })
+const targetImpactOpen = ref(false)
+const targetImpactLoading = ref(false)
+const targetImpact = ref<JobTargetImpact | null>(null)
+const targetImpactError = ref('')
+const targetStatusText = computed(() => {
+  if (jobTargetsStore.saveStatus === 'saving') return '保存中…'
+  if (jobTargetsStore.saveStatus === 'failed') return '保存失败'
+  return '已保存'
+})
+const targetVersionName = computed(() => versionsStore.selected?.name ?? '暂无版本')
 
 const JOB_CATEGORIES = ['通用', '前端开发', '后端开发', '产品经理', '运营', '设计', '市场', '人事行政']
 const TASK_TYPE_LABELS: Record<string, string> = {
@@ -234,6 +255,127 @@ async function viewRunningVersion(taskResumeId: number | null) {
     actionError.value = cause instanceof Error ? cause.message : '切换简历版本失败。'
   }
 }
+
+// ---------------------------------------------------------------------------
+// 岗位目标管理（工单 07）
+// ---------------------------------------------------------------------------
+
+async function openJobTargets() {
+  targetActionError.value = ''
+  targetCreateError.value = ''
+  targetImpactOpen.value = false
+  await versionsStore.load()
+  const versionId = versionsStore.selectedId
+  if (versionId === null) {
+    targetActionError.value = '尚无简历版本，无法管理岗位目标。'
+    targetsOpen.value = true
+    return
+  }
+  await jobTargetsStore.load(versionId)
+  targetsOpen.value = true
+}
+
+async function submitCreateTarget() {
+  const jd = targetCreateForm.value.jd
+  if (!jd.trim()) {
+    targetCreateError.value = 'JD 不能为空'
+    return
+  }
+  targetCreateError.value = ''
+  try {
+    await jobTargetsStore.create({
+      jd,
+      position_name: targetCreateForm.value.position_name.trim() || undefined,
+      company: targetCreateForm.value.company.trim() || null,
+    })
+    targetCreateForm.value = { jd: '', position_name: '', company: '' }
+  } catch (cause) {
+    targetCreateError.value = cause instanceof Error ? cause.message : '新建岗位目标失败。'
+  }
+}
+
+function beginEditTarget(target: JobTarget) {
+  targetEditingId.value = target.id
+  targetEditForm.value = {
+    position_name: target.position_name,
+    jd: target.jd,
+    company: target.company ?? '',
+  }
+  jobTargetsStore.saveStatus = 'saved'
+}
+
+function cancelEditTarget() {
+  targetEditingId.value = null
+  jobTargetsStore.saveStatus = 'saved'
+}
+
+let targetTimer: ReturnType<typeof setTimeout> | undefined
+/** 编辑自动保存：字段变化 400ms 防抖后落库（与版本元数据自动保存同款）。 */
+function queueTargetSave() {
+  if (targetEditingId.value === null) return
+  jobTargetsStore.saveStatus = 'saving'
+  clearTimeout(targetTimer)
+  targetTimer = setTimeout(async () => {
+    const id = targetEditingId.value
+    if (id === null) return
+    const form = targetEditForm.value
+    if (!form.jd.trim()) {
+      // JD 必填：不发起请求，等待用户补全；不丢已输入内容
+      jobTargetsStore.saveStatus = 'failed'
+      jobTargetsStore.error = 'JD 不能为空'
+      return
+    }
+    try {
+      await jobTargetsStore.update(id, {
+        position_name: form.position_name,
+        jd: form.jd,
+        company: form.company.trim() || null,
+      })
+    } catch {
+      /* 状态由 jobTargetsStore.saveStatus 与 error 展示 */
+    }
+  }, 400)
+}
+
+function toggleSelectTarget(target: JobTarget) {
+  jobTargetsStore.select(jobTargetsStore.selectedTargetId === target.id ? null : target.id)
+}
+
+async function beginDeleteTarget(target: JobTarget) {
+  targetImpactOpen.value = true
+  targetImpactLoading.value = true
+  targetImpactError.value = ''
+  targetImpact.value = null
+  try {
+    targetImpact.value = await jobTargetsStore.fetchDeletionImpact(target.id)
+  } catch (cause) {
+    targetImpactError.value = cause instanceof Error ? cause.message : '读取删除影响失败。'
+  } finally {
+    targetImpactLoading.value = false
+  }
+}
+
+async function confirmDeleteTarget() {
+  if (!targetImpact.value) return
+  try {
+    await jobTargetsStore.remove(targetImpact.value.target.id)
+    targetImpactOpen.value = false
+    targetImpact.value = null
+    targetEditingId.value = null
+  } catch (cause) {
+    targetImpactError.value = cause instanceof Error ? cause.message : '删除岗位目标失败。'
+  }
+}
+
+function targetSummary(target: JobTarget) {
+  const parts = [target.company].filter(Boolean)
+  return parts.length ? parts.join(' · ') : '未填写招聘公司'
+}
+
+function targetJdPreview(target: JobTarget) {
+  const lines = target.jd.split('\n').map((line) => line.trim()).filter(Boolean)
+  return lines.slice(0, 2).join(' / ') || '（空）'
+}
 </script>
 
 <template>
@@ -249,6 +391,14 @@ async function viewRunningVersion(taskResumeId: number | null) {
             运行中任务
           </el-button>
         </el-badge>
+        <el-button
+          size="small"
+          aria-label="打开岗位目标管理"
+          data-testid="job-targets-button"
+          @click="openJobTargets"
+        >
+          岗位目标
+        </el-button>
         <el-button
           size="small"
           aria-label="打开简历版本管理"
@@ -503,6 +653,155 @@ async function viewRunningVersion(taskResumeId: number | null) {
     <template #footer>
       <el-button @click="impactOpen = false">取消</el-button>
       <el-button v-if="impact && !impact.is_last" type="danger" data-testid="confirm-delete-version" @click="confirmDeleteVersion">确认删除</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="targetsOpen" title="岗位目标" width="min(760px, 94vw)" :close-on-click-modal="false">
+    <p class="mb-1 text-sm text-slate-600">
+      当前版本：{{ targetVersionName }}。同一版本可保存多个岗位目标；选择只用于后续操作（如自我评价优化预填），不设全局当前目标。
+    </p>
+    <p class="mb-3 text-xs text-slate-500">职位名称留空时自动取 JD 第一行非空内容；编辑自动保存。</p>
+    <p v-if="targetActionError" role="alert" class="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{{ targetActionError }}</p>
+    <p v-if="jobTargetsStore.error && !targetActionError" role="alert" class="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{{ jobTargetsStore.error }}</p>
+
+    <form class="mb-4 space-y-3 rounded-xl bg-slate-50 p-3" aria-label="新建岗位目标" @submit.prevent="submitCreateTarget">
+      <div>
+        <label for="new-target-jd" class="mb-1 block text-sm font-medium text-slate-700">JD（职位描述，必填）</label>
+        <el-input
+          id="new-target-jd"
+          v-model="targetCreateForm.jd"
+          type="textarea"
+          :rows="4"
+          placeholder="粘贴职位描述；第一行非空内容将作为默认职位名称"
+          aria-label="新建岗位目标 JD"
+          data-testid="new-target-jd"
+        />
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label for="new-target-name" class="mb-1 block text-sm font-medium text-slate-700">职位名称（留空取 JD 第一行）</label>
+          <el-input id="new-target-name" v-model="targetCreateForm.position_name" placeholder="可留空" aria-label="新建岗位目标职位名称" data-testid="new-target-name" />
+        </div>
+        <div>
+          <label for="new-target-company" class="mb-1 block text-sm font-medium text-slate-700">招聘公司（可选）</label>
+          <el-input id="new-target-company" v-model="targetCreateForm.company" placeholder="可留空" aria-label="新建岗位目标公司" data-testid="new-target-company" />
+        </div>
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <p v-if="targetCreateError" role="alert" class="text-sm text-rose-600">{{ targetCreateError }}</p>
+        <el-button type="primary" data-testid="create-target-button" native-type="submit">新建岗位目标</el-button>
+      </div>
+    </form>
+
+    <ul class="space-y-3" aria-label="岗位目标列表">
+      <li
+        v-for="target in jobTargetsStore.targets"
+        :key="target.id"
+        class="rounded-xl border p-3"
+        :class="jobTargetsStore.selectedTargetId === target.id ? 'border-teal-500 bg-teal-50' : 'border-slate-200'"
+        :data-testid="`job-target-item-${target.id}`"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p class="flex flex-wrap items-center gap-2 font-semibold text-slate-900">
+              <span>{{ target.position_name }}</span>
+              <el-tag v-if="jobTargetsStore.selectedTargetId === target.id" size="small" type="success" effect="dark">已选择</el-tag>
+            </p>
+            <p class="mt-1 text-sm text-slate-600">{{ targetSummary(target) }}</p>
+            <p class="mt-0.5 truncate text-xs text-slate-400">JD：{{ targetJdPreview(target) }}</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <el-button
+              size="small"
+              :type="jobTargetsStore.selectedTargetId === target.id ? 'warning' : 'primary'"
+              plain
+              :aria-label="jobTargetsStore.selectedTargetId === target.id ? `取消选择${target.position_name}` : `选择${target.position_name}`"
+              :data-testid="`select-target-${target.id}`"
+              @click="toggleSelectTarget(target)"
+            >
+              {{ jobTargetsStore.selectedTargetId === target.id ? '取消选择' : '选择' }}
+            </el-button>
+            <el-button size="small" :aria-label="`编辑${target.position_name}`" :data-testid="`edit-target-${target.id}`" @click="beginEditTarget(target)">编辑</el-button>
+            <el-button size="small" type="danger" plain :aria-label="`删除${target.position_name}`" :data-testid="`delete-target-${target.id}`" @click="beginDeleteTarget(target)">删除</el-button>
+          </div>
+        </div>
+
+        <form
+          v-if="targetEditingId === target.id"
+          class="mt-3 space-y-3 rounded-lg bg-white p-3"
+          :aria-label="`编辑${target.position_name}`"
+          @submit.prevent="queueTargetSave"
+        >
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600" :for="`target-name-${target.id}`">职位名称</label>
+              <el-input
+                :id="`target-name-${target.id}`"
+                v-model="targetEditForm.position_name"
+                aria-label="职位名称"
+                :data-testid="`target-name-input-${target.id}`"
+                @input="queueTargetSave"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600" :for="`target-company-${target.id}`">招聘公司</label>
+              <el-input
+                :id="`target-company-${target.id}`"
+                v-model="targetEditForm.company"
+                placeholder="可留空"
+                aria-label="招聘公司"
+                :data-testid="`target-company-input-${target.id}`"
+                @input="queueTargetSave"
+              />
+            </div>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600" :for="`target-jd-${target.id}`">JD（必填）</label>
+            <el-input
+              :id="`target-jd-${target.id}`"
+              v-model="targetEditForm.jd"
+              type="textarea"
+              :rows="4"
+              aria-label="JD"
+              :data-testid="`target-jd-input-${target.id}`"
+              @input="queueTargetSave"
+            />
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span role="status" class="text-xs" :class="jobTargetsStore.saveStatus === 'failed' ? 'text-rose-600' : 'text-slate-500'">
+              {{ targetStatusText }}
+            </span>
+            <el-button size="small" @click="cancelEditTarget">完成编辑</el-button>
+          </div>
+        </form>
+      </li>
+      <li v-if="!jobTargetsStore.loading && !jobTargetsStore.targets.length" class="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+        当前版本尚无岗位目标。粘贴 JD 新建后即可选择用于后续操作。
+      </li>
+    </ul>
+    <template #footer>
+      <el-button @click="targetsOpen = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="targetImpactOpen" title="确认删除岗位目标" width="min(520px, 94vw)" :close-on-click-modal="false">
+    <div v-if="targetImpactLoading" class="py-6 text-center text-sm text-slate-500">正在读取删除影响…</div>
+    <p v-else-if="targetImpactError" role="alert" class="text-sm text-rose-600">{{ targetImpactError }}</p>
+    <template v-else-if="targetImpact">
+      <p class="leading-6 text-slate-700">
+        即将永久删除岗位目标“<strong>{{ targetImpact.target.position_name }}</strong>”，以及与它关联的以下数据（不可在应用内恢复）：
+      </p>
+      <ul class="mt-3 list-disc space-y-1 pl-6 text-sm text-slate-700" aria-label="将一并删除的数据">
+        <li>绑定该目标的生成任务：{{ targetImpact.tasks }} 个</li>
+        <li>其中运行中任务：{{ targetImpact.running_tasks }} 个（将先取消并清除部分输出）</li>
+        <li v-for="(count, table) in targetImpact.bound_records" :key="table">{{ table }}：{{ count }} 条</li>
+        <li v-if="!targetImpact.tasks && !Object.keys(targetImpact.bound_records).length">暂无绑定的记录或任务（匹配与定向优化记录将在对应功能上线后一并清理）</li>
+      </ul>
+      <p class="mt-3 text-sm text-slate-500">其他岗位目标、简历内容与版本不受影响。</p>
+    </template>
+    <template #footer>
+      <el-button @click="targetImpactOpen = false">取消</el-button>
+      <el-button v-if="targetImpact && !targetImpactLoading" type="danger" data-testid="confirm-delete-target" @click="confirmDeleteTarget">确认删除</el-button>
     </template>
   </el-dialog>
 </template>

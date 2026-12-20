@@ -5,6 +5,8 @@ export type OptimizationInput = {
   entry_index: number
   entry_text: string
   additional_request?: string
+  /** 自我评价优化目标岗位：预填岗位目标职位名称；不提供则按通用表达 */
+  target_position?: string
   allow_identity_info: boolean
   config_id: number
 }
