@@ -13,4 +13,4 @@
 - [x] 用户可为每次优化选择轻度、中度或深度，默认中度；本次强度保存在任务参数，失败重试沿用原值。
 - [x] 轻度润色措辞并保留段落/要点顺序；中度允许调整句式及要点顺序；深度允许重组段落和改写表达，三档都不得增加输入无依据的事实。
 - [x] 优化强度不用于诊断、岗位匹配或 ATS；岗位类别也不改变这些检查的评分标准。
-- [ ] 通过浏览器端到端旅程及可控模型服务验证实际任务参数、输出建议处理流程、重试参数一致性和事实边界。**pending e2e**：可控模型服务断言已由 `backend/tests/test_role_rules_strength.py`（11 项，含诊断/匹配提示不变）覆盖；浏览器旅程已写入 `frontend/e2e/role-rules-strength.spec.ts`（3 条，未在本工单运行，待合并后统一执行）。
+- [x] 通过浏览器端到端旅程及可控模型服务验证实际任务参数、输出建议处理流程、重试参数一致性和事实边界。证据：`backend/tests/test_role_rules_strength.py` 11 项（可控模型服务实收提示断言，含诊断/匹配提示不变）；`frontend/e2e/role-rules-strength.spec.ts` 3 条浏览器旅程在隔离环境连跑 2 次均 3 passed（`E2E_DATABASE_URL=offresume_v1_09_e2e`），mock 模式 3 skipped / 0 failed。
