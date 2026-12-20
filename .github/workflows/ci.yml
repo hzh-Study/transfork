@@ -9,8 +9,8 @@ jobs:
   frontend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -38,8 +38,8 @@ jobs:
     env:
       DATABASE_URL: mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume?charset=utf8mb4
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       # 从 lock 安装（含全部传递依赖，保证可复现；改依赖后按 lock 文件头重新生成）
@@ -70,12 +70,12 @@ jobs:
     env:
       DATABASE_URL: mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume?charset=utf8mb4
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: npm ci
