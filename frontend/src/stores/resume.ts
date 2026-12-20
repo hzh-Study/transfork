@@ -11,8 +11,12 @@ export const useResumeStore = defineStore('resume', () => {
   const parseFailed = ref(false)
   const isStale = ref(false)
   const saveStatus = ref<'saved' | 'saving' | 'unsaved'>('saved')
+  // 仅在 load()（切换/删除版本等重载）带回不同原文时递增；
+  // 供录入页把原文草稿同步到新版本内容，保存/重解析响应不经过这里，不会覆盖正在输入的草稿
+  const contentRevision = ref(0)
 
   async function load() {
+    const previousRawText = resume.value?.rawText
     loading.value = true
     error.value = ''
     try {
@@ -23,6 +27,7 @@ export const useResumeStore = defineStore('resume', () => {
       error.value = cause instanceof Error ? cause.message : '读取简历失败。'
     } finally {
       loading.value = false
+      if ((resume.value?.rawText ?? '') !== (previousRawText ?? '')) contentRevision.value += 1
     }
   }
 
@@ -134,5 +139,5 @@ export const useResumeStore = defineStore('resume', () => {
 
   const draftIsChanged = ref(false)
 
-  return { resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, load, save, retry, saveSections, previewReparse, confirmReparse, markStale }
+  return { resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, contentRevision, load, save, retry, saveSections, previewReparse, confirmReparse, markStale }
 })
