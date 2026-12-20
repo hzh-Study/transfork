@@ -10,7 +10,7 @@ RAW_RESUME = """## 工作经历
 
 
 async def seed_resume(client) -> dict:
-    resp = await client.put("/api/resume/current", json={"raw_text": RAW_RESUME})
+    resp = await client.put("/api/resume/current", json={"raw_text": RAW_RESUME, "version_name": "验收简历"})
     assert resp.status_code == 200, resp.text
     return resp.json()["resume"]
 

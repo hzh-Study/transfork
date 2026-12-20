@@ -20,7 +20,7 @@ RAW_V2 = """## 工作经历
 
 
 async def seed_resume(client) -> dict:
-    resp = await client.put("/api/resume/current", json={"raw_text": RAW_V1})
+    resp = await client.put("/api/resume/current", json={"raw_text": RAW_V1, "version_name": "验收简历"})
     assert resp.status_code == 200, resp.text
     return resp.json()["resume"]
 
@@ -159,11 +159,14 @@ async def test_old_records_survive_failed_replace(client):
     from app.main import OptimizationRecordRow, SessionFactory
     import json as _json
 
+    # 记录必须归属当前选中简历版本，才会出现在版本过滤后的记录列表里
+    selected_id = (await client.get("/api/resume-versions")).json()["selected_id"]
     async with SessionFactory() as session:
         session.add(
             OptimizationRecordRow(
                 id="acceptance-old-record",
                 task_id="acceptance-old-task",
+                resume_id=selected_id,
                 operation_type="entry_optimization",
                 raw_revision=resume["rawRevision"],
                 input_snapshot=_json.dumps({"scope": "old"}, ensure_ascii=False),

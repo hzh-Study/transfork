@@ -9,11 +9,11 @@ export async function getCurrentResume(): Promise<StructuredResume | null> {
   return value.resume
 }
 
-export async function saveResume(rawText: string): Promise<StructuredResume> {
+export async function saveResume(rawText: string, versionName?: string): Promise<StructuredResume> {
   const response = await fetch(`${apiBase}/resume/current`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw_text: rawText }),
+    body: JSON.stringify(versionName ? { raw_text: rawText, version_name: versionName } : { raw_text: rawText }),
   })
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as { detail?: string }
@@ -76,11 +76,15 @@ export async function previewResumeParse(rawText: string, rawRevision: number, s
   return value.resume
 }
 
-export async function replaceResume(rawText: string, rawRevision: number, structureRevision: number): Promise<StructuredResume> {
+export async function replaceResume(rawText: string, rawRevision: number, structureRevision: number, versionName?: string): Promise<StructuredResume> {
   const response = await fetch(`${apiBase}/resume/current/replace`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw_text: rawText, raw_revision: rawRevision, structure_revision: structureRevision }),
+    body: JSON.stringify(
+      versionName
+        ? { raw_text: rawText, raw_revision: rawRevision, structure_revision: structureRevision, version_name: versionName }
+        : { raw_text: rawText, raw_revision: rawRevision, structure_revision: structureRevision },
+    ),
   })
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as { detail?: string }
