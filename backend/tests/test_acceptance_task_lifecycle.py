@@ -778,3 +778,28 @@ async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_ope
         assert task.status == "timeout", f"迟到结果不应覆盖 timeout 终态，实际 {task.status}"
         await asyncio.sleep(0.2)
     assert await count_diagnosis_records() == 0
+
+
+async def test_diagnosis_drifted_model_output_still_succeeds(client, mock_openai):
+    """真实模型字段漂移（name 当 key、severity、综合分舍入、围栏）经完整任务链仍成功并归一化。"""
+    mock_openai.set_mode("diagnosis_drifted")
+    resume = await seed_resume(client)
+    config = await seed_config(client, mock_openai.base_url)
+    created = await create_diagnosis_task(client, resume, config)
+    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+
+    body = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}", timeout=30.0)
+    assert body["status"] == "succeeded", body
+    record = body["record"]
+    assert record is not None, "漂移输出也必须保存记录"
+    diagnosis = record["diagnosis"]
+    keys = {d["key"] for d in diagnosis["dimensions"]}
+    assert keys == {"structure_completeness", "quantified_content", "professional_language"}
+    names = {d["name"] for d in diagnosis["dimensions"]}
+    assert names == {"结构完整性", "内容量化程度", "语言专业性"}, "标识符形态的 name 应换回中文展示名"
+    scores = [d["score"] for d in diagnosis["dimensions"]]
+    assert scores == [80, 71, 90]
+    # 模型写 80.33（两位小数舍入），存回精确算术平均
+    assert abs(diagnosis["overall_score"] - sum(scores) / 3) < 1e-9
+    assert diagnosis["issues"][0]["priority"] == "high", "severity 应映射为 priority"
+    assert await count_diagnosis_records() == 1

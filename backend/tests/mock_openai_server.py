@@ -7,6 +7,7 @@
 - slow         ：先 sleep delay 秒，再按 ok 行为响应（非流式为主）
 - stream_slow  ：流式按 chunk_interval 慢速发 chunk，共 chunk_count 个后发 [DONE]
 - stream_hang  ：流式按 chunk_interval 永久发 chunk，不发 [DONE]（用于 SSE 超时路径）
+- diagnosis_drifted：流式返回真实模型常见漂移形态的诊断 JSON（无 key、severity、综合分两位小数、围栏包裹）
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -55,6 +56,20 @@ DIAGNOSIS_OK: dict[str, Any] = {
     "overall_score": 80.0,
     "disclaimer": "评分、优先级和建议是基于当前简历内容的辅助判断，不是招聘结果预测。",
 }
+
+
+def _drifted_diagnosis_payload() -> str:
+    """真实模型常见字段漂移（mimo-v2.6-flash 实测）：无 key（标识写进 name）、
+    priority→severity、综合分两位小数舍入、整段裹 ```json 围栏。"""
+    payload: dict[str, Any] = json.loads(json.dumps(DIAGNOSIS_OK))
+    payload["dimensions"][1]["score"] = 71  # 80/71/90 均值 80.333…，模型会写 80.33
+    for dimension in payload["dimensions"]:
+        dimension["name"] = dimension.pop("key")
+    issue = payload["issues"][0]
+    issue["severity"] = issue.pop("priority")
+    scores = [d["score"] for d in payload["dimensions"]]
+    payload["overall_score"] = round(sum(scores) / 3, 2)
+    return "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -120,6 +135,14 @@ class _Handler(BaseHTTPRequestHandler):
 
         if mode == "ok":
             full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "diagnosis_drifted":
+            full = _drifted_diagnosis_payload()
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])
