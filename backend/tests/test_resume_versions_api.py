@@ -473,3 +473,40 @@ async def test_inflight_task_binds_original_version_after_switch(client: AsyncCl
     assert len(records) == 1
     assert records[0]["task_id"] == task_id
     assert records[0]["resume_name"] == "原版本"
+
+
+async def test_retry_binds_new_task_to_original_version(client: AsyncClient, mock_openai: MockOpenAIServer):
+    """失败任务重试后的新任务仍绑定原简历版本，即使当前已切换到其他版本（第 18 条）。"""
+    resume = await save_first_resume(client, RAW_A, "重试原版本")
+    config = await seed_config(client, mock_openai.base_url)
+    mock_openai.set_mode("http500")
+    resp = await client.post(
+        "/api/optimization-tasks",
+        json={
+            "raw_revision": resume["rawRevision"],
+            "section_type": "work_experience",
+            "entry_index": 0,
+            "entry_text": "星河科技｜工程师\n- 负责服务开发",
+            "config_id": config["id"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    task_id = resp.json()["task_id"]
+    await client.post(f"/api/optimization-tasks/{task_id}/start")
+    for _ in range(80):
+        task = (await client.get(f"/api/optimization-tasks/{task_id}")).json()
+        if task["status"] in {"succeeded", "failed", "cancelled", "timeout"}:
+            break
+        await asyncio.sleep(0.1)
+    assert task["status"] == "failed", task
+
+    # 切换到新版本后再重试
+    await create_version(client, "切换后版本")
+    resp = await client.post(f"/api/optimization-tasks/{task_id}/retry")
+    assert resp.status_code == 200, resp.text
+    retried_id = resp.json()["task_id"]
+
+    running = (await client.get("/api/running-tasks")).json()["tasks"]
+    assert len(running) == 1
+    assert running[0]["task_id"] == retried_id
+    assert running[0]["resume_name"] == "重试原版本"
