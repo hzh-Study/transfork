@@ -402,10 +402,12 @@ async function exportPdf(record: AtsRecord) {
       </ul>
     </section>
 
-    <el-dialog v-model="pendingDelete" title="永久删除 ATS 检测记录" width="min(480px, 92vw)" :close-on-click-modal="false" data-testid="ats-delete-dialog">
-      <p class="leading-6 text-slate-700">
-        确认永久删除该 ATS 检测记录吗？删除后无法恢复，该记录的评分、依据与整改建议将一并移除。当前简历与其他记录不受影响。
-      </p>
+    <el-dialog v-model="pendingDelete" title="永久删除 ATS 检测记录" width="min(480px, 92vw)" :close-on-click-modal="false">
+      <div data-testid="ats-delete-dialog">
+        <p class="leading-6 text-slate-700">
+          确认永久删除该 ATS 检测记录吗？删除后无法恢复，该记录的评分、依据与整改建议将一并移除。当前简历与其他记录不受影响。
+        </p>
+      </div>
       <template #footer>
         <el-button @click="pendingDelete = null">取消</el-button>
         <el-button type="danger" data-testid="ats-delete-confirm" @click="confirmDelete">确认删除</el-button>
