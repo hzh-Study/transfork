@@ -156,6 +156,47 @@ class DiagnosisPreviewInput(DiagnosisInput):
     pass
 
 
+class MatchingRecordRow(Base):
+    """匹配记录（GLOSSARY「匹配记录」）：一次成功匹配分析的独立记录。
+
+    保存创建时的简历版本（resume_id + raw/structure revision）、岗位目标快照
+    （target_snapshot）与外发输入快照；job_target_id 绑定列供工单 07 的
+    动态级联（删除影响计数、取消在途任务、级联删除）自动发现，无需改其端点。
+    后续简历输入或岗位目标变更只在读取时标记旧内容，不改写快照。
+    """
+
+    __tablename__ = "matching_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_id: Mapped[int | None] = mapped_column(nullable=True)
+    job_target_id: Mapped[int] = mapped_column(nullable=False)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    target_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    matching_json: Mapped[str] = mapped_column(Text, nullable=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class MatchingInput(BaseModel):
+    """岗位匹配任务输入（工单 08）：显式选择一个已保存岗位目标，不设全局当前目标。"""
+
+    resume_id: int | None = None
+    raw_revision: int
+    config_id: int
+    structure_revision: int = 1
+    allow_identity_info: bool = False
+    job_target_id: int
+
+
+class MatchingPreviewInput(MatchingInput):
+    pass
+
+
 class OptimizationRecordRow(Base):
     __tablename__ = "optimization_records"
 
@@ -190,6 +231,8 @@ class GenerationTaskRow(Base):
     record_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_deleted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     terminal_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # 匹配任务绑定岗位目标（工单 08）：07 的动态级联按此列发现并取消/删除在途任务
+    job_target_id: Mapped[int | None] = mapped_column(nullable=True)
 
 
 # 可被 7 日保留期清理的终态（succeeded / created / running 永不清理，见 purge_expired_tasks）
@@ -613,6 +656,12 @@ async def lifespan(_: FastAPI):
         terminal_col = await connection.exec_driver_sql("SHOW COLUMNS FROM generation_tasks LIKE 'terminal_at'")
         if terminal_col.first() is None:
             await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN terminal_at VARCHAR(40) NULL")
+        # 工单 08：匹配任务绑定岗位目标，07 的动态级联按此列发现在途任务
+        job_target_col = await connection.exec_driver_sql(
+            "SHOW COLUMNS FROM generation_tasks LIKE 'job_target_id'"
+        )
+        if job_target_col.first() is None:
+            await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN job_target_id INT NULL")
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS optimization_records ("
             "id VARCHAR(64) NOT NULL PRIMARY KEY, task_id VARCHAR(64) NOT NULL, operation_type VARCHAR(64) NOT NULL, "
@@ -2007,6 +2056,8 @@ async def _retry_failed_task(
         config_revision=config.config_revision,
         input_snapshot=previous.input_snapshot,
         operation_params=previous.operation_params,
+        # 匹配任务重试继续绑定原岗位目标（工单 08：用户主动重试绑定原版本+目标）
+        job_target_id=previous.job_target_id,
     )
     session.add(retry_task)
     await session.commit()
@@ -2177,6 +2228,597 @@ async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
             task.error_category = "用户已取消"
             await session.commit()
         return {"task_id": task.id, "status": task.status}
+
+
+# ---------------------------------------------------------------------------
+# 岗位匹配（工单 08）：用户配置模型执行的匹配分析，不是本地匹配
+# ---------------------------------------------------------------------------
+
+
+def matching_snapshot(
+    parsed: dict[str, Any], target: JobTargetRow, allow_identity_info: bool
+) -> dict[str, Any]:
+    """匹配外发最终内容：当前结构化简历 + 未识别内容 + 所选岗位目标（身份信息按次过滤）。"""
+    base = full_resume_snapshot(parsed, allow_identity_info)
+    return {
+        "scope": "job_matching",
+        "sections": base["sections"],
+        "unrecognized_segments": base["unrecognized_segments"],
+        "allow_identity_info": base["allow_identity_info"],
+        "job_target": {
+            "id": target.id,
+            "position_name": target.position_name,
+            "jd": target.jd,
+            "company": target.company,
+        },
+    }
+
+
+async def matching_request_context(
+    session: AsyncSession, payload: MatchingInput, *, require_outbound_confirmation: bool = True
+) -> tuple[ModelConfigRow, ResumeVersionRow, JobTargetRow, dict[str, Any]]:
+    """匹配预览/创建共享校验：选定配置、可用简历版本、显式岗位目标与结构版本一致。"""
+    config = await find_model_config(session, payload.config_id)
+    if payload.resume_id is None:
+        resume = await selected_version_row(session)
+    else:
+        resume = await session.get(ResumeVersionRow, payload.resume_id)
+    if config is None or not config.api_key_ciphertext:
+        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+    if not config.is_selected:
+        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起匹配分析。")
+    if resume_unusable(resume, payload.raw_revision):
+        raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起匹配分析。")
+    target = await session.get(JobTargetRow, payload.job_target_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="岗位目标不存在。")
+    if target.resume_id != resume.id:
+        raise HTTPException(status_code=409, detail="岗位目标不属于当前简历版本，请重新选择。")
+    if resume.structure_revision != payload.structure_revision:
+        raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起匹配分析。")
+    if require_outbound_confirmation and config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    parsed = json.loads(resume.parsed_json or "{}")
+    return config, resume, target, matching_snapshot(parsed, target, payload.allow_identity_info)
+
+
+@app.post("/api/matching-preview")
+async def preview_matching(payload: MatchingPreviewInput) -> dict[str, Any]:
+    """匹配发送前预览：最终外发内容、接收服务与发送范围；预览不要求外发确认（按次放行在创建任务时强制）。"""
+    async with SessionFactory() as session:
+        config, resume, target, snapshot = await matching_request_context(
+            session, payload, require_outbound_confirmation=False
+        )
+        return {
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_id": config.id,
+            "config_revision": config.config_revision,
+            "raw_revision": resume.raw_revision,
+            "structure_revision": resume.structure_revision,
+            "scope": "job_matching",
+        }
+
+
+def matching_system_prompt() -> str:
+    """匹配系统提示词：三维评分、证据要求与「信息不足 / 未匹配」区分（独立成函数便于测试断言）。"""
+    return (
+        "你执行岗位匹配分析：比较输入中的当前结构化简历、未识别内容与所选岗位目标（JD），"
+        "按关键词匹配、经历匹配、技能匹配三个维度各给出 0-100 分。"
+        "只依据发送内容判断，不编造事实，不预测招聘或录用结果。"
+        "严格返回 JSON：dimensions 为三个对象，key 只能是 keyword_match、experience_match、skill_match，"
+        "name 用中文（关键词匹配、经历匹配、技能匹配），score 为 0-100 整数；"
+        "只有发送内容不足以判断该维度时才将 score 设为 null（信息不足），"
+        "并在 basis 说明原因、resume_evidence 可为空数组。"
+        "每个维度必须含 basis（判断依据）以及 jd_evidence[] 与 resume_evidence[] "
+        "（分别引用 JD 原文位置与简历原文章节/条目的可核对证据；score 非 null 时两者都必须非空）。"
+        "综合分 overall_score 为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
+        "JD 中缺少对应简历依据的要求列入 missing_requirements（未匹配），"
+        "不得因缺少依据而标为信息不足；已匹配/缺失的关键词与硬技能分别列入 "
+        "matched_keywords[]（含 term 与简历证据位置 resume_evidence）、missing_keywords[]、"
+        "matched_skills[]（含 term 与 resume_evidence）、missing_skills[]（均为字符串数组）。"
+        "最后在 disclaimer 说明匹配是辅助判断、不预测招聘或录用结果。"
+    )
+
+
+def extract_json_matching(content: str) -> dict[str, Any]:
+    """校验并归一化模型返回的匹配 JSON；不满足契约抛 ValueError（任务判失败，不保存记录）。"""
+    value = content.strip()
+    if value.startswith("```json"):
+        value = value[7:].strip()
+    elif value.startswith("```"):
+        value = value[3:].strip()
+    if value.endswith("```"):
+        value = value[:-3].strip()
+    parsed = json.loads(value)
+    dimensions = parsed.get("dimensions")
+    if not isinstance(dimensions, list) or len(dimensions) != 3:
+        raise ValueError("匹配结果必须包含三个维度。")
+    required = {"keyword_match", "experience_match", "skill_match"}
+    display_names = {"keyword_match": "关键词匹配", "experience_match": "经历匹配", "skill_match": "技能匹配"}
+    alias_to_key = {name: key for key, name in display_names.items()} | {key: key for key in required}
+    resolved: list[Any] = []
+    for dimension in dimensions:
+        if isinstance(dimension, dict) and not dimension.get("key"):
+            name_value = str(dimension.get("name") or "").strip()
+            alias_key = alias_to_key.get(name_value)
+            if alias_key is not None:
+                dimension = {
+                    **dimension,
+                    "key": alias_key,
+                    "name": display_names[alias_key] if name_value == alias_key else name_value,
+                }
+        resolved.append(dimension)
+    seen = {dimension.get("key") for dimension in resolved if isinstance(dimension, dict)}
+    if seen != required:
+        raise ValueError("匹配结果缺少固定的三个维度。")
+    normalized = []
+    scores: list[float] = []
+    for dimension in resolved:
+        if not isinstance(dimension, dict):
+            raise ValueError("匹配维度格式不正确。")
+        score = dimension.get("score")
+        if score is not None and (
+            not isinstance(score, (int, float)) or isinstance(score, bool) or score < 0 or score > 100
+        ):
+            raise ValueError("匹配分数必须在 0 到 100 之间，或标记为信息不足。")
+        if score is not None:
+            scores.append(float(score))
+        if not isinstance(dimension.get("name"), str) or not dimension["name"].strip():
+            raise ValueError("每个匹配维度都必须有名称。")
+        if not isinstance(dimension.get("basis"), str) or not dimension["basis"].strip():
+            raise ValueError("每个匹配维度都必须说明判断依据。")
+        jd_evidence = dimension.get("jd_evidence")
+        resume_evidence = dimension.get("resume_evidence")
+        if not isinstance(jd_evidence, list) or not all(
+            isinstance(item, str) and item.strip() for item in jd_evidence
+        ):
+            raise ValueError("每个匹配维度都必须提供 JD 侧可核对证据列表。")
+        if not isinstance(resume_evidence, list) or not all(
+            isinstance(item, str) and item.strip() for item in resume_evidence
+        ):
+            raise ValueError("每个匹配维度都必须提供简历侧可核对证据列表。")
+        if score is not None and (not jd_evidence or not resume_evidence):
+            raise ValueError("评分维度必须同时给出 JD 与简历两侧证据。")
+        normalized.append(
+            {**dimension, "status": "insufficient" if score is None else "scored", "score": score}
+        )
+    overall = parsed.get("overall_score")
+    if len(scores) == 3:
+        expected = sum(scores) / 3
+        if not isinstance(overall, (int, float)) or isinstance(overall, bool):
+            raise ValueError("综合分必须是三个维度分数的算术平均值。")
+        if abs(float(overall) - expected) > 0.5:
+            raise ValueError("综合分必须是三个维度分数的算术平均值。")
+        overall = expected
+    elif overall is not None:
+        raise ValueError("任一维度信息不足时不计算综合分。")
+
+    def require_string_list(key: str) -> list[str]:
+        items = parsed.get(key)
+        if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
+            raise ValueError(f"{key} 必须是非空字符串数组。")
+        return items
+
+    def require_evidence_list(key: str) -> list[dict[str, str]]:
+        items = parsed.get(key)
+        if not isinstance(items, list):
+            raise ValueError(f"{key} 必须是数组。")
+        normalized_items = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError(f"{key} 条目必须包含关键词与简历证据。")
+            term = item.get("term")
+            evidence = item.get("resume_evidence")
+            if not isinstance(term, str) or not term.strip():
+                raise ValueError(f"{key} 条目缺少关键词。")
+            if not isinstance(evidence, str) or not evidence.strip():
+                raise ValueError(f"{key} 条目缺少简历证据位置。")
+            normalized_items.append({"term": term, "resume_evidence": evidence})
+        return normalized_items
+
+    return {
+        "dimensions": normalized,
+        "overall_score": overall,
+        "matched_keywords": require_evidence_list("matched_keywords"),
+        "missing_keywords": require_string_list("missing_keywords"),
+        "matched_skills": require_evidence_list("matched_skills"),
+        "missing_skills": require_string_list("missing_skills"),
+        "missing_requirements": require_string_list("missing_requirements"),
+        "disclaimer": parsed.get("disclaimer")
+        or "匹配分析是辅助判断，不预测招聘或录用结果。",
+    }
+
+
+async def run_matching_task(task_id: str) -> None:
+    """执行匹配任务：流式请求用户配置的模型服务，完整成功且版本可关联才保存匹配记录。"""
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None or task.status != "created":
+            return
+        set_task_status(task, "running")
+        await session.commit()
+        config = await session.get(ModelConfigRow, task.config_id)
+        if config is None:
+            set_task_status(task, "failed")
+            task.error_category = "模型配置已删除"
+            await session.commit()
+            return
+        if config.config_revision != task.config_revision:
+            set_task_status(task, "cancelled")
+            task.error_category = "模型配置在请求发出前已变更，请重新确认并发起匹配分析。"
+            await session.commit()
+            return
+        base_url = config.base_url
+        model_name = config.model_name
+        try:
+            api_key = decrypt_api_key(config.api_key_ciphertext)
+        except RuntimeError:
+            set_task_status(task, "failed")
+            task.error_category = "模型凭据不可用"
+            await session.commit()
+            return
+        snapshot = json.loads(task.input_snapshot)
+        operation_params = json.loads(task.operation_params or "{}")
+        structure_revision = operation_params.get("structure_revision")
+        request_body = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": matching_system_prompt()},
+                {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)},
+            ],
+            "stream": True,
+        }
+    try:
+        content_parts: list[str] = []
+        completed = False
+        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            ) as response:
+                if response.is_error:
+                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
+                    raise ValueError(category)
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        completed = True
+                        break
+                    chunk = json.loads(data)
+                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                    if isinstance(delta, str):
+                        content_parts.append(delta)
+                        async with SessionFactory() as session:
+                            task = await session.get(GenerationTaskRow, task_id)
+                            if task is None or task.status in {"cancelled", "timeout"}:
+                                return
+                            if task.status == "running":
+                                task.output_text = "".join(content_parts)
+                                await session.commit()
+        if not completed:
+            raise ValueError("模型未发送完成信号")
+        matching = extract_json_matching("".join(content_parts))
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            config = await session.get(ModelConfigRow, task.config_id) if task else None
+            if task is None or task.status in {"cancelled", "succeeded", "timeout"}:
+                return
+            if config is None or config.config_revision != task.config_revision:
+                set_task_status(task, "failed")
+                task.error_category = "模型配置已变更，请重新发起任务"
+                task.output_text = None
+                task.record_json = None
+            else:
+                resume = (
+                    await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
+                )
+                if resume is None or resume.raw_revision != task.raw_revision:
+                    set_task_status(task, "failed")
+                    task.error_category = "简历版本已变化，无法关联匹配结果"
+                    task.output_text = None
+                    task.record_json = None
+                elif task.job_target_id is None:
+                    set_task_status(task, "failed")
+                    task.error_category = "岗位目标已变化，无法关联匹配结果"
+                    task.output_text = None
+                    task.record_json = None
+                else:
+                    target = await session.get(JobTargetRow, task.job_target_id)
+                    if target is None:
+                        set_task_status(task, "failed")
+                        task.error_category = "岗位目标已删除，无法关联匹配结果"
+                        task.output_text = None
+                        task.record_json = None
+                    else:
+                        record_id = uuid.uuid4().hex
+                        target_snapshot = {
+                            "id": target.id,
+                            "position_name": target.position_name,
+                            "jd": target.jd,
+                            "company": target.company,
+                        }
+                        record = MatchingRecordRow(
+                            id=record_id,
+                            task_id=task.id,
+                            resume_id=task.resume_id,
+                            job_target_id=task.job_target_id,
+                            raw_revision=task.raw_revision,
+                            structure_revision=structure_revision,
+                            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+                            target_snapshot=json.dumps(target_snapshot, ensure_ascii=False),
+                            matching_json=json.dumps(matching, ensure_ascii=False),
+                            config_revision=task.config_revision,
+                            created_at=datetime.now(timezone.utc).isoformat(),
+                        )
+                        session.add(record)
+                        set_task_status(task, "succeeded")
+                        task.output_text = None
+                        task.record_json = json.dumps(
+                            {
+                                "id": record_id,
+                                "type": "job_matching",
+                                "resume_id": task.resume_id,
+                                "job_target_id": task.job_target_id,
+                                "raw_revision": task.raw_revision,
+                                "structure_revision": structure_revision,
+                                "input_snapshot": snapshot,
+                                "target_snapshot": target_snapshot,
+                                "matching": matching,
+                                "config_revision": task.config_revision,
+                            },
+                            ensure_ascii=False,
+                        )
+            await session.commit()
+    except httpx.TimeoutException:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+    except ValueError as error:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = str(error) or "模型返回的匹配结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+    except httpx.HTTPError:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型返回的匹配结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+
+
+@app.post("/api/matching-tasks")
+async def create_matching_task(payload: MatchingInput) -> dict[str, Any]:
+    """创建匹配任务（需外发确认）：固定输入快照与所选岗位目标，返回 task_id。"""
+    async with SessionFactory() as session:
+        config, resume, target, snapshot = await matching_request_context(session, payload)
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="job_matching",
+            resume_id=resume.id,
+            job_target_id=target.id,
+            raw_revision=resume.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            operation_params=json.dumps(
+                {
+                    "section_type": "job_matching",
+                    "job_target_id": target.id,
+                    "allow_identity_info": payload.allow_identity_info,
+                    "structure_revision": resume.structure_revision,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        session.add(task)
+        await session.commit()
+        return {
+            "task_id": task_id,
+            "input_snapshot": snapshot,
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+            "status": "created",
+        }
+
+
+@app.get("/api/matching-tasks/{task_id}")
+async def get_matching_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        config = await session.get(ModelConfigRow, task.config_id)
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "record": json.loads(task.record_json) if task.record_json else None,
+            "error_category": task.error_category,
+            "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "service": config.base_url if config else None,
+            "config_revision": task.config_revision,
+        }
+
+
+@app.get("/api/matching-tasks/{task_id}/events")
+async def stream_matching_task(task_id: str) -> StreamingResponse:
+    async def events():
+        for _ in range(sse_poll_iterations()):
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task is None:
+                    yield 'event: error\ndata: {"category":"任务不存在"}\n\n'
+                    return
+                payload = {
+                    "task_id": task.id,
+                    "status": task.status,
+                    "output": task.output_text if task.status == "running" else None,
+                    "record": json.loads(task.record_json) if task.record_json else None,
+                    "error_category": task.error_category,
+                }
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
+                    return
+            await asyncio.sleep(0.25)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status == "running":
+                set_task_status(task, "timeout")
+                task.output_text = None
+                task.record_json = None
+                task.error_category = "生成任务超时"
+                await session.commit()
+        yield 'event: status\ndata: {"status":"timeout","error_category":"生成任务超时"}\n\n'
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
+@app.post("/api/matching-tasks/{task_id}/start")
+async def start_matching_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
+    asyncio.create_task(run_matching_task(task_id))
+    return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/matching-tasks/{task_id}/cancel")
+async def cancel_matching_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "用户已取消"
+            await session.commit()
+        return {"task_id": task.id, "status": task.status}
+
+
+@app.post("/api/matching-tasks/{task_id}/retry")
+async def retry_matching_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        previous = await session.get(GenerationTaskRow, task_id)
+        return await _retry_failed_task(
+            session,
+            previous,
+            task_types=frozenset({"job_matching"}),
+            not_found_detail="找不到可重试的匹配任务。",
+            not_retryable_detail="只有失败的匹配任务可以重试。",
+            no_selected_config_detail="请先选择模型配置后再重试匹配分析。",
+        )
+
+
+def serialize_matching_record(
+    row: MatchingRecordRow,
+    *,
+    resume_name: str | None,
+    current_raw_revision: int | None,
+    current_structure_revision: int | None,
+    current_target: JobTargetRow | None,
+) -> dict[str, Any]:
+    """序列化匹配记录：快照原样保留，输入/目标变更只在读取时标记旧内容。"""
+    target_snapshot = json.loads(row.target_snapshot)
+    input_stale = (
+        current_raw_revision is None
+        or row.raw_revision != current_raw_revision
+        or (current_structure_revision is not None and row.structure_revision != current_structure_revision)
+    )
+    target_stale = current_target is None or any(
+        getattr(current_target, field) != target_snapshot.get(field)
+        for field in ("position_name", "jd", "company")
+    )
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "type": "job_matching",
+        "created_at": row.created_at,
+        "resume_id": row.resume_id,
+        "resume_name": resume_name,
+        "job_target_id": row.job_target_id,
+        "raw_revision": row.raw_revision,
+        "structure_revision": row.structure_revision,
+        "config_revision": row.config_revision,
+        "input_snapshot": json.loads(row.input_snapshot),
+        "target_snapshot": target_snapshot,
+        "matching": json.loads(row.matching_json),
+        "input_stale": input_stale,
+        "target_stale": target_stale,
+    }
+
+
+@app.get("/api/matching-records")
+async def list_matching_records(job_target_id: int | None = None) -> dict[str, Any]:
+    """当前选中版本的匹配记录列表，可按岗位目标筛选；按创建时间倒序。"""
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": [], "resume_id": None, "resume_name": None}
+        statement = select(MatchingRecordRow).where(MatchingRecordRow.resume_id == selected.id)
+        if job_target_id is not None:
+            statement = statement.where(MatchingRecordRow.job_target_id == job_target_id)
+        rows = (
+            (await session.execute(statement.order_by(MatchingRecordRow.created_at.desc(), MatchingRecordRow.id.desc())))
+            .scalars()
+            .all()
+        )
+        version = await session.get(ResumeVersionRow, selected.id)
+        records = []
+        for row in rows:
+            target = await session.get(JobTargetRow, row.job_target_id)
+            records.append(
+                serialize_matching_record(
+                    row,
+                    resume_name=selected.name,
+                    current_raw_revision=version.raw_revision if version else None,
+                    current_structure_revision=version.structure_revision if version else None,
+                    current_target=target,
+                )
+            )
+        return {"records": records, "resume_id": selected.id, "resume_name": selected.name}
+
+
+@app.get("/api/matching-records/{record_id}")
+async def get_matching_record(record_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await session.get(MatchingRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="匹配记录不存在。")
+        version = await session.get(ResumeVersionRow, row.resume_id) if row.resume_id is not None else None
+        target = await session.get(JobTargetRow, row.job_target_id)
+        return {
+            "record": serialize_matching_record(
+                row,
+                resume_name=version.name if version else None,
+                current_raw_revision=version.raw_revision if version else None,
+                current_structure_revision=version.structure_revision if version else None,
+                current_target=target,
+            )
+        }
 
 
 @app.get("/api/results")
@@ -2546,7 +3188,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
-    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow, ResumeSourceFileRow):
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, MatchingRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow, ResumeSourceFileRow):
         await session.execute(delete(model).where(model.resume_id == version_id))
     was_selected = target.is_selected
     await session.delete(target)
@@ -2619,6 +3261,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             "is_last": len(versions) <= 1,
             "optimization_records": await count_of(OptimizationRecordRow),
             "diagnosis_records": await count_of(DiagnosisRecordRow),
+            "matching_records": await count_of(MatchingRecordRow),
             "tasks": task_count,
             "running_tasks": len(running),
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
@@ -2660,6 +3303,8 @@ async def clear_all_local_data() -> dict[str, Any]:
         for row in (await session.execute(select(OptimizationRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(DiagnosisRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(MatchingRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(JobTargetRow))).scalars().all():
             await session.delete(row)

@@ -48,6 +48,7 @@ async def client():
             "generation_tasks",
             "optimization_records",
             "diagnosis_records",
+            "matching_records",
             "model_configs",
             "current_resume",
             "resume_versions",
@@ -239,7 +240,8 @@ async def test_delete_impact_preview_and_cascade(client: AsyncClient, mock_opena
     assert impact["target"]["position_name"] == "产品经理"
     assert impact["tasks"] == 0  # 无任务绑定该目标
     assert impact["running_tasks"] == 0
-    assert impact["bound_records"] == {}
+    # 工单 08 起 matching_records 有 job_target_id 绑定列，动态发现后恒出现（此处为 0 条）
+    assert all(count == 0 for count in impact["bound_records"].values())
 
     resp = await client.delete(f"/api/job-targets/{doomed['id']}")
     assert resp.status_code == 200, resp.text

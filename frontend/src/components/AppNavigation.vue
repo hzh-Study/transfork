@@ -383,6 +383,7 @@ function targetJdPreview(target: JobTarget) {
     <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-5 py-3 sm:px-8">
       <RouterLink to="/" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">简历</RouterLink>
       <RouterLink to="/diagnosis" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">全文诊断</RouterLink>
+      <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
       <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
       <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
       <div class="ml-auto flex items-center gap-2">
@@ -642,6 +643,7 @@ function targetJdPreview(target: JobTarget) {
       <ul class="mt-3 list-disc space-y-1 pl-6 text-sm text-slate-700" aria-label="将一并删除的数据">
         <li>优化记录：{{ impact.optimization_records }} 条</li>
         <li>诊断记录：{{ impact.diagnosis_records }} 条</li>
+        <li>匹配记录：{{ impact.matching_records ?? 0 }} 条</li>
         <li>生成任务：{{ impact.tasks }} 个（含输入快照 {{ impact.input_snapshots }} 份）</li>
         <li>其中运行中任务：{{ impact.running_tasks }} 个（将先取消并清除部分输出）</li>
         <li>修改历史：{{ impact.edit_history ?? 0 }} 条</li>

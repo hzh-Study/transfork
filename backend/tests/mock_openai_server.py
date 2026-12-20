@@ -8,6 +8,8 @@
 - stream_slow  ：流式按 chunk_interval 慢速发 chunk，共 chunk_count 个后发 [DONE]
 - stream_hang  ：流式按 chunk_interval 永久发 chunk，不发 [DONE]（用于 SSE 超时路径）
 - diagnosis_drifted：流式返回真实模型常见漂移形态的诊断 JSON（无 key、severity、综合分两位小数、围栏包裹）
+- matching_ok          ：流式返回完整岗位匹配 JSON + [DONE]（三维均评分）
+- matching_insufficient：流式返回岗位匹配 JSON，技能维 score=null（信息不足，不算综合分）
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -70,6 +72,60 @@ def _drifted_diagnosis_payload() -> str:
     scores = [d["score"] for d in payload["dimensions"]]
     payload["overall_score"] = round(sum(scores) / 3, 2)
     return "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+MATCHING_OK: dict[str, Any] = {
+    "dimensions": [
+        {
+            "key": "keyword_match",
+            "name": "关键词匹配",
+            "score": 80,
+            "basis": "依据 JD 任职要求关键词与简历条目用词的可核对对应判断",
+            "jd_evidence": ["任职要求：5 年以上经验"],
+            "resume_evidence": ["工作经历 · 条目 1：星河科技｜工程师"],
+        },
+        {
+            "key": "experience_match",
+            "name": "经历匹配",
+            "score": 70,
+            "basis": "依据 JD 岗位职责与简历工作经历内容的可核对重合判断",
+            "jd_evidence": ["负责团队核心页面开发"],
+            "resume_evidence": ["工作经历 · 条目 1：负责服务开发"],
+        },
+        {
+            "key": "skill_match",
+            "name": "技能匹配",
+            "score": 90,
+            "basis": "依据 JD 所需技能与简历技能清单的可核对对应判断",
+            "jd_evidence": ["团队核心页面开发"],
+            "resume_evidence": ["技能清单：Python"],
+        },
+    ],
+    "overall_score": 80.0,
+    "matched_keywords": [
+        {"term": "服务开发", "resume_evidence": "工作经历 · 条目 1"},
+    ],
+    "missing_keywords": ["页面开发"],
+    "matched_skills": [
+        {"term": "Python", "resume_evidence": "技能清单"},
+    ],
+    "missing_skills": ["React"],
+    "missing_requirements": ["5 年以上经验"],
+    "disclaimer": "匹配分析是辅助判断，不预测招聘或录用结果。",
+}
+
+
+def _matching_payload(insufficient: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = json.loads(json.dumps(MATCHING_OK))
+    if insufficient:
+        payload["dimensions"][2]["score"] = None
+        payload["dimensions"][2]["basis"] = "发送内容中的技能信息无法与 JD 技能要求建立可核对对应。"
+        payload["dimensions"][2]["resume_evidence"] = []
+        payload["overall_score"] = None
+    else:
+        scores = [d["score"] for d in payload["dimensions"]]
+        payload["overall_score"] = sum(scores) / 3
+    return payload
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -143,6 +199,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if mode == "diagnosis_drifted":
             full = _drifted_diagnosis_payload()
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode in {"matching_ok", "matching_insufficient"}:
+            full = json.dumps(_matching_payload(insufficient=mode == "matching_insufficient"), ensure_ascii=False)
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])

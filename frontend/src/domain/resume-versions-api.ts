@@ -24,6 +24,7 @@ export type ResumeVersionImpact = {
   is_last: boolean
   optimization_records: number
   diagnosis_records: number
+  matching_records?: number
   tasks: number
   running_tasks: number
   input_snapshots: number
