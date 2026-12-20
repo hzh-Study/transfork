@@ -118,3 +118,23 @@ def test_overall_far_from_mean_still_rejected():
     payload["overall_score"] = 50
     with pytest.raises(ValueError, match="综合分"):
         extract_json_diagnosis(json_text(payload))
+
+
+def test_system_prompt_names_every_required_field():
+    """提示词必须点名每个必填字段——真模型三轮失败的根因就是提示词欠指定，此为机械护栏。"""
+    from app.main import diagnosis_system_prompt
+
+    prompt = diagnosis_system_prompt()
+    for needle in (
+        "key 字段",
+        "priority 字段",
+        "structure_completeness",
+        "quantified_content",
+        "professional_language",
+        "evidence[]",
+        "basis",
+        "location、problem、reason、suggestion",
+        "overall_score",
+        "不是招聘结果预测",
+    ):
+        assert needle in prompt, f"诊断提示词缺少: {needle}"

@@ -241,7 +241,9 @@ async def test_optimization_truncated_response_fails_and_clears_output(client, m
 
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
-    assert body["error_category"] == "模型服务未返回完整结果"
+    # 截断体触发 JSON 解析错误，按 US67 透传脱敏的解析详情（不再是笼统的通用文案）
+    assert body["error_category"], "失败必须携带可诊断的错误类别"
+    assert "模型服务未返回完整结果" not in body["error_category"]
     assert body["output"] is None
 
     task = await get_task(created["task_id"])

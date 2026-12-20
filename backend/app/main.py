@@ -846,6 +846,23 @@ DIAGNOSIS_RUBRIC = {
 }
 
 
+def diagnosis_system_prompt() -> str:
+    """诊断系统提示词。独立成函数：测试可断言字段名完整，探测/工具可直接 import 复用（勿拷贝）。"""
+    return (
+        "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。"
+        "不要编造事实、数字、时间、技能、经历或招聘结论。"
+        "严格返回 JSON：三个固定维度，每个维度对象必须含 key 字段"
+        "（只能是 structure_completeness、quantified_content、professional_language 之一）、"
+        "name（中文名称）、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
+        "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
+        "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
+        "issues[] 按 high、medium、low 排序，每条必须含 priority 字段"
+        "（只能是 high、medium、low）、location、problem、reason、suggestion。"
+        "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
+        + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
+    )
+
+
 def full_resume_snapshot(parsed: dict[str, Any], allow_identity_info: bool) -> dict[str, Any]:
     def filter_text(value: str) -> str:
         return value if allow_identity_info else filter_identity_info(value, False)
@@ -1138,22 +1155,7 @@ async def run_diagnosis_task(task_id: str) -> None:
         request_body = {
             "model": model_name,
             "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。"
-                        "不要编造事实、数字、时间、技能、经历或招聘结论。"
-                        "严格返回 JSON：三个固定维度，每个维度对象必须含 key 字段"
-                        "（只能是 structure_completeness、quantified_content、professional_language 之一）、"
-                        "name（中文名称）、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
-                        "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
-                        "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
-                        "issues[] 按 high、medium、low 排序，每条必须含 priority 字段"
-                        "（只能是 high、medium、low）、location、problem、reason、suggestion。"
-                        "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
-                        + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
-                    ),
-                },
+                {"role": "system", "content": diagnosis_system_prompt()},
                 {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)},
             ],
             "stream": True,
@@ -1247,7 +1249,18 @@ async def run_diagnosis_task(task_id: str) -> None:
                 task.record_json = None
                 task.output_text = None
                 await session.commit()
-    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+    except ValueError as error:
+        # ValueError 全部为固定文案（校验规则/完成信号/HTTP 类别）或 JSON 解析位置信息，
+        # 不含简历正文与密钥——按 US67 作为脱敏技术详情直接透传，让失败可自我诊断。
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = str(error) or "模型返回的诊断结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+    except httpx.HTTPError:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status not in {"cancelled", "succeeded", "timeout"}:
@@ -1366,7 +1379,16 @@ async def run_optimization_task(task_id: str) -> None:
                 task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
                 task.output_text = None
                 await session.commit()
-    except (httpx.HTTPError, ValueError):
+    except ValueError as error:
+        # 固定文案（如“模型响应没有完整内容”）或 JSON 解析位置，脱敏可透传（US67）。
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = str(error) or "模型服务未返回完整结果"
+                task.output_text = None
+                await session.commit()
+    except httpx.HTTPError:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             if task and task.status not in {"cancelled", "succeeded", "timeout"}:
