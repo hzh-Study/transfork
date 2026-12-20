@@ -1,18 +1,33 @@
 # 依赖更新守护：GitHub Actions（SHA 钉住后的版本注释由它维护）、npm、pip。
-# 每周检查，PR 走完整 CI（frontend/backend/e2e/workflow-lint）后再由人工合并。
+# 每周检查，PR 走完整 CI（workflow-lint/frontend/backend/e2e）后再由人工合并。
+# Dependabot 会同时改写 requirements.lock.txt（匹配 requirements*.txt），保持锁同步。
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: pip
     directory: /backend
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # PyMySQL 1.2.x 改了 ping(reconnect) 默认值，与 SQLAlchemy2.0.40+aiomysql
+      # 的 pool_pre_ping 不兼容（本仓库曾因此全站500）。等 SQLAlchemy 适配后再放开。
+      - dependency-name: pymysql
+        versions: [">1.1.3"]

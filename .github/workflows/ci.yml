@@ -95,7 +95,7 @@ jobs:
       - name: Start FastAPI backend
         run: |
           python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 > uvicorn-e2e.log 2>&1 &
-          for i in $(seq 30); do curl -sf http://127.0.0.1:8000/api/health > /dev/null && break; sleep 1; done
+          for _ in $(seq 30); do curl -sf http://127.0.0.1:8000/api/health > /dev/null && break; sleep 1; done
           curl -sf http://127.0.0.1:8000/api/health > /dev/null
       - name: Playwright E2E (real backend)
         run: npx playwright test --workers=1
