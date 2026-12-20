@@ -9,3 +9,4 @@ __pycache__/
 .venv/
 .env
 !.env.example
+isolated-e2e-backend.log
