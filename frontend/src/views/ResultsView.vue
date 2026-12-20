@@ -5,8 +5,12 @@ import type { CurrentResumeSource, OptimizationResult, ResultRecord } from '../d
 import { fetchResumeDocument } from '../domain/export-api'
 import { listRunningTasks } from '../domain/resume-versions-api'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
+import { useSuggestionsStore } from '../stores/suggestions'
+import SuggestionReviewDialog from '../components/SuggestionReviewDialog.vue'
 
 const versionsStore = useResumeVersionsStore()
+const suggestionsStore = useSuggestionsStore()
+const showSuggestionReview = ref(false)
 
 const records = ref<ResultRecord[]>([])
 const loading = ref(false)
@@ -79,7 +83,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [resultRecords, resume] = await Promise.all([listResults(), getCurrentResumeForExport(), versionsStore.load()])
+    const [resultRecords, resume] = await Promise.all([listResults(), getCurrentResumeForExport(), versionsStore.load(), suggestionsStore.load()])
     records.value = resultRecords
     currentResume.value = resume
     // 结果按当前选中简历版本过滤；显示所属版本名称与跨版本运行数量
@@ -190,6 +194,17 @@ function exportSelectedOptimization() {
     <header class="mb-8 border-b border-slate-200 pb-6">
       <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">结果记录</h1><p class="mt-2 text-slate-600">优化记录和诊断记录按各自的使用边界查看；结果不自动写回当前简历。</p>
       <p class="mt-2 text-sm text-slate-700">当前选中版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）<span v-if="runningCount > 0" class="ml-2 text-teal-700">全局运行中任务：{{ runningCount }}</span></p>
+      <div class="mt-4 flex flex-wrap items-center gap-3">
+        <el-button
+          type="primary"
+          plain
+          data-testid="open-suggestion-review"
+          @click="showSuggestionReview = true"
+        >
+          确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）
+        </el-button>
+        <span class="text-xs text-slate-500">逐条接受、拒绝、编辑或合并优化建议；只有确认的内容才写入当前版本。</span>
+      </div>
     </header>
     <p v-if="error" role="status" class="mb-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{{ error }}</p>
     <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(360px,0.9fr)]">
@@ -228,5 +243,7 @@ function exportSelectedOptimization() {
         <el-button type="danger" @click="confirmDelete">确认删除</el-button>
       </template>
     </el-dialog>
+
+    <SuggestionReviewDialog v-model="showSuggestionReview" />
   </main>
 </template>

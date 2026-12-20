@@ -168,6 +168,12 @@ class OptimizationRecordRow(Base):
     output_text: Mapped[str] = mapped_column(Text, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False, default=1)
+    # 工单 04：建议处理状态独立保存在记录上（JSON：suggestion_id → {state, decided_at}）；
+    # input_snapshot / output_text 等原始内容保持不可变。
+    suggestion_states: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 本记录最近一次写入后的结构版本（ADR-0002 structure_revision）；
+    # 用于区分“结构变化仅来自本记录的接受写入”与“外部编辑/重解析/回退”。
+    applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -640,6 +646,15 @@ async def lifespan(_: FastAPI):
         if "created_at" not in optimization_names:
             await connection.exec_driver_sql(
                 "ALTER TABLE optimization_records ADD COLUMN created_at VARCHAR(40) NOT NULL DEFAULT ''"
+            )
+        # 工单 04：建议处理状态与本记录最近写入后的结构版本
+        if "suggestion_states" not in optimization_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE optimization_records ADD COLUMN suggestion_states TEXT NULL"
+            )
+        if "applied_structure_revision" not in optimization_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE optimization_records ADD COLUMN applied_structure_revision INT NULL"
             )
         await connection.exec_driver_sql(
             "UPDATE optimization_records SET created_at = CONCAT('legacy-', id) WHERE created_at = ''"
@@ -1344,7 +1359,12 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
             config_revision=config.config_revision,
             input_snapshot=json.dumps(snapshot, ensure_ascii=False),
             operation_params=json.dumps(
-                {"operation": "full_resume_polish", "allow_identity_info": payload.allow_identity_info},
+                {
+                    "operation": "full_resume_polish",
+                    "allow_identity_info": payload.allow_identity_info,
+                    # 工单 04：记录绑定创建时结构版本（完成时原样落库）
+                    "structure_revision": resume.structure_revision,
+                },
                 ensure_ascii=False,
             ),
         )
@@ -1486,6 +1506,8 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
                     "entry_index": payload.entry_index,
                     "additional_request": payload.additional_request,
                     "target_position": target_position or None,
+                    # 工单 04：记录绑定创建时结构版本（完成时原样落库）
+                    "structure_revision": resume.structure_revision,
                 },
                 ensure_ascii=False,
             ),
@@ -2383,6 +2405,9 @@ async def get_optimization_record(record_id: str) -> dict[str, Any]:
                 "input_snapshot": snapshot,
                 "output": row.output_text,
                 "config_revision": row.config_revision,
+                # 工单 04：处理状态独立保存在记录上；原始建议/结果（snapshot/output）保持不可变
+                "suggestion_states": record_suggestion_states(row),
+                "suggestions": derive_record_suggestions(row),
             }
         }
 
@@ -3417,3 +3442,368 @@ async def export_resume_document(payload: ResumeDocumentExportPayload) -> Respon
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# 工单 04：确认 AI 优化建议（逐条接受/拒绝/编辑/合并与批量确认）
+# ---------------------------------------------------------------------------
+# 建议从不可变的优化记录内容（input_snapshot + output_text）确定性派生；
+# 处理状态独立保存在记录的 suggestion_states 列，不改写原始建议与结果。
+# 写入目标只可能是已识别的模块/条目；未识别内容永远不是建议写回单元。
+
+
+def record_suggestion_states(record: OptimizationRecordRow) -> dict[str, dict[str, Any]]:
+    """读取记录上独立保存的建议处理状态（坏数据按空处理，不影响原始内容）。"""
+    if not record.suggestion_states:
+        return {}
+    try:
+        parsed = json.loads(record.suggestion_states)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def suggestion_unit_key(section_type: str, entry_index: int) -> str:
+    """建议稳定标识：绑定创建时的模块与条目序号。"""
+    return f"{section_type}#{entry_index}"
+
+
+def derive_record_suggestions(record: OptimizationRecordRow) -> list[dict[str, Any]]:
+    """从记录的输入快照与结果派生结构化建议列表（确定性、可重复计算）。
+
+    - 单条经历优化：快照绑定一个条目，结果整段作为该条目的建议文本；
+    - 全文润色：结果按模块类型对齐创建时快照，仅对有差异的已识别条目形成建议；
+      输出中的未识别片段与快照中的未识别内容都不派生建议（非写回目标）。
+    """
+    try:
+        snapshot = json.loads(record.input_snapshot)
+    except (TypeError, ValueError):
+        return []
+    output = record.output_text or ""
+    if not output.strip():
+        return []
+    suggestions: list[dict[str, Any]] = []
+
+    def push(section_type: str, entry_index: int, original: Any, proposed: Any) -> None:
+        original_text = str(original)
+        proposed_text = str(proposed)
+        if proposed_text == original_text:
+            return
+        suggestions.append(
+            {
+                "id": suggestion_unit_key(section_type, entry_index),
+                "section_type": section_type,
+                "section_title": LABELS.get(section_type, section_type),
+                "entry_index": entry_index,
+                "original_text": original_text,
+                "proposed_text": proposed_text,
+            }
+        )
+
+    if record.operation_type == "entry_optimization":
+        section_type = str(snapshot.get("section_type") or "")
+        if section_type:
+            push(section_type, int(snapshot.get("entry_index") or 0), snapshot.get("entry_text") or "", output)
+        return suggestions
+
+    if record.operation_type == "full_resume_polish":
+        try:
+            proposed_parsed = parse_resume(output)
+        except ValueError:
+            return []
+        proposed_sections = {
+            str(section.get("type")): section
+            for section in proposed_parsed.get("sections") or []
+            if section.get("type")
+        }
+        for section in snapshot.get("sections") or []:
+            section_type = str(section.get("type") or "")
+            if not section_type:
+                continue
+            proposed_entries = (proposed_sections.get(section_type) or {}).get("entries") or []
+            for index, original in enumerate(section.get("entries") or []):
+                if index >= len(proposed_entries):
+                    break
+                push(section_type, index, original, proposed_entries[index])
+        return suggestions
+
+    return suggestions
+
+
+def suggestion_conflict(
+    record: OptimizationRecordRow, suggestion: dict[str, Any], selected: ResumeVersionRow | None
+) -> dict[str, Any]:
+    """建议可否写回的冲突判定（工单 04 第 6 条）。
+
+    绑定：创建时简历版本 + 结构版本 + 目标条目。条目被编辑/删除/重解析/回退、
+    结构版本不匹配、版本不匹配或结构过期都会阻止写入并给出下一步提示。
+    """
+    if selected is None:
+        return {"blocked": True, "reason": "当前没有已保存的简历版本，请先录入简历。"}
+    if record.resume_id != selected.id:
+        return {"blocked": True, "reason": "该建议属于其他简历版本，请切换到对应版本后再处理。"}
+    if selected.parsed_from_raw_revision != selected.raw_revision:
+        return {"blocked": True, "reason": "原始简历文本已修改，过期结构化内容不可接受建议，请先重新解析。"}
+    allowed = {record.structure_revision}
+    if record.applied_structure_revision is not None:
+        allowed.add(record.applied_structure_revision)
+    if selected.structure_revision not in allowed:
+        return {
+            "blocked": True,
+            "reason": "简历结构已变化（条目可能已被编辑、删除、重解析或回退），请刷新后重新处理或重新发起优化。",
+        }
+    try:
+        parsed = json.loads(selected.parsed_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    section = next(
+        (item for item in parsed.get("sections") or [] if item.get("type") == suggestion["section_type"]),
+        None,
+    )
+    entries = (section or {}).get("entries") or []
+    if int(suggestion["entry_index"]) >= len(entries):
+        return {"blocked": True, "reason": "目标条目已被删除，建议不能覆盖新内容，请重新发起优化。"}
+    return {"blocked": False, "reason": None}
+
+
+def optimization_record_title(record: OptimizationRecordRow) -> str:
+    """记录标题（与结果列表一致的自动生成标题）。"""
+    try:
+        snapshot = json.loads(record.input_snapshot)
+    except (TypeError, ValueError):
+        snapshot = {}
+    if record.operation_type == "entry_optimization":
+        section_type = str(snapshot.get("section_type") or "")
+        title = LABELS.get(section_type, section_type)
+        return f"单条经历优化 · {title} · 条目 {int(snapshot.get('entry_index') or 0) + 1}"
+    return "全文润色 · 全部模块"
+
+
+@app.get("/api/suggestions/pending")
+async def list_pending_suggestions() -> dict[str, Any]:
+    """当前选中简历版本的建议确认面：全部优化记录派生的建议及其处理状态与冲突。"""
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        rows: list[OptimizationRecordRow] = []
+        if selected is not None:
+            rows = list(
+                (
+                    await session.execute(
+                        select(OptimizationRecordRow)
+                        .where(OptimizationRecordRow.resume_id == selected.id)
+                        .order_by(OptimizationRecordRow.created_at.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        section_order: dict[str, int] = {}
+        if selected is not None and selected.parsed_json:
+            try:
+                for position, section in enumerate(json.loads(selected.parsed_json).get("sections") or []):
+                    section_order[str(section.get("type"))] = position
+            except (TypeError, ValueError):
+                section_order = {}
+        suggestions: list[dict[str, Any]] = []
+        counts = {"pending": 0, "accepted": 0, "rejected": 0, "edited": 0}
+        for record in rows:
+            states = record_suggestion_states(record)
+            for item in derive_record_suggestions(record):
+                state_entry = states.get(item["id"]) or {}
+                state = str(state_entry.get("state") or "pending")
+                if state not in counts:
+                    state = "pending"
+                counts[state] += 1
+                suggestion = {
+                    "id": item["id"],
+                    "record_id": record.id,
+                    "record_type": record.operation_type,
+                    "record_title": optimization_record_title(record),
+                    "record_created_at": record.created_at,
+                    "resume_id": record.resume_id,
+                    "structure_revision": record.structure_revision,
+                    "section_type": item["section_type"],
+                    "section_title": item["section_title"],
+                    "entry_index": item["entry_index"],
+                    "original_text": item["original_text"],
+                    "proposed_text": item["proposed_text"],
+                    "state": state,
+                    "decided_at": state_entry.get("decided_at"),
+                    "conflict": suggestion_conflict(record, item, selected),
+                }
+                suggestions.append(suggestion)
+        suggestions.sort(
+            key=lambda item: (
+                section_order.get(item["section_type"], len(section_order)),
+                item["entry_index"],
+                item["record_created_at"],
+            )
+        )
+        return {
+            "version": serialize_version(selected) if selected is not None else None,
+            "suggestions": suggestions,
+            "counts": counts,
+        }
+
+
+class SuggestionActionInput(BaseModel):
+    record_id: str
+    suggestion_id: str
+    action: Literal["accept", "reject", "edit"]
+    # accept 不带 text → 采用建议文本；edit 必须带 text；合并时各条目携带同一最终文本
+    text: str | None = Field(default=None, max_length=50_000)
+
+
+class SuggestionApplyInput(BaseModel):
+    actions: list[SuggestionActionInput] = Field(min_length=1)
+
+
+def summarize_suggestion_write(units: list[tuple[str, int]], merged: bool) -> str:
+    parts = [f"〈{LABELS.get(section_type, section_type)}〉条目 {entry_index + 1}" for section_type, entry_index in units]
+    verb = "合并并接受 AI 建议" if merged else "接受 AI 建议"
+    return f"{verb}：" + "、".join(parts)
+
+
+@app.post("/api/suggestions/apply")
+async def apply_suggestion_actions(payload: SuggestionApplyInput) -> dict[str, Any]:
+    """逐条接受/拒绝/编辑、同条目合并与批量确认的统一写入口（工单 04）。
+
+    - 只有 accept / edit 产生结构写入；写入目标仅限已识别的模块/条目，
+      未识别内容不参与写回；一次调用内的全部写入合并为一次结构保存，
+      恰好调用一次 record_edit_history（一次批量写入只生成一条修改历史）；
+    - reject 只翻转记录上独立保存的处理状态，不写简历、不留历史；
+    - 冲突（版本不匹配、结构变化、条目被编辑/删除、结构过期）整体阻止本次
+      调用并返回下一步提示，已保存的处理状态保持不变。
+    """
+    async with SessionFactory() as session:
+        selected = await require_selected_version(session)
+
+        records: dict[str, OptimizationRecordRow] = {}
+        for action in payload.actions:
+            if action.record_id in records:
+                continue
+            record = await session.get(OptimizationRecordRow, action.record_id)
+            if record is None:
+                raise HTTPException(status_code=404, detail="优化记录不存在。")
+            records[action.record_id] = record
+
+        # 每条动作解析到具体建议，校验状态与（写入动作的）冲突
+        resolved: list[tuple[SuggestionActionInput, OptimizationRecordRow, dict[str, Any]]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for action in payload.actions:
+            key = (action.record_id, action.suggestion_id)
+            if key in seen_keys:
+                raise HTTPException(status_code=422, detail="同一条建议在一次操作中重复出现。")
+            seen_keys.add(key)
+            record = records[action.record_id]
+            suggestion = next(
+                (item for item in derive_record_suggestions(record) if item["id"] == action.suggestion_id),
+                None,
+            )
+            if suggestion is None:
+                raise HTTPException(status_code=404, detail="建议不存在。")
+            state = str((record_suggestion_states(record).get(action.suggestion_id) or {}).get("state") or "pending")
+            if state != "pending":
+                raise HTTPException(status_code=409, detail="该建议已处理，请刷新后查看最新状态。")
+            if action.action in {"accept", "edit"}:
+                conflict = suggestion_conflict(record, suggestion, selected)
+                if conflict["blocked"]:
+                    raise HTTPException(status_code=409, detail=conflict["reason"])
+                if action.action == "edit" and not (action.text or "").strip():
+                    raise HTTPException(status_code=422, detail="编辑后的确认内容不能为空。")
+            resolved.append((action, record, suggestion))
+
+        # 写入动作按结构化单元（模块+条目）分组：同条目多条建议 = 合并为一次最终编辑；
+        # reject 动作只翻状态，不进入写入分组
+        write_groups: dict[tuple[str, int], list[tuple[SuggestionActionInput, OptimizationRecordRow, dict[str, Any]]]] = {}
+        for item in resolved:
+            action, _record, suggestion = item
+            if action.action == "reject":
+                continue
+            unit = (suggestion["section_type"], int(suggestion["entry_index"]))
+            write_groups.setdefault(unit, []).append(item)
+
+        final_texts: dict[tuple[str, int], str] = {}
+        merged_units: set[tuple[str, int]] = set()
+        for unit, items in write_groups.items():
+            texts = [
+                action.text if action.text is not None else suggestion["proposed_text"]
+                for action, _record, suggestion in items
+            ]
+            if len(items) > 1:
+                merged_units.add(unit)
+                if any(text != texts[0] for text in texts[1:]):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="同一条目存在多条不同建议，请先合并为一次最终编辑后再确认。",
+                    )
+            final_texts[unit] = texts[0]
+
+        # 正在写入的条目上不得遗留未包含在本次操作中的待处理建议（避免写入后被搁置）
+        if write_groups:
+            pending_on_units: set[tuple[str, int]] = set()
+            for record in (
+                await session.execute(
+                    select(OptimizationRecordRow).where(OptimizationRecordRow.resume_id == selected.id)
+                )
+            ).scalars():
+                states = record_suggestion_states(record)
+                for item in derive_record_suggestions(record):
+                    if str((states.get(item["id"]) or {}).get("state") or "pending") != "pending":
+                        continue
+                    unit = (item["section_type"], int(item["entry_index"]))
+                    if unit in write_groups and (record.id, item["id"]) not in seen_keys:
+                        pending_on_units.add(unit)
+            if pending_on_units:
+                raise HTTPException(
+                    status_code=409,
+                    detail="目标条目还有其他待处理建议，请先合并为一次最终编辑或拒绝后再写入。",
+                )
+
+        now = datetime.now(timezone.utc).isoformat()
+        new_states: dict[str, dict[str, Any]] = {}
+        for action, record, suggestion in resolved:
+            states = record_suggestion_states(record)
+            if action.action == "reject":
+                state = "rejected"
+            else:
+                effective = action.text if action.text is not None else suggestion["proposed_text"]
+                state = "accepted" if effective == suggestion["proposed_text"] else "edited"
+            states[suggestion["id"]] = {"state": state, "decided_at": now}
+            record.suggestion_states = json.dumps(states, ensure_ascii=False)
+            new_states.setdefault(record.id, {})[suggestion["id"]] = state
+
+        wrote = bool(write_groups)
+        if wrote:
+            parsed = json.loads(selected.parsed_json or "{}")
+            sections = parsed.get("sections") or []
+            for (section_type, entry_index), final_text in final_texts.items():
+                section = next((item for item in sections if item.get("type") == section_type), None)
+                entries = (section or {}).get("entries") or []
+                if section is None or entry_index >= len(entries):
+                    raise HTTPException(status_code=409, detail="目标条目已被删除，建议不能覆盖新内容，请重新发起优化。")
+                entries[entry_index] = final_text
+                section["entries"] = entries
+            parsed["sections"] = sections
+            selected.parsed_json = json.dumps(parsed, ensure_ascii=False)
+            selected.structure_revision += 1
+            touch_version(selected)
+            units = sorted(write_groups.keys())
+            await record_edit_history(
+                session,
+                selected,
+                summary=summarize_suggestion_write(units, merged=bool(merged_units)),
+                state=structured_state(parsed),
+            )
+            contributing_ids = {
+                record.id for items in write_groups.values() for _action, record, _suggestion in items
+            }
+            for record_id in contributing_ids:
+                records[record_id].applied_structure_revision = selected.structure_revision
+
+        await session.commit()
+        response: dict[str, Any] = {"wrote": wrote, "states": new_states, "history_added": 1 if wrote else 0}
+        if wrote:
+            await session.refresh(selected)
+            response["resume"] = serialize(selected)
+        return response
