@@ -13,6 +13,10 @@ echo "pre-push: ruff check + format + compileall"
 "$PY" -m ruff format --check backend/
 "$PY" -m compileall -q backend
 
+echo "pre-push: lock 同步 + pip check"
+"$PY" scripts/check-lock-sync.py
+"$PY" -m pip check
+
 echo "pre-push: eslint + vue-tsc"
 npx eslint frontend/src --ext .ts,.vue
 npx vue-tsc --noEmit
