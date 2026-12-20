@@ -26,6 +26,14 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+        # 0.x 的“minor”就是破坏性跳版：2026-12-20 的分组 PR 实测整包
+        # backend+e2e 双红（见 PR #9 关闭说明）。这四个高危包单独出 PR，
+        # 各跑各的 CI——绿的可独立合并，红的单独评估，不连坐。
+        exclude-patterns:
+          - "fastapi"
+          - "uvicorn*"
+          - "sqlalchemy*"
+          - "aiomysql"
     ignore:
       # PyMySQL 1.2.x 改了 ping(reconnect) 默认值，与 SQLAlchemy2.0.40+aiomysql
       # 的 pool_pre_ping 不兼容（本仓库曾因此全站500）。等 SQLAlchemy 适配后再放开。

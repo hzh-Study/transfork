@@ -10,3 +10,4 @@ __pycache__/
 .env
 !.env.example
 isolated-e2e-backend.log
+.tools/

@@ -23,4 +23,14 @@ if git grep -I -nE '^(<{7}|>{7}) ' -- .; then
   exit 1
 fi
 
+# workflow 专用 linter（需 PATH 上有 actionlint 或仓库 .tools/ 二进制；shellcheck 装上后与 CI 能力对等）
+AL_BIN="$(command -v actionlint || true)"
+if [ -z "$AL_BIN" ] && [ -x ".tools/actionlint.exe" ]; then AL_BIN=".tools/actionlint.exe"; fi
+if [ -n "$AL_BIN" ]; then
+  echo "pre-push: actionlint"
+  "$AL_BIN"
+else
+  echo "pre-push: 跳过 actionlint（未找到二进制；CI workflow-lint 仍会兜底）"
+fi
+
 echo "pre-push: 全部通过"
