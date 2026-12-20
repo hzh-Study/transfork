@@ -149,10 +149,14 @@ async function runEntryOptimization(page: Page, entryAriaLabel: string) {
   await dialog.getByRole('button', { name: '关闭' }).click()
 }
 
-async function openSuggestionReview(page: Page) {
-  await page.goto('/results')
+async function openReviewDialog(page: Page) {
   await page.getByTestId('open-suggestion-review').click()
   await expect(page.getByTestId('suggestion-review-dialog')).toBeVisible()
+}
+
+async function openSuggestionReview(page: Page) {
+  await page.goto('/results')
+  await openReviewDialog(page)
 }
 
 async function historyCount(page: Page): Promise<number> {
@@ -397,7 +401,14 @@ controlledModelTest(
     await entry.fill('星河科技｜工程师（未保存的草稿）\n• 负责服务开发')
     await sleep(1200) // 250ms 防抖 + 失败保存
 
-    await openSuggestionReview(page)
+    // 前置条件（带证据断言）：录入页状态徽标显示「未保存」，草稿确实产生
+    await expect(page.getByRole('status').filter({ hasText: '未保存' })).toBeVisible()
+
+    // 未保存草稿是客户端（Pinia）状态：必须走 SPA 导航（真实用户的 RouterLink 路径）。
+    // 整页 goto('/results') 会重建 JS 上下文并重置 store，草稿状态不会跨整页加载存活。
+    await page.getByRole('link', { name: '结果记录' }).click()
+    await expect(page).toHaveURL(/\/results/)
+    await openReviewDialog(page)
     await expect(page.getByTestId('suggestion-draft-blocked')).toContainText('未保存')
     const item = suggestionItem(page, 'work_experience', 0)
     await expect(item.getByRole('button', { name: '接受' })).toBeDisabled()
