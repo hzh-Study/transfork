@@ -163,6 +163,7 @@ const server = http.createServer((req, res) => {
         tasks: versionTasks.length,
         running_tasks: versionTasks.filter((t) => t.status === 'created' || t.status === 'running').length,
         input_snapshots: versionTasks.length,
+        edit_history: 0,
       }))
     } else if (path.match(/^\/api\/resume-versions\/\d+$/) && method === 'DELETE') {
       const id = parseInt(path.split('/')[3])

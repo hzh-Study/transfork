@@ -249,6 +249,26 @@ class ResumeVersionRow(Base):
     )
 
 
+class ResumeHistoryRow(Base):
+    """修改历史（GLOSSARY「修改历史」）：同一简历版本内每次结构化实际写入后的完整状态快照。
+
+    不设数量/时间上限，随所属简历版本删除或清空全部数据时级联删除。
+    """
+
+    __tablename__ = "resume_edit_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    # 写入后的结构版本（ADR-0002 structure_revision），用于对照与展示
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    summary: Mapped[str] = mapped_column(String(400), nullable=False)
+    # 完整结构化状态：{"sections": [...], "unrecognizedSegments": [...]}（不含原文）
+    state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
 class ResumeVersionCreateInput(BaseModel):
     name: str = Field(max_length=200)
     job_category: str | None = Field(default=None, max_length=40)
@@ -704,6 +724,65 @@ async def deselect_other_versions(session: AsyncSession, selected_id: int) -> No
 async def select_version_row(session: AsyncSession, row: ResumeVersionRow) -> None:
     row.is_selected = True
     await deselect_other_versions(session, row.id)
+
+
+def structured_state(parsed: dict[str, Any]) -> dict[str, Any]:
+    """历史快照只保存结构化内容（模块/条目 + 未识别内容），不携带原始简历文本。"""
+    return {
+        "sections": parsed.get("sections") or [],
+        "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
+    }
+
+
+def summarize_manual_edit(
+    before_sections: list[dict[str, Any]], after_sections: list[dict[str, Any]]
+) -> str:
+    """手动结构化编辑的变更摘要：按模块列出新增/删除/更新。"""
+
+    def entries_by_type(sections: list[dict[str, Any]]) -> dict[str, list[str]]:
+        return {
+            str(section.get("type")): list(section.get("entries") or [])
+            for section in sections
+        }
+
+    old = entries_by_type(before_sections)
+    new = entries_by_type(after_sections)
+    parts: list[str] = []
+    for section_type in dict.fromkeys([*old.keys(), *new.keys()]):
+        title = LABELS.get(section_type, section_type)
+        if section_type not in old:
+            if new[section_type]:
+                parts.append(f"新增〈{title}〉")
+        elif section_type not in new:
+            parts.append(f"删除〈{title}〉")
+        elif old[section_type] != new[section_type]:
+            parts.append(f"更新〈{title}〉")
+    if not parts:
+        return "手动编辑结构化简历"
+    return "手动编辑结构化简历：" + "、".join(parts)
+
+
+async def record_edit_history(
+    session: AsyncSession,
+    row: ResumeVersionRow,
+    *,
+    summary: str,
+    state: dict[str, Any],
+) -> ResumeHistoryRow:
+    """修改历史写入接缝：所有结构化实际写入路径统一经此记录一条完整状态快照。
+
+    每次调用产生恰好一条历史（工单 04 的批量接受建议在单次结构写入后
+    只调用一次本函数，即可保证一次批量写入只生成一条历史）。
+    调用方负责先完成结构写入并递增 row.structure_revision。
+    """
+    entry = ResumeHistoryRow(
+        resume_id=row.id,
+        structure_revision=row.structure_revision,
+        summary=summary[:400],
+        state_json=json.dumps(state, ensure_ascii=False),
+    )
+    session.add(entry)
+    return entry
 
 
 def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
@@ -2093,7 +2172,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
-    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow):
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow, ResumeHistoryRow):
         await session.execute(delete(model).where(model.resume_id == version_id))
     was_selected = target.is_selected
     await session.delete(target)
@@ -2148,6 +2227,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             "running_tasks": len(running),
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
             "input_snapshots": task_count,
+            "edit_history": await count_of(ResumeHistoryRow),
         }
 
 
@@ -2186,6 +2266,8 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(row)
         for task in (await session.execute(select(GenerationTaskRow))).scalars().all():
             await session.delete(task)
+        for entry in (await session.execute(select(ResumeHistoryRow))).scalars().all():
+            await session.delete(entry)
         for version in (await session.execute(select(ResumeVersionRow))).scalars().all():
             await session.delete(version)
         legacy = await current_row(session)
@@ -2404,6 +2486,10 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
                 parsed_from_raw_revision=1,
             )
             session.add(row)
+            await session.flush()
+            await record_edit_history(
+                session, row, summary="首次保存并解析结构化内容", state=structured_state(parsed)
+            )
         else:
             row.raw_revision += 1
             row.raw_text = payload.raw_text
@@ -2416,6 +2502,12 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
                 row.parse_error = None
                 row.structure_revision += 1
                 row.parsed_from_raw_revision = row.raw_revision
+                await record_edit_history(
+                    session,
+                    row,
+                    summary="保存原文并重新解析结构化内容",
+                    state=structured_state(parsed),
+                )
             touch_version(row)
         await session.commit()
         await session.refresh(row)
@@ -2447,10 +2539,17 @@ async def save_structured_resume(payload: StructuredResumeInput) -> dict[str, An
         if row.parsed_from_raw_revision != row.raw_revision:
             raise HTTPException(status_code=409, detail="原始简历文本已修改，过期结构化内容不可编辑。")
         parsed = json.loads(row.parsed_json or "{}")
+        before_sections = parsed.get("sections") or []
         parsed["sections"] = payload.sections
         row.parsed_json = json.dumps(parsed, ensure_ascii=False)
         row.structure_revision += 1
         touch_version(row)
+        await record_edit_history(
+            session,
+            row,
+            summary=summarize_manual_edit(before_sections, payload.sections),
+            state=structured_state(parsed),
+        )
         await session.commit()
         return {"resume": serialize(row)}
 
@@ -2499,6 +2598,10 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
                 parsed_from_raw_revision=1,
             )
             session.add(row)
+            await session.flush()
+            await record_edit_history(
+                session, row, summary="首次保存并解析结构化内容", state=structured_state(parsed)
+            )
         else:
             if payload.raw_revision != row.raw_revision or payload.structure_revision != row.structure_revision:
                 raise HTTPException(status_code=409, detail="简历内容已变化，请重新预览后确认替换。")
@@ -2510,6 +2613,12 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
             row.parse_error = None
             row.parsed_from_raw_revision = row.raw_revision
             touch_version(row)
+            await record_edit_history(
+                session,
+                row,
+                summary="确认重解析替换结构化内容",
+                state=structured_state(parsed),
+            )
         await session.commit()
         await session.refresh(row)
         return {"resume": serialize(row)}
@@ -2537,5 +2646,109 @@ async def retry_parse_current_resume() -> dict[str, Any]:
         row.parse_status = "parsed"
         row.parse_error = None
         touch_version(row)
+        await record_edit_history(
+            session, row, summary="重试解析生成结构化内容", state=structured_state(parsed)
+        )
         await session.commit()
         return {"resume": serialize(row)}
+
+
+def serialize_history_entry(entry: ResumeHistoryRow) -> dict[str, Any]:
+    return {
+        "id": entry.id,
+        "resume_id": entry.resume_id,
+        "summary": entry.summary,
+        "created_at": entry.created_at,
+        "structure_revision": entry.structure_revision,
+    }
+
+
+async def history_entry_for_selected(
+    session: AsyncSession, entry_id: int
+) -> tuple[ResumeVersionRow, ResumeHistoryRow]:
+    """取当前选中版本下的一条修改历史；不属于当前版本视为不存在。"""
+    row = await require_selected_version(session)
+    entry = await session.get(ResumeHistoryRow, entry_id)
+    if entry is None or entry.resume_id != row.id:
+        raise HTTPException(status_code=404, detail="修改历史条目不存在。")
+    return row, entry
+
+
+@app.get("/api/resume/current/history")
+async def list_resume_history() -> dict[str, Any]:
+    """当前选中简历版本的修改历史（新条目在前），不设数量或时间上限。"""
+    async with SessionFactory() as session:
+        row = await require_selected_version(session)
+        entries = (
+            (
+                await session.execute(
+                    select(ResumeHistoryRow)
+                    .where(ResumeHistoryRow.resume_id == row.id)
+                    .order_by(ResumeHistoryRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {"history": [serialize_history_entry(entry) for entry in entries]}
+
+
+@app.get("/api/resume/current/history/{entry_id}")
+async def get_resume_history_entry(entry_id: int) -> dict[str, Any]:
+    """单条修改历史的完整结构化状态（用于查看恢复目标）。"""
+    async with SessionFactory() as session:
+        _, entry = await history_entry_for_selected(session, entry_id)
+        return {
+            "entry": {
+                **serialize_history_entry(entry),
+                "state": json.loads(entry.state_json),
+            }
+        }
+
+
+class HistoryRestoreInput(BaseModel):
+    raw_revision: int
+    structure_revision: int
+
+
+@app.post("/api/resume/current/history/{entry_id}/restore")
+async def restore_resume_history_entry(entry_id: int, payload: HistoryRestoreInput) -> dict[str, Any]:
+    """恢复选定历史状态为当前结构化简历（ADR-0002 乐观锁）。
+
+    - 整体替换结构化内容（模块/条目与未识别内容），不修改原始简历文本，
+      不伪造解析来源版本（parsed_from_raw_revision 保持不变）；
+    - 恢复本身新增一条修改历史，可再次恢复；
+    - 过期结构化内容（原文已改）不可恢复，与结构化编辑同规则。
+    """
+    async with SessionFactory() as session:
+        row, entry = await history_entry_for_selected(session, entry_id)
+        if row.raw_revision != payload.raw_revision or row.structure_revision != payload.structure_revision:
+            raise HTTPException(status_code=409, detail="简历内容已在其他位置修改，请刷新后重试。")
+        if row.parsed_from_raw_revision != row.raw_revision:
+            raise HTTPException(status_code=409, detail="原始简历文本已修改，过期结构化内容不可恢复。")
+        state = json.loads(entry.state_json)
+        parsed = json.loads(row.parsed_json or "{}")
+        parsed["sections"] = state.get("sections") or []
+        if "unrecognizedSegments" in state:
+            parsed["unrecognizedSegments"] = state.get("unrecognizedSegments") or []
+        row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+        row.structure_revision += 1
+        touch_version(row)
+        restored_state = structured_state(parsed)
+        await record_edit_history(
+            session,
+            row,
+            summary=f"恢复历史状态（{entry.created_at}，条目 #{entry.id}）",
+            state=restored_state,
+        )
+        await session.commit()
+        await session.refresh(row)
+        new_entry = (
+            await session.execute(
+                select(ResumeHistoryRow)
+                .where(ResumeHistoryRow.resume_id == row.id)
+                .order_by(ResumeHistoryRow.id.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+        return {"resume": serialize(row), "entry": serialize_history_entry(new_entry)}
