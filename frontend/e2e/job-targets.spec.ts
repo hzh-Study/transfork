@@ -189,6 +189,9 @@ controlledModelTest('选择岗位目标后自我评价优化的目标岗位预�
 
   await resetToVersion(page, '自我评价版本', RAW_WITH_SELF_EVAL)
   await seedConfig(page, controlledModel.baseUrl)
+  // 配置经 API 播种；重新加载让录入页的模型配置列表刷新，自我评价优化入口的
+  // “已选模型配置”校验才可通过（与 :229 用例 reload 后再发起的模式一致）
+  await page.reload()
 
   // 新建并选择岗位目标
   await openTargets(page)

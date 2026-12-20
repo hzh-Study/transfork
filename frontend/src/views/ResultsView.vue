@@ -189,7 +189,7 @@ function exportSelectedOptimization() {
   <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
     <header class="mb-8 border-b border-slate-200 pb-6">
       <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">结果记录</h1><p class="mt-2 text-slate-600">优化记录和诊断记录按各自的使用边界查看；结果不自动写回当前简历。</p>
-      <p class="mt-2 text-sm text-slate-700">当前简历版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）<span v-if="runningCount > 0" class="ml-2 text-teal-700">全局运行中任务：{{ runningCount }}</span></p>
+      <p class="mt-2 text-sm text-slate-700">当前选中版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）<span v-if="runningCount > 0" class="ml-2 text-teal-700">全局运行中任务：{{ runningCount }}</span></p>
     </header>
     <p v-if="error" role="status" class="mb-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{{ error }}</p>
     <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(360px,0.9fr)]">

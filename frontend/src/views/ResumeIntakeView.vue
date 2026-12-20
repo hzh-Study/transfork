@@ -553,8 +553,14 @@ async function beginDeleteResume() {
   deleteImpactError.value = ''
   deleteImpactLoading.value = true
   try {
-    if (versionsStore.selectedId !== null) {
-      deleteImpact.value = await versionsStore.fetchDeletionImpact(versionsStore.selectedId)
+    // 版本列表可能尚未加载完成（与简历内容并发拉取）；先补齐再取影响，
+    // 避免 selectedId 为空时对话框停留在无版本名的兜底文案
+    if (versionsStore.selectedId === null) await versionsStore.load()
+    const targetId = versionsStore.selectedId
+    if (targetId !== null) {
+      deleteImpact.value = await versionsStore.fetchDeletionImpact(targetId)
+    } else {
+      deleteImpactError.value = '当前没有选中的简历版本，无法读取删除影响。'
     }
   } catch (cause) {
     deleteImpactError.value = cause instanceof Error ? cause.message : '读取删除影响失败。'
@@ -613,7 +619,10 @@ async function confirmClearAll() {
     <el-dialog v-model="confirmDialog" title="确认操作" width="min(480px, 92vw)" :close-on-click-modal="false">
       <template v-if="confirmDialog === 'delete-resume'">
         <div v-if="deleteImpactLoading" class="py-4 text-center text-sm text-slate-500">正在读取删除影响…</div>
-        <p v-else-if="deleteImpactError" role="alert" class="text-sm text-rose-600">{{ deleteImpactError }}</p>
+        <template v-else-if="deleteImpactError">
+          <p role="alert" class="text-sm text-rose-600">{{ deleteImpactError }}</p>
+          <p class="mt-3 leading-6 text-slate-700">确认永久删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
+        </template>
         <template v-else-if="deleteImpact">
           <p class="leading-6 text-slate-700">确认永久删除版本“<strong>{{ deleteImpact.version.name }}</strong>”吗？以下关联数据将一并永久删除，应用内不提供恢复：</p>
           <ul class="mt-3 list-disc space-y-1 pl-6 text-sm text-slate-700" aria-label="将一并删除的数据">
@@ -628,7 +637,7 @@ async function confirmClearAll() {
             这是最后一份简历版本，普通删除不允许删空；如需清空全部数据请使用「清空全部数据」。
           </p>
         </template>
-        <p v-else class="leading-6 text-slate-700">确认删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
+        <p v-else class="leading-6 text-slate-700">确认永久删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
       </template>
       <template v-else-if="confirmDialog === 'clear-all'">
         <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除全部简历版本、优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>

@@ -124,7 +124,6 @@ async function confirmRestore() {
           </div>
           <el-button
             size="small"
-            :aria-label="`查看历史状态 ${entry.id}`"
             :data-testid="`history-inspect-${entry.id}`"
             @click="historyStore.inspect(entry.id)"
           >
