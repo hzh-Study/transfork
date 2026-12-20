@@ -29,6 +29,7 @@ TABLES = (
     "resume_versions",
     "job_targets",
     "resume_edit_history",
+    "resume_source_files",
 )
 
 

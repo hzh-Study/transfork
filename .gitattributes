@@ -1,0 +1,5 @@
+# 工单 05 固定字节夹具：禁止 EOL 转换。
+# PDF 的 xref 偏移依赖原始字节；CRLF 改写会破坏夹具与提取契约。
+backend/tests/fixtures/*.pdf -text
+backend/tests/fixtures/*.docx -text
+backend/tests/fixtures/*.doc -text

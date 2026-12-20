@@ -9,18 +9,21 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, String, Text, delete, select, text, update
+from sqlalchemy import Boolean, LargeBinary, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from app.export_documents import blocks_from_text, build_document, document_blocks, meta_blocks
+from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -270,6 +273,23 @@ class ResumeHistoryRow(Base):
     summary: Mapped[str] = mapped_column(String(400), nullable=False)
     # 完整结构化状态：{"sections": [...], "unrecognizedSegments": [...]}（不含原文）
     state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class ResumeSourceFileRow(Base):
+    """导入源文件（工单 05）：仅用户明确选择保留时持久化，随所属版本级联删除。"""
+
+    __tablename__ = "resume_source_files"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False, unique=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(100), nullable=False, default="application/octet-stream")
+    size: Mapped[int] = mapped_column(nullable=False)
+    # 20 MB 上限 → LONGBLOB（LargeBinary 长度超过 MEDIUMBLOB 上限时 MySQL 落 LONGBLOB）
+    content: Mapped[bytes] = mapped_column(LargeBinary(MAX_IMPORT_BYTES), nullable=False)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -2526,7 +2546,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
-    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow):
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow, JobTargetRow, ResumeHistoryRow, ResumeSourceFileRow):
         await session.execute(delete(model).where(model.resume_id == version_id))
     was_selected = target.is_selected
     await session.delete(target)
@@ -2590,6 +2610,9 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
                 )
             )
         ).scalars().all()
+        source_file = (
+            await session.execute(select(ResumeSourceFileRow.id).where(ResumeSourceFileRow.resume_id == version_id))
+        ).scalar_one_or_none()
         task_count = await count_of(GenerationTaskRow)
         return {
             "version": serialize_version(version),
@@ -2601,6 +2624,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
             "input_snapshots": task_count,
             "edit_history": await count_of(ResumeHistoryRow),
+            "source_file": source_file is not None,
         }
 
 
@@ -2645,6 +2669,8 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(entry)
         for version in (await session.execute(select(ResumeVersionRow))).scalars().all():
             await session.delete(version)
+        for source_file in (await session.execute(select(ResumeSourceFileRow))).scalars().all():
+            await session.delete(source_file)
         legacy = await current_row(session)
         if legacy is not None:
             await session.delete(legacy)
@@ -2775,6 +2801,123 @@ async def duplicate_resume_version(version_id: int) -> dict[str, Any]:
         await session.commit()
         await session.refresh(copy)
         return {"version": serialize_version(copy)}
+
+
+async def _require_source_file(session: AsyncSession, version_id: int) -> ResumeSourceFileRow:
+    version = await session.get(ResumeVersionRow, version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在。")
+    result = await session.execute(select(ResumeSourceFileRow).where(ResumeSourceFileRow.resume_id == version_id))
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="该版本未保留导入源文件。")
+    return row
+
+
+@app.post("/api/resume-versions/import")
+async def import_resume_file(
+    file: UploadFile = File(...),
+    keep_source: bool = Form(False),
+    version_name: str | None = Form(None),
+) -> dict[str, Any]:
+    """导入文本型 PDF/.docx：本地提取并结构化解析，仅全部成功后创建并选中新版本。
+
+    原子性（工单 05 第 5 条）：读取、提取、解析任一步失败都在建版本之前返回
+    422，不写任何数据、不落临时文件；保留源文件与版本在同一次事务提交。
+    """
+    data = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > MAX_IMPORT_BYTES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"文件超过 {MAX_IMPORT_BYTES // (1024 * 1024)} MB 大小限制，请压缩或拆分后再导入。",
+            )
+    raw = bytes(data)
+    filename = (file.filename or "").strip()
+    try:
+        text = extract_resume_text(filename, raw)
+    except ImportFileError as error:
+        raise HTTPException(status_code=422, detail=error.message) from error
+    try:
+        parsed = parse_resume(text)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=f"{error}；未创建简历版本。") from error
+
+    default_name = Path(filename).stem or filename or "导入的简历"
+    name = validate_version_name(version_name if version_name is not None else default_name, required=True)
+    now = datetime.now(timezone.utc).isoformat()
+    async with SessionFactory() as session:
+        row = ResumeVersionRow(
+            name=name,
+            is_selected=True,
+            raw_text=text,
+            parsed_json=json.dumps(parsed, ensure_ascii=False),
+            parse_status="parsed",
+            parse_error=None,
+            raw_revision=1,
+            structure_revision=1,
+            parsed_from_raw_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(row)
+        await session.flush()
+        await deselect_other_versions(session, row.id)
+        if keep_source:
+            session.add(
+                ResumeSourceFileRow(
+                    resume_id=row.id,
+                    filename=filename or "imported",
+                    content_type=file.content_type or "application/octet-stream",
+                    size=len(raw),
+                    content=raw,
+                )
+            )
+        await session.commit()
+        await session.refresh(row)
+        return {"version": serialize_version(row), "resume": serialize(row)}
+
+
+@app.get("/api/resume-versions/{version_id}/source-file")
+async def get_resume_source_file(version_id: int) -> dict[str, Any]:
+    """保留源文件的元信息（文件名、大小、类型、保留时间）。"""
+    async with SessionFactory() as session:
+        row = await _require_source_file(session, version_id)
+        return {
+            "source_file": {
+                "filename": row.filename,
+                "size": row.size,
+                "content_type": row.content_type,
+                "created_at": row.created_at,
+            }
+        }
+
+
+@app.get("/api/resume-versions/{version_id}/source-file/content")
+async def download_resume_source_file(version_id: int) -> Response:
+    """下载/打开保留的源文件（附件形式返回原始字节）。"""
+    async with SessionFactory() as session:
+        row = await _require_source_file(session, version_id)
+        disposition = f"attachment; filename*=UTF-8''{quote(row.filename)}"
+        return Response(
+            content=row.content,
+            media_type=row.content_type,
+            headers={"Content-Disposition": disposition},
+        )
+
+
+@app.delete("/api/resume-versions/{version_id}/source-file")
+async def delete_resume_source_file(version_id: int) -> dict[str, Any]:
+    """单独删除保留的源文件；不影响所属简历版本。"""
+    async with SessionFactory() as session:
+        row = await _require_source_file(session, version_id)
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
 
 
 @app.get("/api/running-tasks")

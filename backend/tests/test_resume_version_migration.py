@@ -44,6 +44,7 @@ ALL_TABLES = (
     "model_configs",
     "current_resume",
     "resume_versions",
+    "resume_source_files",
 )
 
 SEED_RAW = "# 教育经历\n\n- 某大学 计算机科学与技术\n\n# 技能清单\n\n- Python"
