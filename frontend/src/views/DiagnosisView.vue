@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
+import { useResumeVersionsStore } from '../stores/resumeVersions'
 import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, retryDiagnosisTask, startDiagnosisTask } from '../domain/diagnosis-api'
 import type { DiagnosisRecord, DiagnosisTask } from '../domain/diagnosis-api'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
@@ -8,6 +9,7 @@ import type { ModelConfig } from '../domain/model-config-api'
 import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
+const versionsStore = useResumeVersionsStore()
 const configs = ref<ModelConfig[]>([])
 const records = ref<DiagnosisRecord[]>([])
 const open = ref(false)
@@ -118,7 +120,7 @@ async function confirm() {
       throw new Error('当前简历版本已变化或过期，请重新加载后再诊断。')
     }
     const request = {
-      resume_id: 1,
+      resume_id: versionsStore.selectedId ?? undefined,
       raw_revision: resume.rawRevision ?? 1,
       structure_revision: resume.structureRevision ?? 1,
       config_id: config.id,

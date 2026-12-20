@@ -26,6 +26,7 @@ TABLES = (
     "diagnosis_records",
     "model_configs",
     "current_resume",
+    "resume_versions",
 )
 
 

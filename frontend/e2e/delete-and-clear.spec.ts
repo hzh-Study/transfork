@@ -30,31 +30,57 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
   expect(afterDelete.body.records?.some((r) => r.id === firstRecord.id)).toBeFalsy()
 })
 
-test('用户可删除当前简历，关联记录和任务一并清除', async ({ page }) => {
+test('用户可删除当前简历版本，关联记录和任务一并清除（至少保留一份）', async ({ page }) => {
   await page.goto('/')
 
-  const hasResume = await page.evaluate(async () => {
-    try {
-      const r = await fetch('/api/resume/current')
-      if (!r.ok) return { status: r.status, body: { resume: null as unknown } }
-      return { status: r.status, body: await r.json() as { resume: unknown } }
-    } catch { return { status: 0, body: { resume: null as unknown } } }
+  const hasApi = await page.evaluate(async () => {
+    try { const r = await fetch('/api/health'); return r.ok } catch { return false }
   })
-  if (hasResume.status !== 200 || !hasResume.body.resume) {
-    test.skip(true, 'no current resume; requires running FastAPI + MySQL')
+  if (!hasApi) {
+    test.skip(true, 'requires running FastAPI + MySQL')
     return
   }
 
+  // V1 归一化：清空后建立一份有内容的简历版本 + 一份备份版本，再删除当前（有内容的）版本
+  await page.evaluate(async () => {
+    await fetch('/api/clear-all', { method: 'DELETE' })
+    await fetch('/api/resume/current', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw_text: '## 技能清单\n\n测试技能', version_name: '待删除版本' }),
+    })
+    await fetch('/api/resume-versions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '备份版本' }),
+    })
+    const list = await (await fetch('/api/resume-versions')).json() as { versions: Array<{ id: number; name: string }> }
+    const target = list.versions.find((v) => v.name === '待删除版本')
+    if (target) await fetch(`/api/resume-versions/${target.id}/select`, { method: 'POST' })
+  })
+  // 重新加载让页面状态与归一化后的数据一致
+  await page.reload()
+
+  // 删除前显示该版本及将一并删除的关联数据（工单 01 第 19 条）
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除' })
   await page.getByRole('button', { name: '删除当前简历' }).click()
   await expect(confirmDialog).toBeVisible()
+  await expect(confirmDialog).toContainText('待删除版本')
+  await expect(confirmDialog).toContainText('优化记录')
+  await expect(confirmDialog).toContainText('生成任务')
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
+  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible()
 
   const afterDelete = await page.evaluate(async () => {
-    const r = await fetch('/api/resume/current')
-    return { status: r.status, body: await r.json() as { resume: unknown } }
+    const versions = await (await fetch('/api/resume-versions')).json() as { versions: Array<{ name: string }> }
+    const resume = await (await fetch('/api/resume/current')).json() as { resume: unknown }
+    const results = await (await fetch('/api/results')).json() as { records: unknown[] }
+    return { names: versions.versions.map((v) => v.name), resume: resume.resume, records: results.records }
   })
-  expect(afterDelete.body.resume).toBeNull()
+  // 被删版本及其关联数据全部消失；剩余备份版本（空白）自动成为当前选中
+  expect(afterDelete.names).toEqual(['备份版本'])
+  expect(afterDelete.resume).toBeNull()
+  expect(afterDelete.records).toHaveLength(0)
 })
 
 test('用户可清空全部本地数据，确认后简历、记录、任务和配置全部消失', async ({ page }) => {

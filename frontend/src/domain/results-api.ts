@@ -3,12 +3,14 @@ export type ResultType = 'entry_optimization' | 'full_resume_polish' | 'resume_d
 export type OptimizationResult = {
   id: string; task_id: string; type: 'entry_optimization' | 'full_resume_polish'; title: string; created_at: string
   raw_revision: number; structure_revision: number; scope: string; input_snapshot: Record<string, unknown>; output: string; config_revision: number
+  resume_id?: number; resume_name?: string
 }
 export type DiagnosisResult = {
   id: string; task_id: string; type: 'resume_diagnosis'; title: string; created_at: string
   raw_revision: number; structure_revision: number; scope: string; input_snapshot: Record<string, unknown>
   diagnosis: { dimensions: Array<{ key: string; name: string; score: number | null; status?: string; evidence: string[]; basis: string }>; overall_score: number | null; issues: Array<{ priority: 'high' | 'medium' | 'low'; location: string; problem: string; reason: string; suggestion: string }>; disclaimer: string }
   config_revision: number
+  resume_id?: number; resume_name?: string
 }
 export type ResultRecord = OptimizationResult | DiagnosisResult
 export type CurrentResumeSource = { rawText: string; sections: Array<{ type: string; title: string; order: number; entries: string[] }>; unrecognizedSegments: string[]; isStale?: boolean; parseStatus?: string; rawRevision?: number; structureRevision?: number }

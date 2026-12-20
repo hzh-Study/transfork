@@ -1,11 +1,71 @@
 import http from 'node:http'
 
-let resume = null
+// 简历版本（V1）：每版本持有自己的内容；selected 版本服务 /api/resume/current
+let versions = []
+let versionSeq = 1
 let configs = []
 let optimizationRecords = []
 let diagnosisRecords = []
 let tasks = []
 let nextId = 1
+
+const JOB_CATEGORIES = ['通用', '前端开发', '后端开发', '产品经理', '运营', '设计', '市场', '人事行政']
+
+function nowStamp() {
+  // 单调递增的时间戳，保证按 updated_at 倒序稳定
+  return new Date(Date.now() + versionSeq).toISOString()
+}
+
+function selectedVersion() {
+  return versions.find((v) => v.is_selected) ?? null
+}
+
+function stripVersion(v) {
+  return {
+    id: v.id,
+    name: v.name,
+    job_category: v.job_category,
+    target_role: v.target_role,
+    industry: v.industry,
+    company: v.company,
+    is_selected: v.is_selected,
+    is_blank: !v.content,
+    is_stale: false,
+    created_at: v.created_at,
+    updated_at: v.updated_at,
+  }
+}
+
+function selectOnly(id) {
+  versions.forEach((v) => { v.is_selected = v.id === id })
+}
+
+function makeVersion({ name, content = null, source = null }) {
+  const stamp = nowStamp()
+  versionSeq += 1
+  return {
+    id: versionSeq,
+    name,
+    job_category: source?.job_category ?? null,
+    target_role: source?.target_role ?? null,
+    industry: source?.industry ?? null,
+    company: source?.company ?? null,
+    is_selected: false,
+    content,
+    created_at: stamp,
+    updated_at: stamp,
+  }
+}
+
+function touch(v) {
+  versionSeq += 1
+  v.updated_at = nowStamp()
+}
+
+function resumeResponse() {
+  const selected = selectedVersion()
+  return { resume: selected?.content ?? null }
+}
 
 // retry 路由共享的 404/409 校验链：任务 → 失败状态 → 选定配置 → 密钥 → 外发确认
 function retryFailedTask(res, previous, { notFoundDetail, notFailedDetail, noConfigDetail, newTaskId, inputSnapshot, retriedFrom }) {
@@ -34,25 +94,159 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     res.setHeader('Content-Type', 'application/json')
 
+    // Resume versions (V1)
+    if (path === '/api/resume-versions' && method === 'GET') {
+      const sorted = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+      const selected = selectedVersion()
+      res.end(JSON.stringify({ versions: sorted.map(stripVersion), selected_id: selected ? selected.id : null }))
+    } else if (path === '/api/resume-versions' && method === 'POST') {
+      const data = JSON.parse(body)
+      const name = String(data.name ?? '').trim()
+      if (!name) { res.statusCode = 422; res.end(JSON.stringify({ detail: '版本名称不能为空' })); return }
+      if (data.job_category != null && data.job_category !== '' && !JOB_CATEGORIES.includes(data.job_category)) {
+        res.statusCode = 422; res.end(JSON.stringify({ detail: '岗位类别只能是七类岗位或通用。' })); return
+      }
+      const version = makeVersion({ name })
+      version.job_category = data.job_category ?? null
+      version.target_role = data.target_role ?? null
+      version.industry = data.industry ?? null
+      version.company = data.company ?? null
+      versions.push(version)
+      selectOnly(version.id)
+      res.end(JSON.stringify({ version: stripVersion(version) }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+$/) && method === 'PUT') {
+      const id = parseInt(path.split('/')[3])
+      const version = versions.find((v) => v.id === id)
+      if (!version) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      const data = JSON.parse(body)
+      if ('name' in data) {
+        const name = String(data.name ?? '').trim()
+        if (!name) { res.statusCode = 422; res.end(JSON.stringify({ detail: '版本名称不能为空' })); return }
+        version.name = name
+      }
+      if ('job_category' in data) {
+        const category = data.job_category == null || data.job_category === '' ? null : String(data.job_category).trim()
+        if (category != null && !JOB_CATEGORIES.includes(category)) {
+          res.statusCode = 422; res.end(JSON.stringify({ detail: '岗位类别只能是七类岗位或通用。' })); return
+        }
+        version.job_category = category
+      }
+      if ('target_role' in data) version.target_role = data.target_role ? String(data.target_role).trim() : null
+      if ('industry' in data) version.industry = data.industry ? String(data.industry).trim() : null
+      if ('company' in data) version.company = data.company ? String(data.company).trim() : null
+      touch(version)
+      res.end(JSON.stringify({ version: stripVersion(version) }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+\/select$/) && method === 'POST') {
+      const id = parseInt(path.split('/')[3])
+      const version = versions.find((v) => v.id === id)
+      if (!version) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      selectOnly(id)
+      res.end(JSON.stringify({ version: stripVersion(version) }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+\/duplicate$/) && method === 'POST') {
+      const id = parseInt(path.split('/')[3])
+      const source = versions.find((v) => v.id === id)
+      if (!source) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      const copy = makeVersion({ name: `${source.name} 副本`, content: source.content, source })
+      versions.push(copy)
+      selectOnly(copy.id)
+      res.end(JSON.stringify({ version: stripVersion(copy) }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+\/deletion-impact$/) && method === 'GET') {
+      const id = parseInt(path.split('/')[3])
+      const version = versions.find((v) => v.id === id)
+      if (!version) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      const versionTasks = tasks.filter((t) => t.resume_id === id)
+      res.end(JSON.stringify({
+        version: stripVersion(version),
+        is_last: versions.length <= 1,
+        optimization_records: optimizationRecords.filter((r) => r.resume_id === id).length,
+        diagnosis_records: diagnosisRecords.filter((r) => r.resume_id === id).length,
+        tasks: versionTasks.length,
+        running_tasks: versionTasks.filter((t) => t.status === 'created' || t.status === 'running').length,
+        input_snapshots: versionTasks.length,
+      }))
+    } else if (path.match(/^\/api\/resume-versions\/\d+$/) && method === 'DELETE') {
+      const id = parseInt(path.split('/')[3])
+      const index = versions.findIndex((v) => v.id === id)
+      if (index < 0) { res.statusCode = 404; res.end(JSON.stringify({ detail: '简历版本不存在。' })); return }
+      if (versions.length <= 1) { res.statusCode = 409; res.end(JSON.stringify({ detail: '至少保留一份简历版本；如需清空请使用「清空全部数据」。' })); return }
+      const wasSelected = versions[index].is_selected
+      tasks = tasks.filter((t) => t.resume_id !== id)
+      optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
+      diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      versions.splice(index, 1)
+      let selectedId = null
+      if (wasSelected) {
+        const remaining = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+        if (remaining[0]) { remaining[0].is_selected = true; selectedId = remaining[0].id }
+      }
+      res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0, selected_id: selectedId }))
+    } else if (path === '/api/running-tasks' && method === 'GET') {
+      const running = tasks.filter((t) => t.status === 'created' || t.status === 'running')
+      res.end(JSON.stringify({
+        tasks: running.map((t) => ({
+          task_id: t.task_id,
+          task_type: t.task_type ?? 'entry_optimization',
+          status: t.status,
+          resume_id: t.resume_id ?? null,
+          resume_name: versions.find((v) => v.id === t.resume_id)?.name ?? null,
+        })),
+        count: running.length,
+      }))
+    }
     // Resume
-    if (path === '/api/resume/current' && method === 'GET') {
-      res.end(JSON.stringify({ resume }))
+    else if (path === '/api/resume/current' && method === 'GET') {
+      res.end(JSON.stringify(resumeResponse()))
     } else if (path === '/api/resume/current' && method === 'PUT') {
       const data = JSON.parse(body)
-      resume = { rawText: data.raw_text, sections: [], unrecognizedSegments: [], parseStatus: 'parsed', parseError: null, rawRevision: 1, structureRevision: 1, parsedFromRawRevision: 1, isStale: false }
-      res.end(JSON.stringify({ resume }))
+      const content = { rawText: data.raw_text, sections: [], unrecognizedSegments: [], parseStatus: 'parsed', parseError: null, rawRevision: 1, structureRevision: 1, parsedFromRawRevision: 1, isStale: false }
+      let selected = selectedVersion()
+      if (!selected) {
+        const name = String(data.version_name ?? '').trim()
+        if (!name) { res.statusCode = 422; res.end(JSON.stringify({ detail: '版本名称不能为空' })); return }
+        selected = makeVersion({ name, content })
+        versions.push(selected)
+        selectOnly(selected.id)
+      } else {
+        selected.content = content
+        touch(selected)
+      }
+      res.end(JSON.stringify({ resume: content }))
     } else if (path === '/api/resume/current/parse' && method === 'POST') {
-      res.end(JSON.stringify({ resume }))
+      res.end(JSON.stringify(resumeResponse()))
     } else if (path === '/api/resume/current/parse-preview' && method === 'POST') {
       const data = JSON.parse(body)
       res.end(JSON.stringify({ resume: { rawText: data.raw_text, sections: [], unrecognizedSegments: [], parseStatus: 'parsed', rawRevision: 1, structureRevision: 1, parsedFromRawRevision: 1, isStale: false } }))
     } else if (path === '/api/resume/current/replace' && method === 'PUT') {
-      res.end(JSON.stringify({ resume }))
+      const data = JSON.parse(body)
+      const content = { rawText: data.raw_text, sections: [], unrecognizedSegments: [], parseStatus: 'parsed', parseError: null, rawRevision: (data.raw_revision ?? 0) + 1, structureRevision: (data.structure_revision ?? 0) + 1, parsedFromRawRevision: (data.raw_revision ?? 0) + 1, isStale: false }
+      let selected = selectedVersion()
+      if (!selected) {
+        const name = String(data.version_name ?? '').trim()
+        if (!name) { res.statusCode = 422; res.end(JSON.stringify({ detail: '版本名称不能为空' })); return }
+        selected = makeVersion({ name, content })
+        versions.push(selected)
+        selectOnly(selected.id)
+      } else {
+        selected.content = content
+        touch(selected)
+      }
+      res.end(JSON.stringify({ resume: content }))
     } else if (path === '/api/resume/current/source' && method === 'PUT') {
-      res.end(JSON.stringify({ resume }))
+      const selected = selectedVersion()
+      if (selected?.content) { selected.content = { ...selected.content, rawText: JSON.parse(body).raw_text }; touch(selected) }
+      res.end(JSON.stringify(resumeResponse()))
     } else if (path === '/api/resume/current' && method === 'DELETE') {
-      resume = null
-      res.end(JSON.stringify({ deleted: true }))
+      const selected = selectedVersion()
+      if (!selected) { res.statusCode = 404; res.end(JSON.stringify({ detail: '当前没有简历。' })); return }
+      if (versions.length <= 1) { res.statusCode = 409; res.end(JSON.stringify({ detail: '至少保留一份简历版本；如需清空请使用「清空全部数据」。' })); return }
+      const id = selected.id
+      tasks = tasks.filter((t) => t.resume_id !== id)
+      optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
+      diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      versions = versions.filter((v) => v.id !== id)
+      const remaining = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+      if (remaining[0]) remaining[0].is_selected = true
+      res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
     }
     // Model configs
     else if (path === '/api/model-configs' && method === 'GET') {
@@ -121,7 +315,7 @@ const server = http.createServer((req, res) => {
     // Tasks
     else if (path.match(/^\/api\/optimization-tasks$/) && method === 'POST') {
       const data = JSON.parse(body)
-      const task = { task_id: `task-${nextId++}`, status: 'created', input_snapshot: data, service: 'mock://model', config_revision: 1 }
+      const task = { task_id: `task-${nextId++}`, status: 'created', input_snapshot: data, service: 'mock://model', config_revision: 1, task_type: 'entry_optimization', resume_id: data.resume_id ?? selectedVersion()?.id ?? null }
       tasks.push(task)
       res.end(JSON.stringify(task))
     } else if (path.match(/^\/api\/optimization-tasks\/[^/]+\/start$/) && method === 'POST') {
@@ -144,7 +338,7 @@ const server = http.createServer((req, res) => {
     else if (path.match(/^\/api\/diagnosis-preview$/) && method === 'POST') {
       res.end(JSON.stringify({ input_snapshot: {}, service: 'mock://model', config_id: 1, config_revision: 1, raw_revision: 1, structure_revision: 1 }))
     } else if (path.match(/^\/api\/diagnosis-tasks$/) && method === 'POST') {
-      const task = { task_id: `diag-${nextId++}`, status: 'created', input_snapshot: {}, service: 'mock://model', config_revision: 1 }
+      const task = { task_id: `diag-${nextId++}`, status: 'created', input_snapshot: {}, service: 'mock://model', config_revision: 1, task_type: 'resume_diagnosis', resume_id: selectedVersion()?.id ?? null }
       tasks.push(task)
       res.end(JSON.stringify(task))
     } else if (path.match(/^\/api\/optimization-tasks\/[^/]+\/retry$/) && method === 'POST') {
@@ -184,7 +378,7 @@ const server = http.createServer((req, res) => {
     }
     // Clear all
     else if (path === '/api/clear-all' && method === 'DELETE') {
-      resume = null; configs = []; optimizationRecords = []; diagnosisRecords = []; tasks = []
+      versions = []; configs = []; optimizationRecords = []; diagnosisRecords = []; tasks = []
       res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
     }
     // Health

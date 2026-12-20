@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useResumeStore } from '../stores/resume'
+import { useResumeVersionsStore } from '../stores/resumeVersions'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
 import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, retryOptimizationTask, startOptimizationTask } from '../domain/optimization-api'
 import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
 import type { FullResumePreview, OptimizationTask, RetryPreview } from '../domain/optimization-api'
+import type { ResumeVersionImpact } from '../domain/resume-versions-api'
 import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
+const versionsStore = useResumeVersionsStore()
 const draft = ref('')
 const markdownInput = ref<HTMLInputElement>()
 const preview = ref<StructuredResume | null>(null)
@@ -42,10 +45,54 @@ const optimizationWatchers: Record<WatchTarget, { task: typeof optimizationTask;
 }
 
 onMounted(async () => {
-  await store.load()
+  await Promise.all([store.load(), versionsStore.load()])
   draft.value = store.resume?.rawText ?? ''
   modelConfigs.value = await listModelConfigs().catch(() => [])
 })
+
+// 空状态（尚无任何简历版本）首次保存/导入前，先要求填写非空版本名称（工单 01 第 22 条）
+const firstVersionOpen = ref(false)
+const firstVersionName = ref('')
+const firstVersionError = ref('')
+type FirstVersionAction = 'paste' | 'import'
+const firstVersionAction = ref<FirstVersionAction>('paste')
+const pendingImportText = ref('')
+
+function beginFirstVersion(action: FirstVersionAction, importText = '') {
+  firstVersionAction.value = action
+  pendingImportText.value = importText
+  firstVersionName.value = ''
+  firstVersionError.value = ''
+  firstVersionOpen.value = true
+}
+
+async function confirmFirstVersion() {
+  const name = firstVersionName.value.trim()
+  if (!name) {
+    firstVersionError.value = '版本名称不能为空'
+    return
+  }
+  firstVersionError.value = ''
+  const action = firstVersionAction.value
+  const importText = pendingImportText.value
+  try {
+    if (action === 'paste') {
+      await store.save(draft.value, name)
+      draftIsUnpersisted.value = false
+      firstVersionOpen.value = false
+    } else {
+      draft.value = importText
+      await store.save(importText, name)
+      draftIsUnpersisted.value = false
+      firstVersionOpen.value = false
+    }
+    await versionsStore.load()
+  } catch (cause) {
+    // 解析或保存失败：后端不创建版本，保留草稿供重试
+    firstVersionError.value = cause instanceof Error ? cause.message : '保存失败，尚未创建简历版本。'
+    if (action === 'import') draft.value = importText
+  }
+}
 
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
@@ -239,6 +286,10 @@ function cancelFullResumePolish() {
 
 async function submit() {
   if (!draft.value.trim()) return
+  if (!versionsStore.versions.length) {
+    beginFirstVersion('paste')
+    return
+  }
   if (!hasResume.value) {
     try { await store.save(draft.value); draftIsUnpersisted.value = false } catch { /* error is visible */ }
     return
@@ -273,8 +324,15 @@ async function importMarkdown(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  const incomingText = await file.text()
+  if (!versionsStore.versions.length) {
+    // 空状态导入：先填写非空版本名称，解析并保存成功后才创建并选中版本
+    input.value = ''
+    beginFirstVersion('import', incomingText)
+    return
+  }
   if (hasResume.value && !window.confirm('导入新简历将替换当前简历。新内容解析成功并确认后才会替换，取消或失败时保留当前简历。是否继续？')) { input.value = ''; return }
-  const incomingText = await file.text(); store.error = ''
+  store.error = ''
   if (hasResume.value) {
     draft.value = incomingText; replacingImport.value = true
     try { preview.value = await store.previewReparse(incomingText, true); draft.value = store.resume?.rawText ?? incomingText; previewOpen.value = true }
@@ -327,8 +385,25 @@ async function copyUnsavedDraft() {
 watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
 
 const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
+const deleteImpact = ref<ResumeVersionImpact | null>(null)
+const deleteImpactError = ref('')
+const deleteImpactLoading = ref(false)
 
-function beginDeleteResume() { confirmDialog.value = 'delete-resume' }
+async function beginDeleteResume() {
+  confirmDialog.value = 'delete-resume'
+  deleteImpact.value = null
+  deleteImpactError.value = ''
+  deleteImpactLoading.value = true
+  try {
+    if (versionsStore.selectedId !== null) {
+      deleteImpact.value = await versionsStore.fetchDeletionImpact(versionsStore.selectedId)
+    }
+  } catch (cause) {
+    deleteImpactError.value = cause instanceof Error ? cause.message : '读取删除影响失败。'
+  } finally {
+    deleteImpactLoading.value = false
+  }
+}
 function beginClearAll() { confirmDialog.value = 'clear-all' }
 
 async function confirmDeleteResume() {
@@ -337,8 +412,9 @@ async function confirmDeleteResume() {
     store.resume = null
     draft.value = ''
     store.error = '当前简历及其关联数据已永久删除。'
+    await versionsStore.load()
   } catch (cause) { store.error = cause instanceof Error ? cause.message : '删除失败。' }
-  finally { confirmDialog.value = null }
+  finally { confirmDialog.value = null; deleteImpact.value = null }
 }
 
 async function confirmClearAll() {
@@ -378,15 +454,55 @@ async function confirmClearAll() {
 
     <el-dialog v-model="confirmDialog" title="确认操作" width="min(480px, 92vw)" :close-on-click-modal="false">
       <template v-if="confirmDialog === 'delete-resume'">
-        <p class="leading-6 text-slate-700">确认永久删除当前简历及其关联的全部优化记录、诊断记录和生成任务吗？此操作不可撤销，应用内不提供恢复。</p>
+        <div v-if="deleteImpactLoading" class="py-4 text-center text-sm text-slate-500">正在读取删除影响…</div>
+        <p v-else-if="deleteImpactError" role="alert" class="text-sm text-rose-600">{{ deleteImpactError }}</p>
+        <template v-else-if="deleteImpact">
+          <p class="leading-6 text-slate-700">确认永久删除版本“<strong>{{ deleteImpact.version.name }}</strong>”吗？以下关联数据将一并永久删除，应用内不提供恢复：</p>
+          <ul class="mt-3 list-disc space-y-1 pl-6 text-sm text-slate-700" aria-label="将一并删除的数据">
+            <li>优化记录：{{ deleteImpact.optimization_records }} 条</li>
+            <li>诊断记录：{{ deleteImpact.diagnosis_records }} 条</li>
+            <li>生成任务：{{ deleteImpact.tasks }} 个（含输入快照 {{ deleteImpact.input_snapshots }} 份）</li>
+            <li>其中运行中任务：{{ deleteImpact.running_tasks }} 个（将先取消并清除部分输出）</li>
+          </ul>
+          <p v-if="deleteImpact.is_last" role="alert" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            这是最后一份简历版本，普通删除不允许删空；如需清空全部数据请使用「清空全部数据」。
+          </p>
+        </template>
+        <p v-else class="leading-6 text-slate-700">确认删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
       </template>
       <template v-else-if="confirmDialog === 'clear-all'">
-        <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除简历、全部优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>
+        <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除全部简历版本、优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>
       </template>
       <template #footer>
         <el-button @click="confirmDialog = null">取消</el-button>
-        <el-button v-if="confirmDialog === 'delete-resume'" type="danger" @click="confirmDeleteResume">确认删除</el-button>
+        <el-button
+          v-if="confirmDialog === 'delete-resume'"
+          type="danger"
+          data-testid="confirm-delete-resume"
+          :disabled="deleteImpactLoading || Boolean(deleteImpact?.is_last) || Boolean(deleteImpactError)"
+          @click="confirmDeleteResume"
+        >
+          确认删除
+        </el-button>
         <el-button v-else type="danger" @click="confirmClearAll">确认清空</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="firstVersionOpen" title="先填写版本名称" width="min(440px, 92vw)" :close-on-click-modal="false">
+      <p class="mb-3 text-sm leading-6 text-slate-700">这是第一份简历版本。名称必填（可重复），解析并保存成功后才会创建并选中该版本。</p>
+      <label for="first-version-name" class="mb-1 block text-sm font-medium text-slate-700">版本名称</label>
+      <el-input
+        id="first-version-name"
+        v-model="firstVersionName"
+        placeholder="例如：我的简历"
+        aria-label="版本名称"
+        data-testid="first-version-name"
+        @keyup.enter="confirmFirstVersion"
+      />
+      <p v-if="firstVersionError" role="alert" class="mt-2 text-sm text-rose-600">{{ firstVersionError }}</p>
+      <template #footer>
+        <el-button data-testid="cancel-first-version" @click="firstVersionOpen = false">取消</el-button>
+        <el-button type="primary" data-testid="confirm-first-version" @click="confirmFirstVersion">确认并保存</el-button>
       </template>
     </el-dialog>
   </main>

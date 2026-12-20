@@ -26,7 +26,7 @@ export const useResumeStore = defineStore('resume', () => {
     }
   }
 
-  async function save(rawText: string) {
+  async function save(rawText: string, versionName?: string) {
     if (!rawText.trim()) {
       error.value = '请输入非空的简历内容。'
       throw new Error(error.value)
@@ -35,7 +35,7 @@ export const useResumeStore = defineStore('resume', () => {
     error.value = ''
     parseFailed.value = false
     try {
-      resume.value = await saveResume(rawText)
+      resume.value = await saveResume(rawText, versionName)
       parseFailed.value = resume.value.parseStatus === 'parse_failed'
       isStale.value = resume.value.isStale ?? parseFailed.value
       if (parseFailed.value) error.value = resume.value.parseError ?? '解析失败，原始简历文本仍已保存。'
@@ -106,7 +106,7 @@ export const useResumeStore = defineStore('resume', () => {
     }
   }
 
-  async function confirmReparse(rawText: string, stagedImport = false) {
+  async function confirmReparse(rawText: string, stagedImport = false, versionName?: string) {
     saving.value = true
     error.value = ''
     try {
@@ -116,7 +116,7 @@ export const useResumeStore = defineStore('resume', () => {
         resume.value = { ...saved, sections: current.sections, structureRevision: current.structureRevision }
       }
       const updated = resume.value
-      resume.value = await replaceResume(rawText, updated?.rawRevision ?? 1, updated?.structureRevision ?? 0)
+      resume.value = await replaceResume(rawText, updated?.rawRevision ?? 1, updated?.structureRevision ?? 0, versionName)
       isStale.value = false
       parseFailed.value = false
       draftIsChanged.value = false

@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, String, Text, delete, select
+from sqlalchemy import Boolean, String, Text, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -95,7 +95,7 @@ class ModelConfigInput(BaseModel):
 
 
 class EntryOptimizationInput(BaseModel):
-    resume_id: int = 1
+    resume_id: int | None = None
     raw_revision: int
     section_type: str
     entry_index: int
@@ -106,14 +106,14 @@ class EntryOptimizationInput(BaseModel):
 
 
 class FullResumePolishInput(BaseModel):
-    resume_id: int = 1
+    resume_id: int | None = None
     raw_revision: int
     allow_identity_info: bool = False
     config_id: int
 
 
 class FullResumePreviewInput(BaseModel):
-    resume_id: int = 1
+    resume_id: int | None = None
     raw_revision: int
     allow_identity_info: bool = False
     config_id: int
@@ -124,6 +124,7 @@ class DiagnosisRecordRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_id: Mapped[int | None] = mapped_column(nullable=True)
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False)
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
@@ -135,7 +136,7 @@ class DiagnosisRecordRow(Base):
 
 
 class DiagnosisInput(BaseModel):
-    resume_id: int = 1
+    resume_id: int | None = None
     raw_revision: int
     config_id: int
     structure_revision: int = 1
@@ -151,6 +152,7 @@ class OptimizationRecordRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_id: Mapped[int | None] = mapped_column(nullable=True)
     operation_type: Mapped[str] = mapped_column(String(64), nullable=False)
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
@@ -167,6 +169,7 @@ class GenerationTaskRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_id: Mapped[int | None] = mapped_column(nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="created")
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     config_id: Mapped[int] = mapped_column(nullable=False)
@@ -201,6 +204,8 @@ def set_task_status(task: GenerationTaskRow, status: str) -> None:
 
 
 class ResumeRow(Base):
+    """MVP 单简历遗留表：仅在 V1 启动迁移中读取；迁移成功后行被移走，不再写入。"""
+
     __tablename__ = "current_resume"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -213,11 +218,60 @@ class ResumeRow(Base):
     parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
 
 
+# 岗位类别：V1 固定七类 + 通用（GLOSSARY「岗位类别」；规则内容属切片 4）
+JOB_CATEGORIES = ("前端开发", "后端开发", "产品经理", "运营", "设计", "市场", "人事行政", "通用")
+
+
+class ResumeVersionRow(Base):
+    """简历版本：独立拥有原文、结构化解析状态与版本元数据（ADR-0002 三版本字段随行）。"""
+
+    __tablename__ = "resume_versions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    job_category: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    target_role: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    industry: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    parsed_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_parsed")
+    parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_revision: Mapped[int] = mapped_column(default=1, nullable=False)
+    structure_revision: Mapped[int] = mapped_column(default=1, nullable=False)
+    parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class ResumeVersionCreateInput(BaseModel):
+    name: str = Field(max_length=200)
+    job_category: str | None = Field(default=None, max_length=40)
+    target_role: str | None = Field(default=None, max_length=200)
+    industry: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
+class ResumeVersionUpdateInput(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    job_category: str | None = Field(default=None, max_length=40)
+    target_role: str | None = Field(default=None, max_length=200)
+    industry: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
 class RawResumeInput(BaseModel):
     raw_text: str = Field(max_length=100_000)
     raw_revision: int | None = None
     structure_revision: int | None = None
     staged_import: bool = False
+    # 空状态（尚无任何简历版本）首次保存/替换时由前端携带用户填写的版本名称
+    version_name: str | None = Field(default=None, max_length=200)
 
 
 class StructuredResumeInput(BaseModel):
@@ -327,7 +381,7 @@ def parse_resume(raw_text: str) -> dict[str, Any]:
     return {"rawText": raw_text, "sections": sections, "unrecognizedSegments": unrecognized}
 
 
-def serialize(row: ResumeRow) -> dict[str, Any]:
+def serialize(row: ResumeRow | ResumeVersionRow) -> dict[str, Any]:
     parsed = (
         json.loads(row.parsed_json)
         if row.parsed_json
@@ -421,6 +475,46 @@ async def purge_loop() -> None:
             retention_logger.exception("生成任务保留期清理失败")
 
 
+async def migrate_mvp_single_resume() -> None:
+    """V1 启动迁移：把 MVP 单简历及全部记录/任务原子迁入名为“我的简历”的简历版本。
+
+    - 幂等：成功后旧 current_resume 行在同事务内移走，重复启动无旧行可迁；
+      已存在任何简历版本时同样跳过（防御双重迁移）。
+    - 原子：创建版本、回填 resume_id、移走旧行在单事务内完成；任一步失败整体回滚，
+      旧数据保持原样，异常向上传播使本次启动失败，下次启动重试。
+    - 清空全部数据后旧行不存在，不会再迁移（清空后重启不复活 MVP 数据）。
+    """
+    async with SessionFactory() as session:
+        old_rows = (await session.execute(select(ResumeRow))).scalars().all()
+        if not old_rows:
+            return
+        existing = (await session.execute(select(ResumeVersionRow.id).limit(1))).first()
+        if existing is not None:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        # MVP 不变量是单行（id 恒为 1）；防御性按 id 最小行迁移
+        old = sorted(old_rows, key=lambda row: row.id)[0]
+        version = ResumeVersionRow(
+            name="我的简历",
+            is_selected=True,
+            raw_text=old.raw_text,
+            parsed_json=old.parsed_json,
+            parse_status=old.parse_status,
+            parse_error=old.parse_error,
+            raw_revision=old.raw_revision,
+            structure_revision=old.structure_revision,
+            parsed_from_raw_revision=old.parsed_from_raw_revision,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(version)
+        await session.flush()
+        for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow):
+            await session.execute(update(model).where(model.resume_id.is_(None)).values(resume_id=version.id))
+        await session.execute(delete(ResumeRow))
+        await session.commit()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with engine.begin() as connection:
@@ -480,6 +574,11 @@ async def lifespan(_: FastAPI):
         task_column_names = {row[0] for row in task_columns.fetchall()}
         if "record_json" not in task_column_names:
             await connection.exec_driver_sql("ALTER TABLE generation_tasks ADD COLUMN record_json TEXT NULL")
+        # V1：任务/记录归属简历版本（旧库行补列后为 NULL，由启动迁移回填）
+        for table in ("generation_tasks", "optimization_records", "diagnosis_records"):
+            resume_id_col = await connection.exec_driver_sql(f"SHOW COLUMNS FROM {table} LIKE 'resume_id'")
+            if resume_id_col.first() is None:
+                await connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN resume_id INT NULL")
         await connection.exec_driver_sql(
             "CREATE TABLE IF NOT EXISTS model_configs ("
             "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
@@ -518,7 +617,8 @@ async def lifespan(_: FastAPI):
                 "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
                 "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
             )
-    # 迁移完成后：启动即清理一次过期终态任务，再进入周期清理
+    # schema 就绪后：执行 MVP→简历版本幂等迁移，再启动即清理一次过期终态任务
+    await migrate_mvp_single_resume()
     await purge_expired_tasks()
     purge_task = asyncio.create_task(purge_loop())
     yield
@@ -534,8 +634,76 @@ app = FastAPI(title="OffResume API", lifespan=lifespan)
 
 
 async def current_row(session: AsyncSession) -> ResumeRow | None:
+    """遗留 MVP 单行读取；仅迁移相关路径使用。API 一律走简历版本。"""
     result = await session.execute(select(ResumeRow).where(ResumeRow.id == 1))
     return result.scalar_one_or_none()
+
+
+async def selected_version_row(session: AsyncSession) -> ResumeVersionRow | None:
+    result = await session.execute(select(ResumeVersionRow).where(ResumeVersionRow.is_selected.is_(True)))
+    return result.scalar_one_or_none()
+
+
+async def require_selected_version(session: AsyncSession) -> ResumeVersionRow:
+    row = await selected_version_row(session)
+    if row is None:
+        raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+    return row
+
+
+async def any_version_exists(session: AsyncSession) -> bool:
+    return (await session.execute(select(ResumeVersionRow.id).limit(1))).first() is not None
+
+
+def touch_version(row: ResumeVersionRow) -> None:
+    row.updated_at = datetime.now(timezone.utc).isoformat()
+
+
+def validate_version_name(name: str | None, *, required: bool) -> str:
+    value = (name or "").strip()
+    if not value:
+        if required:
+            raise HTTPException(status_code=422, detail="版本名称不能为空")
+        return ""
+    return value
+
+
+def validate_job_category(job_category: str | None) -> str | None:
+    if job_category is None:
+        return None
+    value = job_category.strip()
+    if value not in JOB_CATEGORIES:
+        raise HTTPException(status_code=422, detail="岗位类别只能是七类岗位或通用。")
+    return value
+
+
+def serialize_version(row: ResumeVersionRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "job_category": row.job_category,
+        "target_role": row.target_role,
+        "industry": row.industry,
+        "company": row.company,
+        "is_selected": row.is_selected,
+        "is_blank": not row.raw_text.strip(),
+        "is_stale": row.parsed_from_raw_revision != row.raw_revision,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+async def deselect_other_versions(session: AsyncSession, selected_id: int) -> None:
+    await session.execute(
+        update(ResumeVersionRow)
+        .where(ResumeVersionRow.is_selected.is_(True), ResumeVersionRow.id != selected_id)
+        .values(is_selected=False)
+    )
+
+
+async def select_version_row(session: AsyncSession, row: ResumeVersionRow) -> None:
+    row.is_selected = True
+    await deselect_other_versions(session, row.id)
 
 
 def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
@@ -734,7 +902,7 @@ def filter_identity_info(text: str, allow_identity_info: bool) -> str:
     )
 
 
-def resume_unusable(row: ResumeRow | None, raw_revision: int) -> bool:
+def resume_unusable(row: ResumeVersionRow | None, raw_revision: int) -> bool:
     """简历不能用于发起 AI 操作：缺失、未解析、解析来源已变化或版本不匹配。"""
     return (
         row is None
@@ -744,10 +912,15 @@ def resume_unusable(row: ResumeRow | None, raw_revision: int) -> bool:
     )
 
 
-async def require_usable_resume(session: AsyncSession, payload_resume_id: int, raw_revision: int) -> ResumeRow:
-    row = await session.get(ResumeRow, payload_resume_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
+async def require_usable_resume(session: AsyncSession, payload_resume_id: int | None, raw_revision: int) -> ResumeVersionRow:
+    if payload_resume_id is None:
+        row = await selected_version_row(session)
+        if row is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
+    else:
+        row = await session.get(ResumeVersionRow, payload_resume_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
     if resume_unusable(row, raw_revision):
         raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能发起全文润色。")
     return row
@@ -805,6 +978,7 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
         task = GenerationTaskRow(
             id=task_id,
             task_type="full_resume_polish",
+            resume_id=resume.id,
             raw_revision=payload.raw_revision,
             config_id=config.id,
             config_revision=config.config_revision,
@@ -906,7 +1080,10 @@ def full_resume_snapshot(parsed: dict[str, Any], allow_identity_info: bool) -> d
 async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str, Any]:
     async with SessionFactory() as session:
         config = await find_model_config(session, payload.config_id)
-        resume = await session.get(ResumeRow, payload.resume_id)
+        if payload.resume_id is None:
+            resume = await selected_version_row(session)
+        else:
+            resume = await session.get(ResumeVersionRow, payload.resume_id)
         if config is None or not config.api_key_ciphertext:
             raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
         if resume_unusable(resume, payload.raw_revision):
@@ -931,6 +1108,7 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         task = GenerationTaskRow(
             id=task_id,
             task_type="entry_optimization",
+            resume_id=resume.id,
             raw_revision=payload.raw_revision,
             config_id=config.id,
             config_revision=config.config_revision,
@@ -1009,9 +1187,12 @@ async def stream_optimization_task(task_id: str) -> StreamingResponse:
 
 async def diagnosis_request_context(
     session: AsyncSession, payload: DiagnosisInput, require_outbound_confirmation: bool = True
-) -> tuple[ModelConfigRow, ResumeRow, dict[str, Any]]:
+) -> tuple[ModelConfigRow, ResumeVersionRow, dict[str, Any]]:
     config = await find_model_config(session, payload.config_id)
-    resume = await session.get(ResumeRow, payload.resume_id)
+    if payload.resume_id is None:
+        resume = await selected_version_row(session)
+    else:
+        resume = await session.get(ResumeVersionRow, payload.resume_id)
     if config is None or not config.api_key_ciphertext:
         raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
     if not config.is_selected:
@@ -1206,7 +1387,9 @@ async def run_diagnosis_task(task_id: str) -> None:
                 task.record_json = None
             else:
                 record_id = uuid.uuid4().hex
-                resume = await session.get(ResumeRow, 1)
+                resume = (
+                    await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
+                )
                 if resume is None or resume.raw_revision != task.raw_revision:
                     set_task_status(task, "failed")
                     task.error_category = "简历版本已变化，无法关联诊断结果"
@@ -1217,6 +1400,7 @@ async def run_diagnosis_task(task_id: str) -> None:
                     record = DiagnosisRecordRow(
                         id=record_id,
                         task_id=task.id,
+                        resume_id=task.resume_id,
                         raw_revision=task.raw_revision,
                         structure_revision=structure_revision,
                         input_snapshot=json.dumps(snapshot, ensure_ascii=False),
@@ -1345,31 +1529,41 @@ async def run_optimization_task(task_id: str) -> None:
                 record_id = uuid.uuid4().hex
                 operation_type = "full_resume_polish" if is_full_resume else "entry_optimization"
                 structure_revision = json.loads(task.operation_params or "{}").get("structure_revision", 1)
-                record = OptimizationRecordRow(
-                    id=record_id,
-                    task_id=task.id,
-                    operation_type=operation_type,
-                    raw_revision=task.raw_revision,
-                    input_snapshot=json.dumps(snapshot, ensure_ascii=False),
-                    output_text=content,
-                    config_revision=task.config_revision,
-                    structure_revision=structure_revision,
-                    created_at=datetime.now(timezone.utc).isoformat(),
+                resume = (
+                    await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
                 )
-                session.add(record)
-                task.output_text = content
-                set_task_status(task, "succeeded")
-                task.record_json = json.dumps(
-                    {
-                        "id": record_id,
-                        "type": operation_type,
-                        "input_snapshot": snapshot,
-                        "output": content,
-                        "raw_revision": task.raw_revision,
-                        "config_revision": task.config_revision,
-                    },
-                    ensure_ascii=False,
-                )
+                if resume is None or resume.raw_revision != task.raw_revision:
+                    set_task_status(task, "failed")
+                    task.error_category = "简历版本已变化，无法关联优化结果"
+                    task.output_text = None
+                    task.record_json = None
+                else:
+                    record = OptimizationRecordRow(
+                        id=record_id,
+                        task_id=task.id,
+                        resume_id=task.resume_id,
+                        operation_type=operation_type,
+                        raw_revision=task.raw_revision,
+                        input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+                        output_text=content,
+                        config_revision=task.config_revision,
+                        structure_revision=structure_revision,
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    session.add(record)
+                    task.output_text = content
+                    set_task_status(task, "succeeded")
+                    task.record_json = json.dumps(
+                        {
+                            "id": record_id,
+                            "type": operation_type,
+                            "input_snapshot": snapshot,
+                            "output": content,
+                            "raw_revision": task.raw_revision,
+                            "config_revision": task.config_revision,
+                        },
+                        ensure_ascii=False,
+                    )
             await session.commit()
     except httpx.TimeoutException:
         async with SessionFactory() as session:
@@ -1439,6 +1633,7 @@ async def _retry_failed_task(
         id=uuid.uuid4().hex,
         task_type=previous.task_type,
         status="created",
+        resume_id=previous.resume_id,
         raw_revision=previous.raw_revision,
         config_id=config.id,
         config_revision=config.config_revision,
@@ -1497,6 +1692,7 @@ async def create_diagnosis_task(payload: DiagnosisInput) -> dict[str, Any]:
         task = GenerationTaskRow(
             id=task_id,
             task_type="resume_diagnosis",
+            resume_id=resume.id,
             raw_revision=resume.raw_revision,
             config_id=config.id,
             config_revision=config.config_revision,
@@ -1618,8 +1814,19 @@ async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
 @app.get("/api/results")
 async def list_results() -> dict[str, Any]:
     async with SessionFactory() as session:
-        optimization_rows = (await session.execute(select(OptimizationRecordRow))).scalars().all()
-        diagnosis_rows = (await session.execute(select(DiagnosisRecordRow))).scalars().all()
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": [], "resume_id": None, "resume_name": None}
+        optimization_rows = (
+            (await session.execute(select(OptimizationRecordRow).where(OptimizationRecordRow.resume_id == selected.id)))
+            .scalars()
+            .all()
+        )
+        diagnosis_rows = (
+            (await session.execute(select(DiagnosisRecordRow).where(DiagnosisRecordRow.resume_id == selected.id)))
+            .scalars()
+            .all()
+        )
         records: list[dict[str, Any]] = []
         for row in optimization_rows:
             snapshot = json.loads(row.input_snapshot)
@@ -1641,6 +1848,8 @@ async def list_results() -> dict[str, Any]:
                     "raw_revision": row.raw_revision,
                     "structure_revision": row.structure_revision,
                     "scope": scope,
+                    "resume_id": selected.id,
+                    "resume_name": selected.name,
                 }
             )
         for row in diagnosis_rows:
@@ -1654,17 +1863,28 @@ async def list_results() -> dict[str, Any]:
                     "raw_revision": row.raw_revision,
                     "structure_revision": row.structure_revision,
                     "scope": "当前结构化简历全文",
+                    "resume_id": selected.id,
+                    "resume_name": selected.name,
                 }
             )
         records.sort(key=lambda item: item["created_at"], reverse=True)
-        return {"records": records}
+        return {"records": records, "resume_id": selected.id, "resume_name": selected.name}
 
 
 @app.get("/api/diagnosis-records")
 async def list_diagnosis_records() -> dict[str, Any]:
     async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": []}
         rows = (
-            (await session.execute(select(DiagnosisRecordRow).order_by(DiagnosisRecordRow.created_at.desc())))
+            (
+                await session.execute(
+                    select(DiagnosisRecordRow)
+                    .where(DiagnosisRecordRow.resume_id == selected.id)
+                    .order_by(DiagnosisRecordRow.created_at.desc())
+                )
+            )
             .scalars()
             .all()
         )
@@ -1679,6 +1899,8 @@ async def list_diagnosis_records() -> dict[str, Any]:
                     "raw_revision": row.raw_revision,
                     "structure_revision": row.structure_revision,
                     "scope": "当前结构化简历全文",
+                    "resume_id": selected.id,
+                    "resume_name": selected.name,
                     "input_snapshot": json.loads(row.input_snapshot),
                     "diagnosis": json.loads(row.diagnosis_json),
                     "config_revision": row.config_revision,
@@ -1691,8 +1913,17 @@ async def list_diagnosis_records() -> dict[str, Any]:
 @app.get("/api/optimization-records")
 async def list_optimization_records() -> dict[str, Any]:
     async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": []}
         rows = (
-            (await session.execute(select(OptimizationRecordRow).order_by(OptimizationRecordRow.created_at.desc())))
+            (
+                await session.execute(
+                    select(OptimizationRecordRow)
+                    .where(OptimizationRecordRow.resume_id == selected.id)
+                    .order_by(OptimizationRecordRow.created_at.desc())
+                )
+            )
             .scalars()
             .all()
         )
@@ -1705,6 +1936,8 @@ async def list_optimization_records() -> dict[str, Any]:
                     "created_at": row.created_at,
                     "raw_revision": row.raw_revision,
                     "structure_revision": row.structure_revision,
+                    "resume_id": selected.id,
+                    "resume_name": selected.name,
                     "input_snapshot": json.loads(row.input_snapshot),
                     "output": row.output_text,
                     "config_revision": row.config_revision,
@@ -1831,38 +2064,101 @@ async def delete_generation_task(task_id: str) -> dict[str, bool]:
         return {"deleted": True}
 
 
-@app.delete("/api/resume/current")
-async def delete_current_resume() -> dict[str, Any]:
-    async with SessionFactory() as session:
-        resume = await current_row(session)
-        if resume is None:
-            raise HTTPException(status_code=404, detail="当前没有简历。")
-        running_tasks = (
-            (
-                await session.execute(
-                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+async def delete_version_with_cascade(session: AsyncSession, version_id: int) -> dict[str, Any]:
+    """删除一份简历版本：校验后先取消其在途任务，再级联删除记录、任务与快照。
+
+    普通删除至少保留一份版本（清空全部数据走 /api/clear-all，不受此限制）。
+    删除当前选中版本后，自动选中剩余版本中最近更新的一份。
+    """
+    versions = (await session.execute(select(ResumeVersionRow))).scalars().all()
+    target = next((row for row in versions if row.id == version_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="简历版本不存在。")
+    if len(versions) <= 1:
+        raise HTTPException(status_code=409, detail="至少保留一份简历版本；如需清空请使用「清空全部数据」。")
+    running_tasks = (
+        (
+            await session.execute(
+                select(GenerationTaskRow).where(
+                    GenerationTaskRow.resume_id == version_id,
+                    GenerationTaskRow.status.in_(["created", "running"]),
                 )
             )
-            .scalars()
-            .all()
         )
-        for task in running_tasks:
-            set_task_status(task, "cancelled")
-            task.output_text = None
-            task.record_json = None
-            task.error_category = "简历已被删除"
-        optimization_rows = (await session.execute(select(OptimizationRecordRow))).scalars().all()
-        for row in optimization_rows:
-            await session.delete(row)
-        diagnosis_rows = (await session.execute(select(DiagnosisRecordRow))).scalars().all()
-        for row in diagnosis_rows:
-            await session.delete(row)
-        tasks = (await session.execute(select(GenerationTaskRow))).scalars().all()
-        for task in tasks:
-            await session.delete(task)
-        await session.delete(resume)
-        await session.commit()
-        return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
+        .scalars()
+        .all()
+    )
+    for task in running_tasks:
+        set_task_status(task, "cancelled")
+        task.output_text = None
+        task.record_json = None
+        task.error_category = "简历版本已删除"
+    for model in (OptimizationRecordRow, DiagnosisRecordRow, GenerationTaskRow):
+        await session.execute(delete(model).where(model.resume_id == version_id))
+    was_selected = target.is_selected
+    await session.delete(target)
+    selected_id: int | None = None
+    if was_selected:
+        remaining = sorted(
+            (row for row in versions if row.id != version_id),
+            key=lambda row: (row.updated_at, row.id),
+            reverse=True,
+        )
+        if remaining:
+            remaining[0].is_selected = True
+            selected_id = remaining[0].id
+    await session.commit()
+    return {"deleted": True, "cancelled_running_tasks": len(running_tasks), "selected_id": selected_id}
+
+
+@app.delete("/api/resume-versions/{version_id}")
+async def delete_resume_version(version_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        return await delete_version_with_cascade(session, version_id)
+
+
+@app.get("/api/resume-versions/{version_id}/deletion-impact")
+async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
+    """删除前影响预览：该版本及将一并删除的记录、任务与输入快照计数。"""
+    async with SessionFactory() as session:
+        version = await session.get(ResumeVersionRow, version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        versions = (await session.execute(select(ResumeVersionRow.id))).scalars().all()
+
+        async def count_of(model: Any) -> int:
+            rows = (await session.execute(select(model.id).where(model.resume_id == version_id))).scalars().all()
+            return len(rows)
+
+        running = (
+            await session.execute(
+                select(GenerationTaskRow.id).where(
+                    GenerationTaskRow.resume_id == version_id,
+                    GenerationTaskRow.status.in_(["created", "running"]),
+                )
+            )
+        ).scalars().all()
+        task_count = await count_of(GenerationTaskRow)
+        return {
+            "version": serialize_version(version),
+            "is_last": len(versions) <= 1,
+            "optimization_records": await count_of(OptimizationRecordRow),
+            "diagnosis_records": await count_of(DiagnosisRecordRow),
+            "tasks": task_count,
+            "running_tasks": len(running),
+            # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
+            "input_snapshots": task_count,
+        }
+
+
+@app.delete("/api/resume/current")
+async def delete_current_resume() -> dict[str, Any]:
+    """删除当前选中简历版本（V1：与版本删除同规则，至少保留一份）。"""
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            raise HTTPException(status_code=404, detail="当前没有简历。")
+        return await delete_version_with_cascade(session, selected.id)
 
 
 @app.delete("/api/clear-all")
@@ -1890,9 +2186,11 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(row)
         for task in (await session.execute(select(GenerationTaskRow))).scalars().all():
             await session.delete(task)
-        resume = await current_row(session)
-        if resume is not None:
-            await session.delete(resume)
+        for version in (await session.execute(select(ResumeVersionRow))).scalars().all():
+            await session.delete(version)
+        legacy = await current_row(session)
+        if legacy is not None:
+            await session.delete(legacy)
         await session.commit()
         return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
 
@@ -1903,11 +2201,173 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/resume-versions")
+async def list_resume_versions() -> dict[str, Any]:
+    """版本列表：按最近更新时间倒序；附当前选中标识。"""
+    async with SessionFactory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(ResumeVersionRow).order_by(
+                        ResumeVersionRow.updated_at.desc(), ResumeVersionRow.id.desc()
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        selected = next((row for row in rows if row.is_selected), None)
+        return {
+            "versions": [serialize_version(row) for row in rows],
+            "selected_id": selected.id if selected else None,
+        }
+
+
+@app.post("/api/resume-versions")
+async def create_resume_version(payload: ResumeVersionCreateInput) -> dict[str, Any]:
+    """创建空白简历版本；名称必填（可重复），创建成功后自动成为当前选中版本。"""
+    name = validate_version_name(payload.name, required=True)
+    job_category = validate_job_category(payload.job_category)
+    async with SessionFactory() as session:
+        row = ResumeVersionRow(
+            name=name,
+            job_category=job_category,
+            target_role=(payload.target_role or "").strip() or None,
+            industry=(payload.industry or "").strip() or None,
+            company=(payload.company or "").strip() or None,
+            is_selected=True,
+            raw_text="",
+            parsed_json=None,
+            parse_status="not_parsed",
+            raw_revision=1,
+            structure_revision=0,
+            parsed_from_raw_revision=0,
+        )
+        session.add(row)
+        await session.flush()
+        await deselect_other_versions(session, row.id)
+        await session.commit()
+        await session.refresh(row)
+        return {"version": serialize_version(row)}
+
+
+@app.put("/api/resume-versions/{version_id}")
+async def update_resume_version(version_id: int, payload: ResumeVersionUpdateInput) -> dict[str, Any]:
+    """编辑版本名称与元数据；除名称外可留空，修改即保存（自动保存）。"""
+    async with SessionFactory() as session:
+        row = await session.get(ResumeVersionRow, version_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        if "name" in payload.model_fields_set:
+            row.name = validate_version_name(payload.name, required=True)
+        if "job_category" in payload.model_fields_set:
+            row.job_category = validate_job_category(payload.job_category)
+        if "target_role" in payload.model_fields_set:
+            row.target_role = (payload.target_role or "").strip() or None
+        if "industry" in payload.model_fields_set:
+            row.industry = (payload.industry or "").strip() or None
+        if "company" in payload.model_fields_set:
+            row.company = (payload.company or "").strip() or None
+        touch_version(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"version": serialize_version(row)}
+
+
+@app.post("/api/resume-versions/{version_id}/select")
+async def select_resume_version(version_id: int) -> dict[str, Any]:
+    """切换当前选中简历版本；选择状态持久化，只影响后续操作。"""
+    async with SessionFactory() as session:
+        row = await session.get(ResumeVersionRow, version_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        await select_version_row(session, row)
+        await session.commit()
+        await session.refresh(row)
+        return {"version": serialize_version(row)}
+
+
+@app.post("/api/resume-versions/{version_id}/duplicate")
+async def duplicate_resume_version(version_id: int) -> dict[str, Any]:
+    """复制简历版本：继承原文、结构化解析状态与版本元数据；不带记录/任务/快照。"""
+    async with SessionFactory() as session:
+        source = await session.get(ResumeVersionRow, version_id)
+        if source is None:
+            raise HTTPException(status_code=404, detail="简历版本不存在。")
+        now = datetime.now(timezone.utc).isoformat()
+        copy = ResumeVersionRow(
+            name=f"{source.name} 副本",
+            job_category=source.job_category,
+            target_role=source.target_role,
+            industry=source.industry,
+            company=source.company,
+            is_selected=True,
+            raw_text=source.raw_text,
+            parsed_json=source.parsed_json,
+            parse_status=source.parse_status,
+            parse_error=source.parse_error,
+            raw_revision=source.raw_revision,
+            structure_revision=source.structure_revision,
+            parsed_from_raw_revision=source.parsed_from_raw_revision,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(copy)
+        await session.flush()
+        await deselect_other_versions(session, copy.id)
+        await session.commit()
+        await session.refresh(copy)
+        return {"version": serialize_version(copy)}
+
+
+@app.get("/api/running-tasks")
+async def list_running_tasks() -> dict[str, Any]:
+    """跨版本在途任务（created/running）清单与全局计数入口。"""
+    async with SessionFactory() as session:
+        tasks = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        version_ids = {task.resume_id for task in tasks if task.resume_id is not None}
+        version_names: dict[int, str] = {}
+        if version_ids:
+            versions = (
+                (await session.execute(select(ResumeVersionRow).where(ResumeVersionRow.id.in_(version_ids))))
+                .scalars()
+                .all()
+            )
+            version_names = {row.id: row.name for row in versions}
+        return {
+            "tasks": [
+                {
+                    "task_id": task.id,
+                    "task_type": task.task_type,
+                    "status": task.status,
+                    "resume_id": task.resume_id,
+                    "resume_name": version_names.get(task.resume_id) if task.resume_id is not None else None,
+                }
+                for task in tasks
+            ],
+            "count": len(tasks),
+        }
+
+
 @app.get("/api/resume/current")
 async def get_current_resume() -> dict[str, Any]:
+    """当前选中简历版本的内容（MVP 单简历读取语义，作用于当前选中版本）。
+
+    选中的空白版本（尚无任何原文）返回 null，与 MVP「尚未保存简历」空状态一致。
+    """
     async with SessionFactory() as session:
-        row = await current_row(session)
-        return {"resume": serialize(row) if row else None}
+        row = await selected_version_row(session)
+        if row is None or not row.raw_text.strip():
+            return {"resume": None}
+        return {"resume": serialize(row)}
 
 
 @app.put("/api/resume/current")
@@ -1925,30 +2385,38 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
         parse_error = "本地解析失败，原始简历文本已保存；请修改后重试。"
 
     async with SessionFactory() as session:
-        row = await current_row(session)
+        row = await selected_version_row(session)
         if row is None:
-            row = ResumeRow(
-                id=1,
+            # 空状态首次保存：必须携带用户填写的非空版本名，且解析成功才创建
+            # （失败不留下半成品版本，见工单 01 第 22 条）
+            name = validate_version_name(payload.version_name, required=True)
+            if parsed is None:
+                raise HTTPException(status_code=422, detail=parse_error or "解析失败，未创建简历版本。")
+            row = ResumeVersionRow(
+                name=name,
+                is_selected=True,
                 raw_text=payload.raw_text,
-                parsed_json=None,
-                parse_status="parse_failed",
+                parsed_json=json.dumps(parsed, ensure_ascii=False),
+                parse_status="parsed",
+                parse_error=None,
                 raw_revision=1,
-                structure_revision=0,
-                parsed_from_raw_revision=0,
+                structure_revision=1,
+                parsed_from_raw_revision=1,
             )
             session.add(row)
         else:
             row.raw_revision += 1
             row.raw_text = payload.raw_text
-        if parsed is None:
-            row.parse_status = "parse_failed"
-            row.parse_error = parse_error
-        else:
-            row.parsed_json = json.dumps(parsed, ensure_ascii=False)
-            row.parse_status = "parsed"
-            row.parse_error = None
-            row.structure_revision += 1
-            row.parsed_from_raw_revision = row.raw_revision
+            if parsed is None:
+                row.parse_status = "parse_failed"
+                row.parse_error = parse_error
+            else:
+                row.parsed_json = json.dumps(parsed, ensure_ascii=False)
+                row.parse_status = "parsed"
+                row.parse_error = None
+                row.structure_revision += 1
+                row.parsed_from_raw_revision = row.raw_revision
+            touch_version(row)
         await session.commit()
         await session.refresh(row)
         return {"resume": serialize(row)}
@@ -1959,14 +2427,13 @@ async def save_source_text(payload: RawResumeInput) -> dict[str, Any]:
     if not payload.raw_text.strip():
         raise HTTPException(status_code=422, detail="简历内容不能为空")
     async with SessionFactory() as session:
-        row = await current_row(session)
-        if row is None:
-            raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+        row = await require_selected_version(session)
         if row.raw_text != payload.raw_text:
             row.raw_text = payload.raw_text
             row.raw_revision += 1
             row.parse_status = "not_parsed"
             row.parse_error = None
+            touch_version(row)
         await session.commit()
         return {"resume": serialize(row)}
 
@@ -1974,9 +2441,7 @@ async def save_source_text(payload: RawResumeInput) -> dict[str, Any]:
 @app.put("/api/resume/current/structured")
 async def save_structured_resume(payload: StructuredResumeInput) -> dict[str, Any]:
     async with SessionFactory() as session:
-        row = await current_row(session)
-        if row is None:
-            raise HTTPException(status_code=404, detail="当前没有已保存的简历")
+        row = await require_selected_version(session)
         if row.raw_revision != payload.raw_revision or row.structure_revision != payload.structure_revision:
             raise HTTPException(status_code=409, detail="简历内容已在其他位置修改，请刷新后重试。")
         if row.parsed_from_raw_revision != row.raw_revision:
@@ -1985,6 +2450,7 @@ async def save_structured_resume(payload: StructuredResumeInput) -> dict[str, An
         parsed["sections"] = payload.sections
         row.parsed_json = json.dumps(parsed, ensure_ascii=False)
         row.structure_revision += 1
+        touch_version(row)
         await session.commit()
         return {"resume": serialize(row)}
 
@@ -1998,7 +2464,7 @@ async def preview_parse_resume(payload: RawResumeInput) -> dict[str, Any]:
     if payload.staged_import:
         return {"resume": preview}
     async with SessionFactory() as session:
-        row = await current_row(session)
+        row = await selected_version_row(session)
         if row is None or row.raw_revision != payload.raw_revision:
             raise HTTPException(status_code=409, detail="原始简历已更改，请重新预览。")
         if row.structure_revision != payload.structure_revision:
@@ -2017,13 +2483,17 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
     except ValueError as error:
         raise HTTPException(status_code=422, detail="解析失败，当前简历未更改。") from error
     async with SessionFactory() as session:
-        row = await current_row(session)
+        row = await selected_version_row(session)
         if row is None:
-            row = ResumeRow(
-                id=1,
+            # 空状态替换导入：同样要求非空版本名；解析已成功才走到这里
+            name = validate_version_name(payload.version_name, required=True)
+            row = ResumeVersionRow(
+                name=name,
+                is_selected=True,
                 raw_text=payload.raw_text,
                 parsed_json=json.dumps(parsed, ensure_ascii=False),
                 parse_status="parsed",
+                parse_error=None,
                 raw_revision=1,
                 structure_revision=1,
                 parsed_from_raw_revision=1,
@@ -2039,6 +2509,7 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
             row.parse_status = "parsed"
             row.parse_error = None
             row.parsed_from_raw_revision = row.raw_revision
+            touch_version(row)
         await session.commit()
         await session.refresh(row)
         return {"resume": serialize(row)}
@@ -2047,9 +2518,7 @@ async def replace_current_resume(payload: RawResumeInput) -> dict[str, Any]:
 @app.post("/api/resume/current/parse")
 async def retry_parse_current_resume() -> dict[str, Any]:
     async with SessionFactory() as session:
-        row = await current_row(session)
-        if row is None:
-            raise HTTPException(status_code=404, detail="当前没有已保存的原始简历文本")
+        row = await require_selected_version(session)
         try:
             parsed = parse_resume(row.raw_text)
         except ValueError as error:
@@ -2067,5 +2536,6 @@ async def retry_parse_current_resume() -> dict[str, Any]:
         row.parsed_from_raw_revision = row.raw_revision
         row.parse_status = "parsed"
         row.parse_error = None
+        touch_version(row)
         await session.commit()
         return {"resume": serialize(row)}

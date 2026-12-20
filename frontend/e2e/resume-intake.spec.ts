@@ -19,6 +19,34 @@ async function useResumeApi(page: Page, options: { failFirstParse?: boolean; fai
   let saved: ResumeRecord | null = null
   let failNextParse = options.failFirstParse ?? false
   let failStructuredSave = options.failStructuredSave ?? false
+  // V1：版本列表由本夹具固定为“存在一份选中版本”，保证录入旅程不落入空状态建版流程
+  await page.route('**/api/resume-versions**', async (route: Route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        json: {
+          versions: [{
+            id: 1,
+            name: '测试版本',
+            job_category: null,
+            target_role: null,
+            industry: null,
+            company: null,
+            is_selected: true,
+            is_blank: saved === null,
+            is_stale: saved?.isStale ?? false,
+            created_at: '2026-01-01T00:00:00+00:00',
+            updated_at: '2026-01-01T00:00:00+00:00',
+          }],
+          selected_id: 1,
+        },
+      })
+      return
+    }
+    await route.fallback()
+  })
+  await page.route('**/api/running-tasks**', async (route: Route) => {
+    await route.fulfill({ json: { tasks: [], count: 0 } })
+  })
   await page.route('**/api/resume/current**', async (route: Route) => {
     const request = route.request()
     if (request.method() === 'GET') { await route.fulfill({ json: { resume: saved } }); return }

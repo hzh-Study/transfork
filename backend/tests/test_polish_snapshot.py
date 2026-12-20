@@ -8,7 +8,7 @@ RAW_RESUME = """## 工作经历
 
 
 async def test_polish_preview_and_create_use_parsed_snapshot(client):
-    resp = await client.put("/api/resume/current", json={"raw_text": RAW_RESUME})
+    resp = await client.put("/api/resume/current", json={"raw_text": RAW_RESUME, "version_name": "验收简历"})
     assert resp.status_code == 200, resp.text
     resume = resp.json()["resume"]
 
