@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
+import { useResumeVersionsStore } from '../stores/resumeVersions'
 import {
   applyAtsActions,
   createAtsCheck,
+  createAtsCheckTempFile,
   deleteAtsRecord,
   fetchAtsRecordPdf,
+  fetchRetainedSourceFile,
   getAtsRecord,
   listAtsRecords,
 } from '../domain/ats-api'
-import type { AtsRecord, AtsRemediation } from '../domain/ats-api'
+import type { AtsRecord, AtsRemediation, AtsSourceMode } from '../domain/ats-api'
 
 const store = useResumeStore()
+const versionsStore = useResumeVersionsStore()
 const records = ref<AtsRecord[]>([])
 const selected = ref<AtsRecord | null>(null)
 const status = ref('')
@@ -21,6 +25,10 @@ const applying = ref(false)
 const pendingDelete = ref<AtsRecord | null>(null)
 const editingId = ref<string | null>(null)
 const editText = ref('')
+// 版式来源选择（工单 12）：保留源文件（默认）/ 本次临时文件 / 纯文本
+const sourceMode = ref<AtsSourceMode>('auto')
+const tempFile = ref<File | null>(null)
+const retainedSource = ref<{ filename: string; size: number } | null>(null)
 
 const canDetect = computed(
   () =>
@@ -37,17 +45,35 @@ const detectHint = computed(() => {
   return ''
 })
 
+const sourceLabel = computed(() => {
+  if (sourceMode.value === 'temp') return '检测来源：本次临时文件（仅本次读取、不保存）'
+  if (sourceMode.value === 'text_only') return '检测来源：当前结构化简历 + 未识别内容（纯文本来源）'
+  return retainedSource.value
+    ? `检测来源：保留源文件：${retainedSource.value.filename}（默认）`
+    : '检测来源：当前结构化简历 + 未识别内容（无保留源文件，将按纯文本检测）'
+})
+
+function sourceKindLabel(kind: AtsRecord['source_kind']): string {
+  return { retained: '保留源文件', temp: '本次临时文件', text_only: '纯文本' }[kind] ?? kind
+}
+
 function remediationTestId(remediation: AtsRemediation): string {
   return `ats-remediation-${remediation.id.replace(/:/g, '-')}`
 }
 
 function staleLabel(record: AtsRecord): string {
-  return record.input_stale ? '基于旧内容' : ''
+  if (record.input_stale) return '基于旧内容'
+  if (record.source_stale) return '基于旧内容（源文件已变化）'
+  return ''
 }
 
 async function load() {
   error.value = ''
   await store.load()
+  const versionId = versionsStore.selectedId
+  if (versionId) {
+    retainedSource.value = await fetchRetainedSourceFile(versionId).catch(() => null)
+  }
   const body = await listAtsRecords().catch(() => null)
   if (body) {
     records.value = body.records
@@ -62,11 +88,18 @@ async function runCheck() {
     error.value = detectHint.value || '无法发起 ATS 检测。'
     return
   }
+  if (sourceMode.value === 'temp' && !tempFile.value) {
+    error.value = '请先为本次检测选择 PDF 或 .docx 文件。'
+    return
+  }
   busy.value = true
   error.value = ''
   status.value = ''
   try {
-    const record = await createAtsCheck()
+    const record =
+      sourceMode.value === 'temp'
+        ? await createAtsCheckTempFile(tempFile.value!)
+        : await createAtsCheck(sourceMode.value)
     records.value = [record, ...records.value]
     selected.value = record
     status.value = '检测完成：已生成一条 ATS 检测记录（完全本地执行，未调用模型、未外发简历）。'
@@ -75,6 +108,11 @@ async function runCheck() {
   } finally {
     busy.value = false
   }
+}
+
+function onTempFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  tempFile.value = input.files?.[0] ?? null
 }
 
 async function selectRecord(record: AtsRecord) {
@@ -185,8 +223,8 @@ async function exportPdf(record: AtsRecord) {
       <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
       <h1 class="text-3xl font-semibold tracking-tight text-slate-900">ATS 检测</h1>
       <p class="mt-2 max-w-3xl text-slate-600">
-        用户主动发起的本地 ATS 文本适配度检测：完全在本机执行，不调用模型、不外发简历或联系方式，每次检测生成一条独立检测记录。
-        检测输入为当前结构化简历与未识别内容，原始简历文本不是检测来源。
+        用户主动发起的本地 ATS 检测：完全在本机执行，不调用模型、不外发简历或联系方式，每次检测生成一条独立检测记录。
+        文本检测输入为当前结构化简历与未识别内容；版式检测可使用该版本保留的导入源文件或本次临时选择的本地文件（仅本次读取、不保存）。
       </p>
       <p class="mt-4 text-sm text-slate-500">
         四个维度：格式规范、章节标题、字体与布局、特殊元素，逐项给分与依据。总分只对可检测维度取算术平均并显示覆盖情况；
@@ -198,11 +236,41 @@ async function exportPdf(record: AtsRecord) {
     <p v-if="error" role="alert" data-testid="ats-error" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ error }}</p>
 
     <section v-if="!store.loading" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="min-w-0">
           <h2 class="text-lg font-semibold text-slate-900">发起 ATS 检测</h2>
-          <p class="mt-1 text-sm text-slate-600" data-testid="ats-source-label">检测来源：当前结构化简历 + 未识别内容（纯文本来源）</p>
-          <p class="mt-1 text-sm text-slate-600">没有可用版式来源时，字体与布局、图片、表格、文本框等版式项标记为「无法检测」，只给出修正说明，不提供结构化写回。</p>
+          <p class="mt-1 text-sm text-slate-600" data-testid="ats-source-label">{{ sourceLabel }}</p>
+          <div class="mt-3 flex flex-wrap items-center gap-4" data-testid="ats-source-mode">
+            <el-radio-group v-model="sourceMode" :disabled="busy">
+              <el-radio-button value="auto" data-testid="ats-source-retained">保留源文件</el-radio-button>
+              <el-radio-button value="temp" data-testid="ats-source-temp">本次临时文件</el-radio-button>
+              <el-radio-button value="text_only" data-testid="ats-source-text">纯文本</el-radio-button>
+            </el-radio-group>
+            <span v-if="sourceMode === 'auto' && retainedSource" class="text-xs text-slate-500" data-testid="ats-retained-filename">
+              {{ retainedSource.filename }}
+            </span>
+          </div>
+          <div v-if="sourceMode === 'auto' && !retainedSource" class="mt-2 text-xs text-slate-500" data-testid="ats-no-retained-source">
+            该版本未保留导入源文件：将按纯文本检测，字体与布局、图片/表格等版式项标记为「无法检测」。可在导入时选择保留源文件，或改用本次临时文件。
+          </div>
+          <div v-if="sourceMode === 'temp'" class="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <label class="block text-sm font-medium text-slate-700" for="ats-temp-file">选择本次检测的 PDF 或 .docx 文件：</label>
+            <input
+              id="ats-temp-file"
+              type="file"
+              accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              class="mt-2 block w-full text-sm text-slate-600"
+              data-testid="ats-temp-file-input"
+              @change="onTempFileChange"
+            />
+            <p class="mt-2 text-xs text-slate-500" data-testid="ats-temp-privacy-note">
+              仅本次读取、不保存：临时文件只在本机内存中解析一次，不会持久化到本地数据，也不会发送到任何外部服务。
+            </p>
+            <p v-if="tempFile" class="mt-1 text-xs text-slate-600" data-testid="ats-temp-file-name">
+              已选择：{{ tempFile.name }}
+            </p>
+          </div>
+          <p class="mt-2 text-xs text-slate-500">没有可检测版式来源时，字体与布局、图片、表格、文本框等版式项标记为「无法检测」，只给出修正说明，不提供结构化写回。</p>
         </div>
         <el-button type="primary" data-testid="start-ats-check" :disabled="!canDetect || busy" :loading="busy" @click="runCheck">开始 ATS 检测</el-button>
       </div>
@@ -218,9 +286,17 @@ async function exportPdf(record: AtsRecord) {
             <p class="mt-1 text-xs text-slate-500">
               检测时间：{{ selected.created_at.slice(0, 19).replace('T', ' ') }}
               <span v-if="selected.resume_name"> · 版本：{{ selected.resume_name }}</span>
-              <span v-if="selected.input_stale" class="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800" data-testid="ats-result-stale">基于旧内容</span>
+              <span v-if="staleLabel(selected)" class="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800" data-testid="ats-result-stale">{{ staleLabel(selected) }}</span>
             </p>
             <p class="mt-1 text-xs text-slate-500" data-testid="ats-record-source">本次检测来源：{{ selected.source?.label || selected.analysis.source.label }}</p>
+            <p
+              v-if="selected.source?.mismatch_hint"
+              class="mt-1 text-xs leading-5 text-amber-700"
+              role="status"
+              data-testid="ats-mismatch-hint"
+            >
+              {{ selected.source.mismatch_hint }}
+            </p>
           </div>
         </div>
         <p class="mt-4 text-2xl font-semibold text-teal-800" data-testid="ats-composite">
@@ -384,8 +460,9 @@ async function exportPdf(record: AtsRecord) {
               <p class="mt-1 text-sm text-slate-700">
                 总分：{{ record.analysis.composite.score === null ? '无可检测维度' : record.analysis.composite.score }}
                 · 可检测项 {{ record.analysis.coverage.items_detectable }}/{{ record.analysis.coverage.items_total }}
-                · 来源：{{ record.source?.label || record.analysis.source.label }}
+                · 来源：{{ sourceKindLabel(record.source_kind) }}<template v-if="record.source_name">（{{ record.source_name }}）</template>
               </p>
+              <p class="mt-1 text-xs text-slate-500" data-testid="ats-record-source-label">{{ record.source?.label || record.analysis.source.label }}</p>
               <span
                 v-if="staleLabel(record)"
                 class="mt-1 inline-block rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800"

@@ -175,9 +175,11 @@ def ats_document_blocks(
     coverage = analysis.get("coverage") or {}
     blocks: list[Block] = []
     if stale:
-        blocks.append(("meta", "基于旧内容：检测后简历内容已变化"))
-    blocks.append(("meta", "来源：ATS 文本检测记录"))
+        blocks.append(("meta", "基于旧内容：检测后简历内容或版式来源已变化"))
+    blocks.append(("meta", "来源：ATS 检测记录"))
     blocks.append(("meta", f"检测来源：{source.get('label') or '当前结构化简历 + 未识别内容'}"))
+    if source.get("mismatch_hint"):
+        blocks.append(("meta", f"提示：{source['mismatch_hint']}"))
     blocks.append(("meta", f"简历版本：{version_name}"))
     blocks.append(("meta", f"检测时间：{created_at}"))
     score = composite.get("score")

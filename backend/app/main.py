@@ -22,6 +22,7 @@ from sqlalchemy import Boolean, LargeBinary, String, Text, delete, select, text,
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app.ats_layout import analyze_with_layout, source_mismatch_hint
 from app.ats_rules import analyze_text_ats
 from app.export_documents import (
     ats_document_blocks,
@@ -498,12 +499,14 @@ class StructuredResumeInput(BaseModel):
 
 
 class AtsRecordRow(Base):
-    """ATS 检测记录（GLOSSARY「ATS 检测记录」）：用户主动发起的一次本地文本检测结果。
+    """ATS 检测记录（GLOSSARY「ATS 检测记录」）：用户主动发起的一次本地检测结果。
 
-    检测输入为当前结构化简历与未识别内容（不含原始简历文本）；四维评分、
-    逐项依据、覆盖与整改建议保存在 analysis_json，整改处理状态独立保存在
-    remediation_states（原始检测内容不可变）。内容变化后旧记录保留可查看，
-    读取时按 raw/structure 版本标记基于旧内容；可单独导出 PDF。
+    检测输入为当前结构化简历与未识别内容（不含原始简历文本）；版式来源为该
+    版本保留源文件或用户本次临时选择的文件（工单 12），来源类型/名称/指纹随
+    记录保存。四维评分、逐项依据、覆盖与整改建议保存在 analysis_json，整改
+    处理状态独立保存在 remediation_states（原始检测内容不可变）。内容或源
+    文件变化后旧记录保留可查看，读取时按 raw/structure 版本与源文件指纹标记
+    基于旧内容；可单独导出 PDF。
     """
 
     __tablename__ = "ats_records"
@@ -515,6 +518,10 @@ class AtsRecordRow(Base):
     # 检测输入快照：{"sections": [...], "unrecognizedSegments": [...]}（无原文）
     input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
     analysis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    # 版式来源（工单 12）：text_only | retained | temp；名称与指纹用于读取时的旧内容标记
+    source_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="text_only")
+    source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_fingerprint: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # 整改处理状态（JSON：remediation_id → {state, decided_at}）
     remediation_states: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 本记录最近一次整改写入后的结构版本（同工单 04 applied_structure_revision）
@@ -859,6 +866,19 @@ async def lifespan(_: FastAPI):
         if "consented_base_url" not in model_config_column_names:
             await connection.exec_driver_sql(
                 "ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL"
+            )
+        # 工单 12：ATS 检测记录的版式来源列（旧库行补列，默认纯文本来源）
+        ats_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM ats_records")
+        ats_column_names = {row[0] for row in ats_columns.fetchall()}
+        if "source_kind" not in ats_column_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE ats_records ADD COLUMN source_kind VARCHAR(20) NOT NULL DEFAULT 'text_only'"
+            )
+        if "source_name" not in ats_column_names:
+            await connection.exec_driver_sql("ALTER TABLE ats_records ADD COLUMN source_name VARCHAR(255) NULL")
+        if "source_fingerprint" not in ats_column_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE ats_records ADD COLUMN source_fingerprint VARCHAR(200) NULL"
             )
         table_check = await connection.exec_driver_sql("SHOW TABLES LIKE 'current_resume'")
         if table_check.first() is not None:
@@ -5305,14 +5325,35 @@ def ats_unit_key(remediation: dict[str, Any]) -> tuple[str, str, int | None]:
     )
 
 
+async def retained_source_fingerprint(session: AsyncSession, resume_id: int) -> str | None:
+    """当前保留源文件指纹（不加载文件内容）；没有保留文件时为 None。"""
+    result = await session.execute(
+        select(
+            ResumeSourceFileRow.filename,
+            ResumeSourceFileRow.size,
+            ResumeSourceFileRow.created_at,
+        ).where(ResumeSourceFileRow.resume_id == resume_id)
+    )
+    row = result.first()
+    if row is None:
+        return None
+    return f"{row.filename}:{row.size}:{row.created_at}"
+
+
+async def retained_source_row(session: AsyncSession, resume_id: int) -> ResumeSourceFileRow | None:
+    result = await session.execute(select(ResumeSourceFileRow).where(ResumeSourceFileRow.resume_id == resume_id))
+    return result.scalar_one_or_none()
+
+
 def serialize_ats_record(
     row: AtsRecordRow,
     *,
     resume_name: str | None,
     version: ResumeVersionRow | None,
     selected: ResumeVersionRow | None,
+    current_source_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """序列化 ATS 检测记录：分析快照原样保留，内容变化只在读取时标记旧内容。"""
+    """序列化 ATS 检测记录：分析快照原样保留，内容/源文件变化只在读取时标记旧内容。"""
     analysis = json.loads(row.analysis_json)
     states = record_remediation_states(row)
     input_stale = (
@@ -5320,6 +5361,8 @@ def serialize_ats_record(
         or version.raw_revision != row.raw_revision
         or version.structure_revision != row.structure_revision
     )
+    # 工单 12：所用保留源文件被修改、替换或删除 → 记录保留并标记基于旧内容
+    source_stale = row.source_kind == "retained" and current_source_fingerprint != row.source_fingerprint
     remediations = []
     for item in analysis.get("remediations") or []:
         state_entry = states.get(item.get("id")) or {}
@@ -5343,51 +5386,178 @@ def serialize_ats_record(
         "raw_revision": row.raw_revision,
         "structure_revision": row.structure_revision,
         "source": analysis.get("source"),
+        "source_kind": row.source_kind,
+        "source_name": row.source_name,
         "analysis": analysis,
         "input_snapshot": json.loads(row.input_snapshot),
         "remediation_states": states,
         "remediations": remediations,
         "input_stale": input_stale,
+        "source_stale": source_stale,
     }
 
 
-@app.post("/api/ats/checks")
-async def create_ats_check() -> dict[str, Any]:
-    """用户主动发起一次本地 ATS 文本检测（不调用模型、不外发、不建任务）。
+class AtsCheckInput(BaseModel):
+    """ATS 检测发起参数：版式来源三选一（工单 12）。
 
-    检测输入只有当前结构化简历与未识别内容；没有可用源文件时，字体与布局、
-    图片/表格/文本框等版式项标为无法检测。每次主动调用创建一条独立记录。
+    auto（默认）= 该版本保留源文件，没有则回退纯文本；retained = 强制使用
+    保留源文件（没有则 409）；text_only = 强制纯文本（工单 11 行为）。
     """
+
+    source: Literal["auto", "retained", "text_only"] = "auto"
+
+
+async def _ats_check_snapshot(session: AsyncSession) -> tuple[ResumeVersionRow, dict[str, Any]]:
+    """检测前置：需要已保存、已解析且不过期的结构化简历；返回快照。"""
+    selected = await require_selected_version(session)
+    if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+        raise HTTPException(
+            status_code=409,
+            detail="尚未完成简历解析或原文已修改（结构过期），请先重新解析再进行 ATS 检测。",
+        )
+    try:
+        parsed = json.loads(selected.parsed_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    snapshot = {
+        "sections": parsed.get("sections") or [],
+        "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
+    }
+    return selected, snapshot
+
+
+async def _persist_ats_check(
+    session: AsyncSession,
+    selected: ResumeVersionRow,
+    snapshot: dict[str, Any],
+    analysis: dict[str, Any],
+    *,
+    source_kind: str,
+    source_name: str | None,
+    source_fingerprint: str | None,
+) -> AtsRecordRow:
+    row = AtsRecordRow(
+        id=uuid.uuid4().hex,
+        resume_id=selected.id,
+        raw_revision=selected.raw_revision,
+        structure_revision=selected.structure_revision,
+        input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+        analysis_json=json.dumps(analysis, ensure_ascii=False),
+        source_kind=source_kind,
+        source_name=source_name,
+        source_fingerprint=source_fingerprint,
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
+@app.post("/api/ats/checks")
+async def create_ats_check(payload: AtsCheckInput | None = None) -> dict[str, Any]:
+    """用户主动发起一次本地 ATS 检测（不调用模型、不外发、不建任务）。
+
+    版式来源默认用该版本保留的导入源文件；没有保留文件时回退纯文本（字体与
+    布局、图片/表格/文本框等版式项标为无法检测）。显式 source 可强制选择。
+    每次主动调用创建一条独立记录。
+    """
+    requested = payload.source if payload is not None else "auto"
     async with SessionFactory() as session:
-        selected = await require_selected_version(session)
-        if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+        selected, snapshot = await _ats_check_snapshot(session)
+        source_row = await retained_source_row(session, selected.id)
+        if requested == "retained" and source_row is None:
             raise HTTPException(
                 status_code=409,
-                detail="尚未完成简历解析或原文已修改（结构过期），请先重新解析再进行 ATS 检测。",
+                detail="该版本未保留导入源文件，请改用本次临时文件或纯文本来源。",
             )
-        try:
-            parsed = json.loads(selected.parsed_json or "{}")
-        except (TypeError, ValueError):
-            parsed = {}
-        snapshot = {
-            "sections": parsed.get("sections") or [],
-            "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
-        }
-        analysis = analyze_text_ats(snapshot)
-        row = AtsRecordRow(
-            id=uuid.uuid4().hex,
-            resume_id=selected.id,
-            raw_revision=selected.raw_revision,
-            structure_revision=selected.structure_revision,
-            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
-            analysis_json=json.dumps(analysis, ensure_ascii=False),
-        )
-        session.add(row)
-        await session.commit()
-        await session.refresh(row)
+        if source_row is not None and requested in {"auto", "retained"}:
+            analysis = analyze_with_layout(
+                snapshot, source_row.filename, source_row.content, kind="retained"
+            )
+            row = await _persist_ats_check(
+                session,
+                selected,
+                snapshot,
+                analysis,
+                source_kind="retained",
+                source_name=source_row.filename,
+                source_fingerprint=f"{source_row.filename}:{source_row.size}:{source_row.created_at}",
+            )
+        else:
+            analysis = analyze_text_ats(snapshot)
+            row = await _persist_ats_check(
+                session,
+                selected,
+                snapshot,
+                analysis,
+                source_kind="text_only",
+                source_name=None,
+                source_fingerprint=None,
+            )
+        fingerprint = await retained_source_fingerprint(session, row.resume_id)
         return {
             "record": serialize_ats_record(
-                row, resume_name=selected.name, version=selected, selected=selected
+                row,
+                resume_name=selected.name,
+                version=selected,
+                selected=selected,
+                current_source_fingerprint=fingerprint,
+            )
+        }
+
+
+@app.post("/api/ats/checks/temp-file")
+async def create_ats_check_temp(file: UploadFile = File(...)) -> dict[str, Any]:
+    """用户为本次检测临时选择 PDF/`.docx`：仅本次读取、不持久化（工单 12）。
+
+    文件只读入内存做版式解析，不落库、不落临时文件；提取文本与当前版本原文
+    比对，可能不一致时附非阻断核对提示。
+    """
+    data = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > MAX_IMPORT_BYTES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"文件超过 {MAX_IMPORT_BYTES // (1024 * 1024)} MB 大小限制，请压缩或拆分后再检测。",
+            )
+    raw = bytes(data)
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(status_code=422, detail="请选择要检测的 PDF 或 .docx 文件。")
+    async with SessionFactory() as session:
+        selected, snapshot = await _ats_check_snapshot(session)
+        try:
+            file_text: str | None = extract_resume_text(filename, raw)
+        except ImportFileError:
+            file_text = None
+        hint = source_mismatch_hint(file_text, selected.raw_text)
+        try:
+            analysis = analyze_with_layout(
+                snapshot, filename, raw, kind="temp", mismatch_hint=hint
+            )
+        except ImportFileError as error:
+            raise HTTPException(status_code=422, detail=error.message) from error
+        row = await _persist_ats_check(
+            session,
+            selected,
+            snapshot,
+            analysis,
+            source_kind="temp",
+            source_name=filename,
+            source_fingerprint=None,
+        )
+        fingerprint = await retained_source_fingerprint(session, row.resume_id)
+        return {
+            "record": serialize_ats_record(
+                row,
+                resume_name=selected.name,
+                version=selected,
+                selected=selected,
+                current_source_fingerprint=fingerprint,
             )
         }
 
@@ -5410,8 +5580,15 @@ async def list_ats_records() -> dict[str, Any]:
             .scalars()
             .all()
         )
+        fingerprint = await retained_source_fingerprint(session, selected.id)
         records = [
-            serialize_ats_record(row, resume_name=selected.name, version=selected, selected=selected)
+            serialize_ats_record(
+                row,
+                resume_name=selected.name,
+                version=selected,
+                selected=selected,
+                current_source_fingerprint=fingerprint,
+            )
             for row in rows
         ]
         return {"records": records, "resume_id": selected.id, "resume_name": selected.name}
@@ -5425,12 +5602,14 @@ async def get_ats_record(record_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="ATS 检测记录不存在。")
         version = await session.get(ResumeVersionRow, row.resume_id)
         selected = await selected_version_row(session)
+        fingerprint = await retained_source_fingerprint(session, row.resume_id)
         return {
             "record": serialize_ats_record(
                 row,
                 resume_name=version.name if version else None,
                 version=version,
                 selected=selected,
+                current_source_fingerprint=fingerprint,
             )
         }
 
@@ -5688,6 +5867,8 @@ async def export_ats_record(payload: AtsRecordExportPayload) -> Response:
             or version.raw_revision != row.raw_revision
             or version.structure_revision != row.structure_revision
         )
+        fingerprint = await retained_source_fingerprint(session, row.resume_id)
+        stale = stale or (row.source_kind == "retained" and fingerprint != row.source_fingerprint)
         blocks = ats_document_blocks(
             version_name=version.name if version else "（已删除的简历版本）",
             analysis=analysis,
