@@ -95,9 +95,21 @@ async def _stop(proc: subprocess.Popen) -> None:
 
 @pytest.mark.asyncio
 async def test_restart_keeps_saved_resume_visible(tmp_path):
+    """失败时附带 uvicorn 日志尾部——本机曾出现间歇性启动失败且详情无处可查。"""
     assert _port_is_free(PORT), f"端口 {PORT} 已被占用，无法进行重启验收"
-
     log_path = tmp_path / "uvicorn-restart.log"
+    try:
+        await _run_restart_check(log_path)
+    except BaseException as error:
+        log_tail = (
+            log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            if log_path.exists()
+            else "(uvicorn 日志不存在)"
+        )
+        raise AssertionError(f"{error}\n--- uvicorn 日志尾部 ---\n{log_tail}") from error
+
+
+async def _run_restart_check(log_path) -> None:
     proc = _spawn_uvicorn(log_path)
     try:
         await _wait_healthy()
