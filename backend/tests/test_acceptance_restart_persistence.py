@@ -56,6 +56,15 @@ def _port_is_free(port: int) -> bool:
             return False
 
 
+def _server_responding(port: int) -> bool:
+    """Windows 的 SO_REUSEADDR 允许双绑定，bind 探测测不出活监听——用真实连接判定。"""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def _spawn_uvicorn(log_path: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["OFFRESUME_ENCRYPTION_KEY"] = _encryption_key()
@@ -110,6 +119,11 @@ async def test_restart_keeps_saved_resume_visible(tmp_path):
 
 
 async def _run_restart_check(log_path) -> None:
+    if _server_responding(PORT):
+        raise AssertionError(
+            f"端口 {PORT} 在测试开始前已有服务在应答（疑似上次残留的 uvicorn，Windows 双绑定会掩盖它）。"
+            "先结束占用该端口的进程再重跑。"
+        )
     proc = _spawn_uvicorn(log_path)
     try:
         await _wait_healthy()
@@ -139,7 +153,8 @@ async def _run_restart_check(log_path) -> None:
     finally:
         await _stop(proc)
 
-    # 服务已终止：端口应释放、接口不可达
+    # 服务已终止：进程必须真的退出（否则 Windows 双绑定会让后续检查打到僵尸服务）
+    assert proc.poll() is not None, "uvicorn 子进程未退出，端口不会真正释放"
     assert _port_is_free(PORT), "进程终止后端口应释放"
     async with httpx.AsyncClient(timeout=2.0) as http:
         with pytest.raises(httpx.HTTPError):
