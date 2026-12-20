@@ -25,6 +25,7 @@ export type ResumeVersionImpact = {
   tasks: number
   running_tasks: number
   input_snapshots: number
+  edit_history?: number
 }
 
 export type RunningTask = {

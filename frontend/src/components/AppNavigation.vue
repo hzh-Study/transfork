@@ -644,6 +644,7 @@ function targetJdPreview(target: JobTarget) {
         <li>诊断记录：{{ impact.diagnosis_records }} 条</li>
         <li>生成任务：{{ impact.tasks }} 个（含输入快照 {{ impact.input_snapshots }} 份）</li>
         <li>其中运行中任务：{{ impact.running_tasks }} 个（将先取消并清除部分输出）</li>
+        <li>修改历史：{{ impact.edit_history ?? 0 }} 条</li>
       </ul>
       <p v-if="impact.is_last" role="alert" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
         这是最后一份简历版本，普通删除不允许删空；如需清空全部数据请使用「清空全部数据」。

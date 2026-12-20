@@ -28,6 +28,7 @@ TABLES = (
     "current_resume",
     "resume_versions",
     "job_targets",
+    "resume_edit_history",
 )
 
 
