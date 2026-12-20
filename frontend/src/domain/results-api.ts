@@ -26,5 +26,11 @@ export async function getDiagnosisRecord(id: string): Promise<DiagnosisResult> {
 export async function getCurrentResumeForExport(): Promise<CurrentResumeSource | null> { return (await read<{resume: CurrentResumeSource | null}>(await fetch(`${apiBase}/resume/current`))).resume }
 export async function deleteOptimizationRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/optimization-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
 export async function deleteDiagnosisRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/diagnosis-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
-export async function deleteCurrentResume(): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' })) }
-export async function clearAllLocalData(): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' })) }
+export async function deleteCurrentResume(): Promise<void> {
+  const { withStallRetry } = await import('./stall-retry')
+  await withStallRetry(async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' })))
+}
+export async function clearAllLocalData(): Promise<void> {
+  const { withStallRetry } = await import('./stall-retry')
+  await withStallRetry(async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' })))
+}
