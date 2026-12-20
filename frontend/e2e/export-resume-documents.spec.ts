@@ -131,13 +131,25 @@ async function readDownload(page: Page, click: () => Promise<void>) {
   return { name: download.suggestedFilename(), body: readFileSync(filePath, 'utf8') }
 }
 
+// 作用域选择器：页面级查询会与工单 01 的头部「当前简历版本：…」文案及
+// 导航「查看跨版本运行任务」按钮产生子串/严格模式冲突，一律收敛到各自容器。
+const exportPanel = (page: Page) => page.getByRole('region', { name: '全文来源操作' })
+const recordList = (page: Page) => page.getByRole('region', { name: '结果记录列表' })
+
+// 首个用例会撞上 vite 冷启动：/results 是路由级懒加载 chunk，'load' 事件
+// 不含它，expect 默认 5s 可能早于挂载完成。统一先等导出面板挂载再断言。
+async function gotoResults(page: Page) {
+  await page.goto('/results')
+  await expect(exportPanel(page)).toBeVisible({ timeout: 20000 })
+}
+
 test('当前结构化简历导出纯文本：下载结果含来源与版本，模块与未识别内容保序', async ({ page }) => {
   await stubResultsApi(page, 'current')
-  await page.goto('/results')
+  await gotoResults(page)
 
-  // 导出前显示所选来源与简历版本
-  await expect(page.getByText('来源：当前结构化简历')).toBeVisible()
-  await expect(page.getByText('简历版本：导出测试版本')).toBeVisible()
+  // 导出前显示所选来源与简历版本（收敛到导出面板，避开头部「当前简历版本」文案）
+  await expect(exportPanel(page).getByText('来源：当前结构化简历')).toBeVisible()
+  await expect(exportPanel(page).getByText('简历版本：导出测试版本')).toBeVisible()
 
   await page.getByLabel('导出格式').selectOption('text')
   const { name, body } = await readDownload(page, () => page.getByRole('button', { name: '导出', exact: true }).click())
@@ -161,7 +173,7 @@ test('当前结构化简历导出纯文本：下载结果含来源与版本，�
 
 test('当前结构化简历导出 Markdown：文件头带来源与版本', async ({ page }) => {
   await stubResultsApi(page, 'current')
-  await page.goto('/results')
+  await gotoResults(page)
 
   await page.getByLabel('导出格式').selectOption('markdown')
   const { name, body } = await readDownload(page, () => page.getByRole('button', { name: '导出', exact: true }).click())
@@ -183,7 +195,7 @@ test('当前结构化简历导出 PDF：请求参数与下载文件', async ({ p
       body: Buffer.from('%PDF-1.4 stub export'),
     })
   })
-  await page.goto('/results')
+  await gotoResults(page)
 
   await page.getByLabel('导出格式').selectOption('pdf')
   const downloadPromise = page.waitForEvent('download')
@@ -206,7 +218,7 @@ test('当前结构化简历导出 Word：请求参数与下载文件', async ({ 
       body: Buffer.from('PK stub docx'),
     })
   })
-  await page.goto('/results')
+  await gotoResults(page)
 
   await page.getByLabel('导出格式').selectOption('docx')
   const downloadPromise = page.waitForEvent('download')
@@ -228,11 +240,11 @@ test('选择全文优化记录后导出：请求携带记录 ID，文件头显�
       body: Buffer.from('%PDF-1.4 stub'),
     })
   })
-  await page.goto('/results')
+  await gotoResults(page)
 
   await page.getByLabel('内容来源').selectOption(FULL_RECORD.id)
-  await expect(page.getByText('来源：全文润色 · 全部模块')).toBeVisible()
-  await expect(page.getByText('简历版本：导出测试版本')).toBeVisible()
+  await expect(exportPanel(page).getByText('来源：全文润色 · 全部模块')).toBeVisible()
+  await expect(exportPanel(page).getByText('简历版本：导出测试版本')).toBeVisible()
 
   await page.getByLabel('导出格式').selectOption('pdf')
   const downloadPromise = page.waitForEvent('download')
@@ -247,7 +259,7 @@ test('选择全文优化记录后导出：请求携带记录 ID，文件头显�
 
 test('全文优化记录导出 Markdown：内容为记录输出且带来源与版本文件头', async ({ page }) => {
   await stubResultsApi(page, 'full')
-  await page.goto('/results')
+  await gotoResults(page)
 
   await page.getByLabel('内容来源').selectOption(FULL_RECORD.id)
   await page.getByLabel('导出格式').selectOption('markdown')
@@ -261,9 +273,10 @@ test('全文优化记录导出 Markdown：内容为记录输出且带来源与�
 
 test('单条优化记录详情导出仅纯文本/Markdown，且只输出该条内容', async ({ page }) => {
   await stubResultsApi(page, 'entry')
-  await page.goto('/results')
+  await gotoResults(page)
 
-  await page.getByRole('button', { name: '查看' }).click()
+  // 收敛到记录列表：页面级「查看」会同时命中导航的「查看跨版本运行任务」
+  await recordList(page).getByRole('button', { name: '查看' }).click()
   const detail = page.getByRole('region', { name: '结果详情' })
   await expect(detail.getByText('简历版本：导出测试版本')).toBeVisible()
 
@@ -286,9 +299,9 @@ test('单条优化记录详情导出仅纯文本/Markdown，且只输出该条�
 
 test('诊断记录详情不提供复制与导出', async ({ page }) => {
   await stubResultsApi(page, 'diagnosis')
-  await page.goto('/results')
+  await gotoResults(page)
 
-  await page.getByRole('button', { name: '查看' }).click()
+  await recordList(page).getByRole('button', { name: '查看' }).click()
   const detail = page.getByRole('region', { name: '结果详情' })
   await expect(detail.getByText('诊断记录只查看，不提供复制或导出。')).toBeVisible()
   await expect(detail.getByRole('button', { name: /复制/ })).toHaveCount(0)
@@ -297,11 +310,11 @@ test('诊断记录详情不提供复制与导出', async ({ page }) => {
 
 test('过期结构化内容不能作为导出来源', async ({ page }) => {
   await stubResultsApi(page, 'stale')
-  await page.goto('/results')
+  await gotoResults(page)
 
-  await expect(page.getByRole('alert')).toContainText('已过期')
-  await expect(page.getByRole('button', { name: '导出', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '复制全文' })).toHaveCount(0)
+  await expect(exportPanel(page).getByRole('alert')).toContainText('已过期')
+  await expect(exportPanel(page).getByRole('button', { name: '导出', exact: true })).toHaveCount(0)
+  await expect(exportPanel(page).getByRole('button', { name: '复制全文' })).toHaveCount(0)
 })
 
 test('未保存草稿可导出且明确标注未保存状态与版本', async ({ page }) => {
