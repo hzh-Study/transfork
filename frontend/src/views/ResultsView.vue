@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults, deleteOptimizationRecord, deleteDiagnosisRecord } from '../domain/results-api'
 import type { CurrentResumeSource, OptimizationResult, ResultRecord } from '../domain/results-api'
-import { fetchResumeDocument } from '../domain/export-api'
+import { fetchResumeDocument, fetchOptimizationReport } from '../domain/export-api'
 import { listRunningTasks } from '../domain/resume-versions-api'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
 import { useSuggestionsStore } from '../stores/suggestions'
@@ -52,6 +52,11 @@ const sourceContent = computed(() => {
   return record.output
 })
 const eligibleFullSources = computed(() => records.value.filter((record): record is OptimizationResult => record.type === 'full_resume_polish'))
+// 工单 13：完整优化报告的可选诊断仅限当前版本的诊断记录（列表已按选中版本过滤）
+const diagnosisRecords = computed(() => records.value.filter((record): record is Extract<ResultRecord, { type: 'resume_diagnosis' }> => record.type === 'resume_diagnosis'))
+// 报告选择状态：来源必选全文优化记录，诊断可选（空 = 不附带）
+const reportSourceId = ref('')
+const reportDiagnosisId = ref('')
 const priorityLabels = { high: '高', medium: '中', low: '低' } as const
 
 function renderFullResume(sections: CurrentResumeSource['sections'], unrecognizedSegments: string[]) {
@@ -116,6 +121,8 @@ async function confirmDelete() {
     else await deleteOptimizationRecord(record.id)
     records.value = records.value.filter((r) => r.id !== record.id)
     if (selected.value?.id === record.id) selected.value = null
+    if (reportSourceId.value === record.id) reportSourceId.value = ''
+    if (reportDiagnosisId.value === record.id) reportDiagnosisId.value = ''
     error.value = `已永久删除记录：${record.title}`
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '删除失败。' }
   finally { pendingDelete.value = null }
@@ -187,6 +194,21 @@ function exportSelectedOptimization() {
     markdown ? 'text/markdown' : 'text/plain',
   )
 }
+
+/** 导出完整优化报告 PDF（工单 13）：来源必选全文优化记录，诊断可选。 */
+async function exportReport() {
+  if (!reportSourceId.value) return
+  error.value = ''
+  try {
+    const blob = await fetchOptimizationReport({
+      record_id: reportSourceId.value,
+      diagnosis_record_id: reportDiagnosisId.value || undefined,
+    })
+    triggerDownload(blob, 'offresume-optimization-report.pdf')
+    const versionName = records.value.find((record) => record.id === reportSourceId.value)?.resume_name || currentVersionName.value
+    error.value = `已导出完整优化报告 · 简历版本：${versionName || '未命名版本'}`
+  } catch (cause) { error.value = cause instanceof Error ? cause.message : '导出失败，请重试。' }
+}
 </script>
 
 <template>
@@ -227,6 +249,42 @@ function exportSelectedOptimization() {
           <p class="mt-1 text-xs text-slate-500">简历版本：{{ exportVersionName || '未命名版本' }}</p>
           <p v-if="sourceKind === 'current' && currentSourceUnavailable" role="alert" class="mt-3 text-sm text-amber-800">当前简历不存在、未解析成功或已过期，不能作为复制、导出或比较来源。</p>
           <template v-else><div class="mt-4 flex flex-wrap gap-2"><el-button size="small" @click="copySource">复制全文</el-button><select v-model="exportFormat" aria-label="导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option v-for="option in formatOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select><el-button size="small" @click="exportSource">导出</el-button></div><pre class="mt-4 max-h-64 overflow-auto rounded-xl bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ sourceContent }}</pre></template>
+        </section>
+
+        <section class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="完整优化报告">
+          <h2 class="font-semibold text-slate-900">导出完整优化报告</h2>
+          <p class="mt-1 text-xs text-slate-500">报告绑定一条完整全文优化记录；单条经历优化不能作为报告来源。</p>
+          <label for="report-source" class="mt-4 block text-sm text-slate-600">报告来源（全文优化记录）</label>
+          <select
+            id="report-source"
+            data-testid="report-source-select"
+            v-model="reportSourceId"
+            class="mt-1 w-full rounded-lg border border-slate-300 p-2"
+          >
+            <option value="">选择全文优化记录…</option>
+            <option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
+          </select>
+          <label for="report-diagnosis" class="mt-3 block text-sm text-slate-600">附带诊断记录（可选 · 同一版本）</label>
+          <select
+            id="report-diagnosis"
+            data-testid="report-diagnosis-select"
+            v-model="reportDiagnosisId"
+            class="mt-1 w-full rounded-lg border border-slate-300 p-2"
+          >
+            <option value="">不附带诊断（报告将说明没有相关诊断）</option>
+            <option v-for="record in diagnosisRecords" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
+          </select>
+          <p class="mt-3 text-xs text-slate-500">报告含来源标识、完整优化结果、建议处理状态与实际写入修改；不含 ATS 检测、匹配记录、其他优化记录或岗位目标。</p>
+          <el-button
+            type="primary"
+            plain
+            data-testid="export-report"
+            class="mt-3"
+            :disabled="!reportSourceId"
+            @click="exportReport"
+          >
+            导出报告 PDF
+          </el-button>
         </section>
 
         <section v-if="selected" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="结果详情">
