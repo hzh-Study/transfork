@@ -1,0 +1,20 @@
+#!/bin/sh
+# pre-push 快速检查（秒级、无需数据库）：ruff + compileall + eslint + typecheck。
+# 完整 pytest 见 CI；本地真后端 E2E 用 npm run test:e2e:isolated。
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+PY=".venv/Scripts/python.exe"
+[ -x "$PY" ] || PY=".venv/bin/python"
+[ -x "$PY" ] || PY=python
+
+echo "pre-push: ruff check + format + compileall"
+"$PY" -m ruff check backend/
+"$PY" -m ruff format --check backend/
+"$PY" -m compileall -q backend
+
+echo "pre-push: eslint + vue-tsc"
+npx eslint frontend/src --ext .ts,.vue
+npx vue-tsc --noEmit
+
+echo "pre-push: 全部通过"

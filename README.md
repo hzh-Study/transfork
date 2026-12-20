@@ -56,6 +56,8 @@ pytest -q            # 后端 API/验收测试（需要 MySQL；见 backend/test
 
 ⚠️ **`npm run test:e2e`（不带 isolated）会把 `/api` 代理到 `127.0.0.1:8000` 开发库**，其中 `delete-and-clear` 用例会执行清空全部数据（**包括模型配置与 API Key**）。本地跑真后端 E2E 一律用 `npm run test:e2e:isolated`（自动使用8002 + `offresume_e2e` 隔离库并停掉可能指向开发库的 vite）。CI 使用自己的临时数据库，不受影响。
 
+仓库启用了本地 pre-push 快速检查（ruff + compileall + eslint + vue-tsc，约15秒、无需数据库；`git config core.hooksPath .githooks` 已在本机配置，新克隆需执行一次）。完整 pytest 由 CI 承担。
+
 浏览器 E2E 以 Playwright 打开完整页面，并通过 OpenAI 兼容服务测试边界的同类方式观察浏览器可见行为；数据库持久化验收需在安装了 Docker 与 Python 的环境中启动 MySQL/FastAPI 后进行。`test:e2e:mock` 使用 Node.js Mock API 服务器模拟后端接口，可在无 Python/Docker 环境中验证前端交互逻辑（结构性依赖真实后端的 spec 在 mock 模式下按 `MOCK_API` 守卫跳过）。
 
 ## 无 Docker 的便携验收环境（本机替代方案）
