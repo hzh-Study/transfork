@@ -1020,9 +1020,30 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     if not isinstance(dimensions, list) or len(dimensions) != 3:
         raise ValueError("诊断结果必须包含三个维度。")
     required = {"structure_completeness", "quantified_content", "professional_language"}
-    seen = {dimension.get("key") for dimension in dimensions if isinstance(dimension, dict)}
+    # 兼容模型把维度标识写进 name（提示词若未显式要求 key 字段时的常见漂移）：
+    # name 持有标识符或中文名时均可反查出 key，标识符形态同时换回中文展示名。
+    display_names = {
+        "structure_completeness": "结构完整性",
+        "quantified_content": "内容量化程度",
+        "professional_language": "语言专业性",
+    }
+    alias_to_key = {name: key for key, name in display_names.items()} | {key: key for key in required}
+    resolved: list[Any] = []
+    for dimension in dimensions:
+        if isinstance(dimension, dict) and not dimension.get("key"):
+            name_value = str(dimension.get("name") or "").strip()
+            alias_key = alias_to_key.get(name_value)
+            if alias_key is not None:
+                dimension = {
+                    **dimension,
+                    "key": alias_key,
+                    "name": display_names[alias_key] if name_value == alias_key else name_value,
+                }
+        resolved.append(dimension)
+    seen = {dimension.get("key") for dimension in resolved if isinstance(dimension, dict)}
     if seen != required:
         raise ValueError("诊断结果缺少固定的三个维度。")
+    dimensions = resolved
     normalized = []
     scores = []
     for dimension in dimensions:
@@ -1115,8 +1136,9 @@ async def run_diagnosis_task(task_id: str) -> None:
                     "content": (
                         "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。"
                         "不要编造事实、数字、时间、技能、经历或招聘结论。"
-                        "严格返回 JSON：三个固定维度 structure_completeness、quantified_content、professional_language；"
-                        "每个维度有 name、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
+                        "严格返回 JSON：三个固定维度，每个维度对象必须含 key 字段"
+                        "（只能是 structure_completeness、quantified_content、professional_language 之一）、"
+                        "name（中文名称）、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
                         "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
                         "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
                         "issues[] 按 high、medium、low 排序，每条含 location、problem、reason、suggestion。"
