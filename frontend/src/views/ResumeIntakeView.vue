@@ -384,6 +384,15 @@ async function copyUnsavedDraft() {
 
 watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
 
+// 版本切换/删除等 load() 重载带回不同原文时，草稿跟随新版本内容
+// （含从比较对话框跳回对应版本）；保存/重解析响应不触发，不会覆盖正在输入的草稿
+watch(
+  () => store.contentRevision,
+  () => {
+    draft.value = store.resume?.rawText ?? ''
+  },
+)
+
 const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
 const deleteImpact = ref<ResumeVersionImpact | null>(null)
 const deleteImpactError = ref('')

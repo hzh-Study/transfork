@@ -176,7 +176,8 @@ test('比较两个独立版本：条目新增/删除/修改、原文差异，只
   await expect(compareDialog(page)).toBeHidden()
   await expect(versionsDialog(page)).toBeHidden()
   await expect(page.getByTestId('versions-button')).toContainText('当前版本：对照版本')
-  await expect(page.getByLabel('原始简历文本')).toHaveValue(/某某协会｜部长/)
+  // exact：页面上另有比较对话框里的 aria-label="原始简历文本差异" 区块（关闭后仍在 DOM）
+  await expect(page.getByLabel('原始简历文本', { exact: true })).toHaveValue(/某某协会｜部长/)
 })
 
 test('过期结构化内容参与只读比较，并在比较双方显著标记已过期', async ({ page }) => {
