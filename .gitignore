@@ -1,4 +1,5 @@
 node_modules/
+frontend/.vite-cache/
 dist/
 coverage/
 test-results/
