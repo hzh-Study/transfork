@@ -155,6 +155,105 @@ def build_document(fmt: str, blocks: Sequence[Block]) -> bytes:
     raise ValueError(f"不支持的导出格式: {fmt}")
 
 
+def optimization_report_blocks(
+    *,
+    version_name: str,
+    operation_title: str,
+    scope: str,
+    created_at: str,
+    raw_revision: int,
+    structure_revision: int,
+    target_position: str | None,
+    job_category: str,
+    job_category_fallback: bool,
+    strength: str,
+    strength_fallback: bool,
+    output_text: str,
+    suggestions: Sequence[Mapping[str, Any]],
+    diagnosis: Mapping[str, Any] | None,
+    diagnosis_created_at: str | None,
+) -> list[Block]:
+    """完整优化报告 → 导出块序列（工单 13：绑定一条全文优化记录的 PDF 报告）。
+
+    纯本地渲染。来源只写标识（操作范围/时间/输入版本/目标岗位），不附完整
+    模型输入快照；不含 ATS、匹配、其他优化记录或岗位目标列表。诊断仅在用户
+    显式选择时纳入；没有诊断或没有已写入修改时明确说明。
+    """
+    blocks: list[Block] = [
+        ("meta", "来源：完整优化报告"),
+        ("meta", f"简历版本：{version_name}"),
+        ("heading", "来源标识"),
+        ("body", f"优化操作：{operation_title}"),
+        ("body", f"操作范围：{scope}"),
+        ("body", f"操作时间：{created_at}"),
+        ("body", f"输入版本：原文版本 {raw_revision} · 结构版本 {structure_revision}"),
+    ]
+    if target_position:
+        blocks.append(("body", f"目标岗位：{target_position}"))
+
+    category_note = "（记录未保存岗位类别，按通用显示）" if job_category_fallback else ""
+    strength_note = "（记录未保存优化强度，按中度显示）" if strength_fallback else ""
+    blocks.extend(
+        [
+            ("heading", "岗位类别与优化强度"),
+            ("body", f"岗位类别：{job_category}{category_note}"),
+            ("body", f"优化强度：{strength}{strength_note}"),
+            ("heading", "优化结果"),
+        ]
+    )
+    blocks.extend(blocks_from_text(output_text))
+
+    state_labels = {"pending": "待处理", "accepted": "已接受", "rejected": "已拒绝", "edited": "已编辑"}
+    blocks.append(("heading", "建议处理状态"))
+    if not suggestions:
+        blocks.append(("body", "本次优化结果与输入一致，没有可处理的建议。"))
+    for item in suggestions:
+        label = state_labels.get(str(item.get("state")), "待处理")
+        entry_no = int(item.get("entry_index") or 0) + 1
+        blocks.append(("body", f"〈{item.get('section_title')}〉条目 {entry_no}：{label}"))
+
+    blocks.append(("heading", "实际写入修改"))
+    written = [item for item in suggestions if str(item.get("state")) in {"accepted", "edited"}]
+    if not written:
+        blocks.append(("body", "暂无已写入修改"))
+    for item in written:
+        entry_no = int(item.get("entry_index") or 0) + 1
+        blocks.append(("body", f"〈{item.get('section_title')}〉条目 {entry_no}"))
+        final_text = str(item.get("final_text") or item.get("proposed_text") or "")
+        if final_text:
+            blocks.append(("body", final_text))
+
+    blocks.append(("heading", "关联诊断"))
+    if diagnosis is None:
+        blocks.append(("body", "没有相关诊断记录，本报告不含诊断评分与问题建议。"))
+        return blocks
+    if diagnosis_created_at:
+        blocks.append(("body", f"诊断时间：{diagnosis_created_at}"))
+    overall = diagnosis.get("overall_score")
+    blocks.append(
+        ("body", f"综合分：{overall}" if overall is not None else "综合分：信息不足，不计算")
+    )
+    for dimension in diagnosis.get("dimensions") or []:
+        score = dimension.get("score")
+        score_text = "信息不足" if score is None else str(score)
+        blocks.append(("body", f"{dimension.get('name')}：{score_text}"))
+        if dimension.get("basis"):
+            blocks.append(("body", f"评分依据：{dimension['basis']}"))
+        for evidence in dimension.get("evidence") or []:
+            blocks.append(("body", f"依据：{evidence}"))
+    priority_labels = {"high": "高", "medium": "中", "low": "低"}
+    for issue in diagnosis.get("issues") or []:
+        priority = priority_labels.get(str(issue.get("priority")), str(issue.get("priority") or ""))
+        blocks.append(("body", f"{issue.get('location')} · {priority}优先级：{issue.get('problem')}"))
+        if issue.get("reason"):
+            blocks.append(("body", f"原因：{issue['reason']}"))
+        if issue.get("suggestion"):
+            blocks.append(("body", f"建议：{issue['suggestion']}"))
+    if diagnosis.get("disclaimer"):
+        blocks.append(("meta", str(diagnosis["disclaimer"])))
+    return blocks
+
+
 def ats_document_blocks(
     *,
     version_name: str,

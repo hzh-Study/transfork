@@ -30,6 +30,7 @@ from app.export_documents import (
     build_document,
     document_blocks,
     meta_blocks,
+    optimization_report_blocks,
 )
 from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
 
@@ -5208,10 +5209,13 @@ async def apply_suggestion_actions(payload: SuggestionApplyInput) -> dict[str, A
             states = record_suggestion_states(record)
             if action.action == "reject":
                 state = "rejected"
+                state_entry: dict[str, Any] = {"state": state, "decided_at": now}
             else:
                 effective = action.text if action.text is not None else suggestion["proposed_text"]
                 state = "accepted" if effective == suggestion["proposed_text"] else "edited"
-            states[suggestion["id"]] = {"state": state, "decided_at": now}
+                # 工单 13：接受/编辑落库最终写入文本，供完整优化报告的「实际写入修改」引用
+                state_entry = {"state": state, "decided_at": now, "final_text": effective}
+            states[suggestion["id"]] = state_entry
             record.suggestion_states = json.dumps(states, ensure_ascii=False)
             new_states.setdefault(record.id, {})[suggestion["id"]] = state
 
@@ -5882,4 +5886,98 @@ async def export_ats_record(payload: AtsRecordExportPayload) -> Response:
         content=data,
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="offresume-ats-check.pdf"'},
+    )
+
+
+class OptimizationReportExportPayload(BaseModel):
+    """完整优化报告导出请求（工单 13）：绑定一条全文优化记录，诊断可选。"""
+
+    record_id: str
+    diagnosis_record_id: str | None = None
+    format: Literal["pdf"] = "pdf"
+
+
+@app.post("/api/exports/optimization-report")
+async def export_optimization_report(payload: OptimizationReportExportPayload) -> Response:
+    """全文优化记录 → 完整优化报告 PDF（复用工单 06 的单栏标准模板生成器）。
+
+    - 只绑定用户选定的一条全文优化记录；单条经历优化记录拒绝作为报告来源；
+    - 诊断记录可选且必须属于同一简历版本；没有诊断/没有已写入修改时仍导出并说明；
+    - 来源只写标识（操作范围/时间/输入版本/目标岗位），不附完整模型输入快照；
+      不包含 ATS、匹配、其他优化记录或岗位目标列表（仅从选定记录取数）。
+    """
+    async with SessionFactory() as session:
+        row = await session.get(OptimizationRecordRow, payload.record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="优化记录不存在。")
+        if row.operation_type == "entry_optimization":
+            raise HTTPException(
+                status_code=409,
+                detail="单条经历优化记录不能作为完整报告来源，请选择完整全文优化记录。",
+            )
+        version = await session.get(ResumeVersionRow, row.resume_id) if row.resume_id is not None else None
+
+        try:
+            params = json.loads((await session.get(GenerationTaskRow, row.task_id)).operation_params or "{}")
+        except (AttributeError, TypeError, ValueError):
+            params = {}
+        job_category = str(params.get("job_category") or "通用")
+        strength = str(params.get("strength") or DEFAULT_OPTIMIZATION_STRENGTH)
+
+        try:
+            snapshot = json.loads(row.input_snapshot)
+        except (TypeError, ValueError):
+            snapshot = {}
+        target_position = str(snapshot.get("target_position") or params.get("target_position") or "").strip() or None
+
+        states = record_suggestion_states(row)
+        suggestions: list[dict[str, Any]] = []
+        for item in derive_record_suggestions(row):
+            state_entry = states.get(item["id"]) or {}
+            suggestions.append(
+                {
+                    "section_title": item["section_title"],
+                    "entry_index": item["entry_index"],
+                    "state": str(state_entry.get("state") or "pending"),
+                    "proposed_text": item["proposed_text"],
+                    "final_text": state_entry.get("final_text"),
+                }
+            )
+
+        diagnosis: dict[str, Any] | None = None
+        diagnosis_created_at: str | None = None
+        if payload.diagnosis_record_id:
+            diag = await session.get(DiagnosisRecordRow, payload.diagnosis_record_id)
+            if diag is None:
+                raise HTTPException(status_code=404, detail="诊断记录不存在。")
+            if diag.resume_id != row.resume_id:
+                raise HTTPException(status_code=409, detail="诊断记录不属于同一简历版本，请重新选择。")
+            try:
+                diagnosis = json.loads(diag.diagnosis_json)
+            except (TypeError, ValueError):
+                diagnosis = {}
+            diagnosis_created_at = diag.created_at
+
+        blocks = optimization_report_blocks(
+            version_name=version.name if version else "（已删除的简历版本）",
+            operation_title=optimization_record_title(row),
+            scope="当前结构化简历全文",
+            created_at=row.created_at,
+            raw_revision=row.raw_revision,
+            structure_revision=row.structure_revision,
+            target_position=target_position,
+            job_category=job_category,
+            job_category_fallback="job_category" not in params,
+            strength=strength,
+            strength_fallback="strength" not in params,
+            output_text=row.output_text or "",
+            suggestions=suggestions,
+            diagnosis=diagnosis,
+            diagnosis_created_at=diagnosis_created_at,
+        )
+    data = build_document(payload.format, blocks)
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="offresume-optimization-report.pdf"'},
     )
