@@ -105,7 +105,8 @@ async function setVersionDefaultCategory(page: Page, versionName: string, catego
   await dialog.getByRole('listitem').filter({ hasText: versionName }).getByRole('button', { name: '编辑' }).click()
   const form = dialog.locator(`form[aria-label="编辑${versionName}信息"]`)
   await expect(form).toBeVisible()
-  await form.getByLabel('默认岗位类别').click()
+  // el-select 的内层 input 被占位 span 覆盖会拦截点击；点占位文本展开下拉（与 resume-versions 用法一致）
+  await form.getByText('七类岗位或通用').click()
   await page.getByRole('option', { name: category, exact: true }).click()
   await expect(form.getByText('已保存')).toBeVisible()
   await form.getByRole('button', { name: '完成编辑' }).click()
@@ -125,6 +126,8 @@ async function createModelConfig(page: Page, baseUrl: string, name: string) {
   await expect(config).toBeVisible()
   await config.getByRole('button', { name: '设为当前配置' }).click()
   await expect(config.getByText('当前配置')).toBeVisible()
+  // 三个调用方随后都在录入页断言/操作；配置页建完不返回会让后续定位落空
+  await page.goto('/')
 }
 
 const RAW_RESUME = [
