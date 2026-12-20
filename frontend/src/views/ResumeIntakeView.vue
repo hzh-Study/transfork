@@ -382,6 +382,22 @@ async function copyUnsavedDraft() {
   catch { store.error = '无法访问剪贴板。未保存草稿仍保留在页面中。' }
 }
 
+// 未保存草稿导出（MVP 行为）：仅纯文本/Markdown，文件内明确标注未保存状态与来源版本
+const draftExportFormat = ref<'markdown' | 'text'>('markdown')
+
+function exportUnsavedDraft() {
+  const body = store.resume?.sections.map((section) => `## ${section.title}\n${section.entries.join('\n\n')}`).join('\n\n') ?? draft.value
+  const markdown = draftExportFormat.value === 'markdown'
+  const text = markdown ? body : body.replace(/^##\s+/gm, '')
+  const versionName = versionsStore.selected?.name ?? ''
+  const content = `【未保存草稿】\n来源：当前结构化简历\n简历版本：${versionName || '未命名版本'}\n\n${text}`
+  const blob = new Blob([content], { type: markdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url; link.download = `offresume-unsaved-draft.${markdown ? 'md' : 'txt'}`; link.click(); URL.revokeObjectURL(url)
+  store.error = `已导出未保存草稿（${markdown ? 'Markdown' : '纯文本'}）；该内容尚未保存到当前简历。`
+}
+
 watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
 
 const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
@@ -437,7 +453,7 @@ async function confirmClearAll() {
         <template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
         <form @submit.prevent="submit">
           <label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
-          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
+          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3 flex flex-wrap items-center gap-2"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button><select v-model="draftExportFormat" aria-label="草稿导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportUnsavedDraft">导出草稿</el-button></div></div>
           <el-button v-if="hasResume && !stale && store.saveStatus !== 'unsaved'" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
         </form>
       </el-card>

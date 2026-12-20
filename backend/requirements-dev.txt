@@ -2,3 +2,5 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0
 ruff==0.17.8
+# 导出契约测试回读 PDF（工单 06）
+pypdf==7.4.2
