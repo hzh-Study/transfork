@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
 
 // V1 工单 11：ATS 文本检测的用户旅程（真实 FastAPI/MySQL；纯本地检测，无需模型服务）。
 // mock-api 不模拟 ATS 检测与整改语义，按约定显式 skip，不静默降低断言。
@@ -32,36 +32,46 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-/** 清空全部数据并建立带文本问题的版本（产生一次检测所需的结构化简历）。 */
-async function resetToVersion(page: Page, name: string, rawText: string) {
-  await page.goto('/')
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+/** 播种直连后端（isolated 走 API_PROXY_TARGET），避开页面上下文与 vite 代理的时序耦合。 */
+function seedUrl(path: string): string {
+  return `${process.env.API_PROXY_TARGET ?? ''}${path}`
+}
+
+/**
+ * 清空全部数据并建立带文本问题的版本（一次检测所需的结构化简历）。
+ *
+ * 播种走 APIRequestContext（不依赖页面执行上下文）：此前用 page.evaluate +
+ * page.reload 播种，页面挂载期的 GET 若遇并发干扰500（MultipleResultsFound
+ * 多选中版本），store.resume 恒为空导致检测按钮永久禁用、重试又因页面
+ * 上下文失效而崩。现在：clear → put → GET 校验（含解析状态）全部经 API，
+ * 每次重试重新播种，最后用页面「全文诊断」入口确认前端拿到的也是这份数据。
+ */
+async function resetToVersion(request: APIRequestContext, page: Page, name: string, rawText: string) {
+  const errors: string[] = []
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
-      await page.evaluate(
-        async ({ name, rawText }) => {
-          const controller = new AbortController()
-          const timer = setTimeout(() => controller.abort(), 10000)
-          try {
-            const clear = await fetch('/api/clear-all', { method: 'DELETE', signal: controller.signal })
-            if (!clear.ok) throw new Error(`clear-all HTTP ${clear.status}`)
-            const put = await fetch('/api/resume/current', {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ raw_text: rawText, version_name: name }),
-              signal: controller.signal,
-            })
-            if (!put.ok) throw new Error(`PUT /resume/current HTTP ${put.status}`)
-          } finally {
-            clearTimeout(timer)
-          }
-        },
-        { name, rawText },
-      )
-      await page.reload()
+      const clear = await request.delete(seedUrl('/api/clear-all'))
+      if (!clear.ok()) throw new Error(`clear-all HTTP ${clear.status()}: ${(await clear.text()).slice(0, 160)}`)
+      const put = await request.put(seedUrl('/api/resume/current'), {
+        data: { raw_text: rawText, version_name: name },
+      })
+      if (!put.ok()) throw new Error(`PUT /resume/current HTTP ${put.status()}: ${(await put.text()).slice(0, 160)}`)
+      const check = await request.get(seedUrl('/api/resume/current'))
+      if (!check.ok())
+        throw new Error(`GET /resume/current HTTP ${check.status()}: ${(await check.text()).slice(0, 160)}`)
+      const body = (await check.json()) as { resume: { parseStatus?: string; isStale?: boolean } | null }
+      if (!body.resume || body.resume.parseStatus !== 'parsed') {
+        throw new Error(`播种后简历不可用: parseStatus=${body.resume?.parseStatus ?? 'null'}`)
+      }
+      await page.goto('/')
+      // 解析成功信号：首页出现「全文诊断」入口（仅在已保存且解析成功时渲染）
+      await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible({ timeout: 10000 })
       return
-    } catch {
-      if (attempt === 2) throw new Error('初始化测试简历版本失败（多次重试后仍不可用）')
-      await sleep(400)
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      errors.push(`attempt ${attempt + 1}: ${detail}`)
+      if (attempt === 4) throw new Error(`初始化测试简历版本失败（多次重试后仍不可用）: ${errors.join(' | ')}`)
+      await sleep(500)
     }
   }
 }
@@ -93,14 +103,23 @@ function sectionEntries(resume: NonNullable<Awaited<ReturnType<typeof currentRes
 
 async function runDetection(page: Page) {
   await page.goto('/ats')
-  await page.getByTestId('start-ats-check').click()
+  const button = page.getByTestId('start-ats-check')
+  // 视图挂载时的 GET /resume/current 若遇并发干扰返回500，store.resume 为空会让
+  // 按钮一直禁用；等待启用，未启用则整页重载一次（重新拉起即可恢复）。
+  try {
+    await expect(button).toBeEnabled({ timeout: 5000 })
+  } catch {
+    await page.reload()
+    await expect(button).toBeEnabled({ timeout: 15000 })
+  }
+  await button.click()
   await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
 }
 
-test('检测旅程：来源显示、四维评分、部分覆盖与版式维度无法检测', async ({ page }) => {
+test('检测旅程：来源显示、四维评分、部分覆盖与版式维度无法检测', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 
-  await resetToVersion(page, 'ATS 检测旅程', RAW_MESSY)
+  await resetToVersion(request, page, 'ATS 检测旅程', RAW_MESSY)
   await runDetection(page)
 
   // 来源逐次显式显示：纯文本来源，原始简历文本不是检测来源
@@ -130,10 +149,10 @@ test('检测旅程：来源显示、四维评分、部分覆盖与版式维度�
   await expect(page.getByTestId('ats-item-section_headings-standard_titles')).toContainText('全部章节使用标准命名')
 })
 
-test('文本整改确认：逐条接受写入当前版本并生成一条修改历史', async ({ page }) => {
+test('文本整改确认：逐条接受写入当前版本并生成一条修改历史', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 
-  await resetToVersion(page, 'ATS 整改旅程', RAW_MESSY)
+  await resetToVersion(request, page, 'ATS 整改旅程', RAW_MESSY)
   await runDetection(page)
 
   const before = await historyCount(page)
@@ -170,10 +189,10 @@ test('文本整改确认：逐条接受写入当前版本并生成一条修改�
   expect(sectionEntries(resume.resume!, 'skills')[0]).toContain('Python、**FastAPI**')
 })
 
-test('记录留存与单条删除：多条按时间倒序、确认删除不可恢复', async ({ page }) => {
+test('记录留存与单条删除：多条按时间倒序、确认删除不可恢复', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 
-  await resetToVersion(page, 'ATS 记录旅程', RAW_MESSY)
+  await resetToVersion(request, page, 'ATS 记录旅程', RAW_MESSY)
   await runDetection(page)
   await runDetection(page)
 
@@ -186,22 +205,22 @@ test('记录留存与单条删除：多条按时间倒序、确认删除不可�
 
   // 单条删除需确认：先弹确认框，取消不删，确认后不可恢复
   await items.nth(0).getByRole('button', { name: '删除' }).click()
-  const deleteDialog = page.getByTestId('ats-delete-dialog')
+  const deleteDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除 ATS 检测记录' })
   await expect(deleteDialog).toBeVisible()
   await expect(deleteDialog).toContainText('无法恢复')
   await deleteDialog.getByRole('button', { name: '取消' }).click()
   await expect(items).toHaveCount(2)
 
   await items.nth(0).getByRole('button', { name: '删除' }).click()
-  await page.getByTestId('ats-delete-confirm').click()
+  await deleteDialog.getByRole('button', { name: '确认删除' }).click()
   await expect(page.getByTestId('ats-status')).toContainText('无法恢复')
   await expect(items).toHaveCount(1)
 })
 
-test('单条 ATS 记录可单独下载 PDF', async ({ page }) => {
+test('单条 ATS 记录可单独下载 PDF', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 
-  await resetToVersion(page, 'ATS 导出旅程', RAW_MESSY)
+  await resetToVersion(request, page, 'ATS 导出旅程', RAW_MESSY)
   await runDetection(page)
 
   const downloadPromise = page.waitForEvent('download')
@@ -213,10 +232,10 @@ test('单条 ATS 记录可单独下载 PDF', async ({ page }) => {
   expect(bytes.subarray(0, 4).toString('latin1')).toBe('%PDF')
 })
 
-test('简历内容变化后旧记录保留但标记基于旧内容', async ({ page }) => {
+test('简历内容变化后旧记录保留但标记基于旧内容', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 
-  await resetToVersion(page, 'ATS 旧内容旅程', RAW_MESSY)
+  await resetToVersion(request, page, 'ATS 旧内容旅程', RAW_MESSY)
   await runDetection(page)
   await expect(page.getByTestId('ats-record-stale')).toHaveCount(0)
 
