@@ -4,13 +4,14 @@ import {
   createResumeVersion,
   deleteResumeVersion,
   duplicateResumeVersion,
+  fetchResumeVersionCompare,
   getResumeVersionDeletionImpact,
   listResumeVersions,
   listRunningTasks,
   selectResumeVersion,
   updateResumeVersion,
 } from '../domain/resume-versions-api'
-import type { ResumeVersion, ResumeVersionImpact, RunningTask } from '../domain/resume-versions-api'
+import type { ResumeVersion, ResumeVersionCompare, ResumeVersionImpact, RunningTask } from '../domain/resume-versions-api'
 import { useResumeStore } from './resume'
 
 export type VersionSaveStatus = 'saved' | 'saving' | 'failed'
@@ -121,6 +122,11 @@ export const useResumeVersionsStore = defineStore('resumeVersions', () => {
     return getResumeVersionDeletionImpact(versionId)
   }
 
+  /** 只读比较当前选中版本与另一版本；不产生任何写入。 */
+  async function fetchCompare(versionId: number): Promise<ResumeVersionCompare> {
+    return fetchResumeVersionCompare(versionId)
+  }
+
   async function remove(versionId: number) {
     error.value = ''
     try {
@@ -150,6 +156,7 @@ export const useResumeVersionsStore = defineStore('resumeVersions', () => {
     duplicate,
     updateMetadata,
     fetchDeletionImpact,
+    fetchCompare,
     remove,
   }
 })
