@@ -7,6 +7,10 @@ export type OptimizationInput = {
   additional_request?: string
   /** 自我评价优化目标岗位：预填岗位目标职位名称；不提供则按通用表达 */
   target_position?: string
+  /** 岗位类别覆盖（工单 09）：不提供则用版本默认类别；只作用于该任务 */
+  job_category?: string
+  /** 优化强度（工单 09）：轻度/中度/深度，不提供则后端取中度 */
+  strength?: string
   allow_identity_info: boolean
   config_id: number
 }
@@ -15,6 +19,10 @@ export type FullResumePolishInput = {
   resume_id?: number
   raw_revision: number
   allow_identity_info: boolean
+  /** 岗位类别覆盖（工单 09）：不提供则用版本默认类别；只作用于该任务 */
+  job_category?: string
+  /** 优化强度（工单 09）：轻度/中度/深度，不提供则后端取中度 */
+  strength?: string
   config_id: number
 }
 

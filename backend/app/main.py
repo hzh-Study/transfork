@@ -110,6 +110,9 @@ class EntryOptimizationInput(BaseModel):
     # 自我评价优化的目标岗位（工单 07 第 12 条）：预填岗位目标职位名称；
     # 用户可编辑或清空，清空（不提供）时快照不带目标、走通用表达
     target_position: str | None = Field(default=None, max_length=200)
+    # 岗位类别覆盖 + 优化强度（工单 09）：不提供时分别取版本默认类别与中度
+    job_category: str | None = Field(default=None, max_length=40)
+    strength: str | None = Field(default=None, max_length=10)
     allow_identity_info: bool = False
     config_id: int
 
@@ -118,6 +121,8 @@ class FullResumePolishInput(BaseModel):
     resume_id: int | None = None
     raw_revision: int
     allow_identity_info: bool = False
+    job_category: str | None = Field(default=None, max_length=40)
+    strength: str | None = Field(default=None, max_length=10)
     config_id: int
 
 
@@ -278,6 +283,62 @@ class ResumeRow(Base):
 
 # 岗位类别：V1 固定七类 + 通用（GLOSSARY「岗位类别」；规则内容属切片 4）
 JOB_CATEGORIES = ("前端开发", "后端开发", "产品经理", "运营", "设计", "市场", "人事行政", "通用")
+
+# 优化强度：轻度/中度/深度，默认中度（GLOSSARY「优化强度」；工单 09）
+OPTIMIZATION_STRENGTHS = ("轻度", "中度", "深度")
+DEFAULT_OPTIMIZATION_STRENGTH = "中度"
+
+# 内置只读规则包（工单 09 第 2 条）：V1 固定集合，不推断类别、不支持自定义/组合。
+# 只调整关注重点、专业词汇与表达逻辑；事实边界由优化提示的基础文案固定约束，
+# 规则本身不得引入输入中没有依据的事实、数字、时间、技能或成果。
+JOB_RULE_PACKS: dict[str, str] = {
+    "通用": (
+        "关注经历的完整性与「动作-任务-结果」结构；使用通用职场词汇；"
+        "沿用输入原有的表达逻辑组织内容，不偏向特定岗位术语。"
+    ),
+    "前端开发": (
+        "关注界面实现、交互体验、前端性能与工程质量相关描述；"
+        "优先采用前端领域常见表述（如组件、渲染、响应式、浏览器兼容、构建等，仅围绕输入已出现的内容使用）；"
+        "表达以技术实现与用户可见效果为主线。"
+    ),
+    "后端开发": (
+        "关注服务端职责、系统稳定性、数据与接口相关描述；"
+        "优先采用后端领域常见表述（如接口、数据存储、并发、性能优化、可观测性等，仅围绕输入已出现的内容使用）；"
+        "表达以架构职责与交付结果为主线。"
+    ),
+    "产品经理": (
+        "关注需求分析、方案权衡与推动落地相关描述；"
+        "优先采用产品领域常见表述（如需求、方案、优先级、复盘等，仅围绕输入已出现的内容使用）；"
+        "表达以问题-方案-结果为主线。"
+    ),
+    "运营": (
+        "关注用户增长、活动执行与数据反馈相关描述；"
+        "优先采用运营领域常见表述（如渠道、转化、留存、活动等，仅围绕输入已出现的内容使用）；"
+        "表达以动作-规模-结果为主线。"
+    ),
+    "设计": (
+        "关注设计过程、用户研究与交付物相关描述；"
+        "优先采用设计领域常见表述（如原型、视觉、可用性、设计系统等，仅围绕输入已出现的内容使用）；"
+        "表达以问题-设计决策-成果为主线。"
+    ),
+    "市场": (
+        "关注品牌传播、市场活动与效果评估相关描述；"
+        "优先采用市场领域常见表述（如传播、投放、声量、转化等，仅围绕输入已出现的内容使用）；"
+        "表达以目标-执行-效果为主线。"
+    ),
+    "人事行政": (
+        "关注招聘、员工关系与行政事务相关描述；"
+        "优先采用人事行政领域常见表述（如招聘、入职、考勤、制度等，仅围绕输入已出现的内容使用）；"
+        "表达以事务-流程-结果为主线。"
+    ),
+}
+
+# 三档改写幅度（工单 09 第 6 条）：档位只改变结构自由度，事实边界三档一致
+STRENGTH_RULES: dict[str, str] = {
+    "轻度": "优化强度为轻度：只润色措辞，保持段落顺序与要点顺序不变。",
+    "中度": "优化强度为中度：可调整句式与要点顺序，但不重组段落结构。",
+    "深度": "优化强度为深度：可重组段落并改写表达，按岗位规则重新组织结构。",
+}
 
 
 class ResumeVersionRow(Base):
@@ -819,6 +880,31 @@ def validate_job_category(job_category: str | None) -> str | None:
     if value not in JOB_CATEGORIES:
         raise HTTPException(status_code=422, detail="岗位类别只能是七类岗位或通用。")
     return value
+
+
+def validate_strength(strength: str | None) -> str:
+    """优化强度校验：缺省/空白 → 默认中度；非法值 422（工单 09 第 5 条）。"""
+    if strength is None or not strength.strip():
+        return DEFAULT_OPTIMIZATION_STRENGTH
+    value = strength.strip()
+    if value not in OPTIMIZATION_STRENGTHS:
+        raise HTTPException(status_code=422, detail="优化强度只能是轻度、中度或深度。")
+    return value
+
+
+def resolve_task_job_category(resume_default: str | None, override: str | None) -> str:
+    """任务实际使用的岗位类别：显式覆盖优先，否则版本默认，两者皆无 → 通用。
+
+    覆盖只影响本任务参数，不写回版本默认类别（工单 09 第 3 条）；
+    非法覆盖值经 validate_job_category 抛 422。
+    """
+    if override is not None and override.strip():
+        value = validate_job_category(override)
+        if value is not None:
+            return value
+    if resume_default in JOB_CATEGORIES:
+        return resume_default
+    return "通用"
 
 
 def serialize_version(row: ResumeVersionRow) -> dict[str, Any]:
@@ -1398,6 +1484,9 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
         resume = await require_usable_resume(session, payload.resume_id, payload.raw_revision)
         config = await require_model_config_for_resume(session, payload.config_id)
         snapshot = full_resume_snapshot(json.loads(resume.parsed_json or "{}"), payload.allow_identity_info)
+        # 实际类别/强度在创建时定格进任务参数；重试复制参数即沿用（工单 09 第 3、5 条）
+        job_category = resolve_task_job_category(resume.job_category, payload.job_category)
+        strength = validate_strength(payload.strength)
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -1413,6 +1502,9 @@ async def create_full_resume_polish_task(payload: FullResumePolishInput) -> dict
                     "allow_identity_info": payload.allow_identity_info,
                     # 工单 04：记录绑定创建时结构版本（完成时原样落库）
                     "structure_revision": resume.structure_revision,
+                    # 工单 09：实际使用的岗位类别与优化强度
+                    "job_category": job_category,
+                    "strength": strength,
                 },
                 ensure_ascii=False,
             ),
@@ -1463,6 +1555,30 @@ def diagnosis_system_prompt() -> str:
         "（只能是 high、medium、low）、location、problem、reason、suggestion。"
         "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
         + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
+    )
+
+
+def optimization_system_instruction(is_full_resume: bool, job_category: str, strength: str) -> str:
+    """优化任务系统提示：事实边界 + 岗位规则包 + 优化强度（工单 09）。
+
+    独立成函数：测试可断言类别/强度差异与固定事实边界；诊断、匹配与 ATS
+    提示不经过本函数，类别与强度不改变其评分标准（工单 09 第 7 条）。
+    旧任务 operation_params 缺字段时由调用方回退 通用/中度。
+    """
+    if is_full_resume:
+        base = (
+            "你是简历编辑器。只润色已识别内容，不添加输入没有依据的事实、数字、时间、技能或成果；"
+            "缺少数据时输出待补充提示。必须原样保留输入中的每个未识别内容片段，不得改写、省略或从其他内容补回。"
+        )
+    else:
+        base = "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"
+    rule = JOB_RULE_PACKS.get(job_category, JOB_RULE_PACKS["通用"])
+    strength_rule = STRENGTH_RULES.get(strength, STRENGTH_RULES[DEFAULT_OPTIMIZATION_STRENGTH])
+    return (
+        f"{base}"
+        f"岗位类别规则（{job_category}）：{rule}"
+        f"{strength_rule}"
+        "任何优化强度都不得增加输入没有依据的事实、数字、时间、技能或成果。"
     )
 
 
@@ -1540,6 +1656,9 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
         if target_position:
             # 只有用户提供目标岗位时才进快照；清空 → 快照不含目标（通用表达）
             snapshot["target_position"] = target_position
+        # 实际类别/强度在创建时定格进任务参数；覆盖不写回版本默认类别（工单 09）
+        job_category = resolve_task_job_category(resume.job_category, payload.job_category)
+        strength = validate_strength(payload.strength)
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -1557,6 +1676,9 @@ async def create_optimization_task(payload: EntryOptimizationInput) -> dict[str,
                     "target_position": target_position or None,
                     # 工单 04：记录绑定创建时结构版本（完成时原样落库）
                     "structure_revision": resume.structure_revision,
+                    # 工单 09：实际使用的岗位类别与优化强度
+                    "job_category": job_category,
+                    "strength": strength,
                 },
                 ensure_ascii=False,
             ),
@@ -1918,12 +2040,15 @@ async def run_optimization_task(task_id: str) -> None:
             return
         snapshot = json.loads(task.input_snapshot)
         is_full_resume = task.task_type == "full_resume_polish"
+        # 岗位类别与优化强度：创建时定格在任务参数，重试复制参数即沿用（工单 09）
+        params = json.loads(task.operation_params or "{}")
+        job_category = params.get("job_category") or "通用"
+        strength = params.get("strength") or DEFAULT_OPTIMIZATION_STRENGTH
+        system_instruction = optimization_system_instruction(is_full_resume, job_category, strength)
         if is_full_resume:
             request_content = render_full_resume_text(snapshot)
-            system_instruction = "你是简历编辑器。只润色已识别内容，不添加输入没有依据的事实、数字、时间、技能或成果；缺少数据时输出待补充提示。必须原样保留输入中的每个未识别内容片段，不得改写、省略或从其他内容补回。"
         else:
             request_content = json.dumps(snapshot, ensure_ascii=False)
-            system_instruction = "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"
         request_body = {
             "model": model_name,
             "messages": [
