@@ -17,4 +17,10 @@ echo "pre-push: eslint + vue-tsc"
 npx eslint frontend/src --ext .ts,.vue
 npx vue-tsc --noEmit
 
+# 冲突标记残留（<<<<<<< / >>>>>>>；======= 单独行因 Markdown setext 标题而跳过）
+if git grep -I -nE '^(<{7}|>{7}) ' -- .; then
+  echo "pre-push: 发现冲突标记残留，先解决再推" >&2
+  exit 1
+fi
+
 echo "pre-push: 全部通过"

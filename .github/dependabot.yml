@@ -1,0 +1,18 @@
+# 依赖更新守护：GitHub Actions（SHA 钉住后的版本注释由它维护）、npm、pip。
+# 每周检查，PR 走完整 CI（frontend/backend/e2e/workflow-lint）后再由人工合并。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /backend
+    schedule:
+      interval: weekly
