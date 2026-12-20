@@ -6,6 +6,7 @@ let versionSeq = 1
 let configs = []
 let optimizationRecords = []
 let diagnosisRecords = []
+let matchingRecords = []
 let tasks = []
 let jobTargets = []
 let nextId = 1
@@ -180,6 +181,7 @@ const server = http.createServer((req, res) => {
         is_last: versions.length <= 1,
         optimization_records: optimizationRecords.filter((r) => r.resume_id === id).length,
         diagnosis_records: diagnosisRecords.filter((r) => r.resume_id === id).length,
+        matching_records: matchingRecords.filter((r) => r.resume_id === id).length,
         tasks: versionTasks.length,
         running_tasks: versionTasks.filter((t) => t.status === 'created' || t.status === 'running').length,
         input_snapshots: versionTasks.length,
@@ -194,6 +196,7 @@ const server = http.createServer((req, res) => {
       tasks = tasks.filter((t) => t.resume_id !== id)
       optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
       diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      matchingRecords = matchingRecords.filter((r) => r.resume_id !== id)
       jobTargets = jobTargets.filter((t) => t.resume_id !== id)
       versions.splice(index, 1)
       let selectedId = null
@@ -238,13 +241,23 @@ const server = http.createServer((req, res) => {
       const id = parseInt(path.split('/')[3])
       const target = jobTargets.find((t) => t.id === id)
       if (!target) { res.statusCode = 404; res.end(JSON.stringify({ detail: '岗位目标不存在。' })); return }
-      res.end(JSON.stringify({ target: stripTarget(target), tasks: 0, running_tasks: 0, bound_records: {} }))
+      const boundCount = matchingRecords.filter((r) => r.job_target_id === id).length
+      const boundTasks = tasks.filter((t) => t.job_target_id === id)
+      res.end(JSON.stringify({
+        target: stripTarget(target),
+        tasks: boundTasks.length,
+        running_tasks: boundTasks.filter((t) => t.status === 'created' || t.status === 'running').length,
+        bound_records: { matching_records: boundCount },
+      }))
     } else if (path.match(/^\/api\/job-targets\/\d+$/) && method === 'DELETE') {
       const id = parseInt(path.split('/')[3])
       const index = jobTargets.findIndex((t) => t.id === id)
       if (index < 0) { res.statusCode = 404; res.end(JSON.stringify({ detail: '岗位目标不存在。' })); return }
+      const cancelled = tasks.filter((t) => t.job_target_id === id && (t.status === 'created' || t.status === 'running')).length
+      tasks = tasks.filter((t) => t.job_target_id !== id)
+      matchingRecords = matchingRecords.filter((r) => r.job_target_id !== id)
       jobTargets.splice(index, 1)
-      res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
+      res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: cancelled }))
     } else if (path === '/api/running-tasks' && method === 'GET') {
       const running = tasks.filter((t) => t.status === 'created' || t.status === 'running')
       res.end(JSON.stringify({
@@ -308,6 +321,7 @@ const server = http.createServer((req, res) => {
       tasks = tasks.filter((t) => t.resume_id !== id)
       optimizationRecords = optimizationRecords.filter((r) => r.resume_id !== id)
       diagnosisRecords = diagnosisRecords.filter((r) => r.resume_id !== id)
+      matchingRecords = matchingRecords.filter((r) => r.resume_id !== id)
       jobTargets = jobTargets.filter((t) => t.resume_id !== id)
       versions = versions.filter((v) => v.id !== id)
       const remaining = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
@@ -442,9 +456,128 @@ const server = http.createServer((req, res) => {
     } else if (path.match(/^\/api\/diagnosis-tasks\/[^/]+\/cancel$/) && method === 'POST') {
       res.end(JSON.stringify({ task_id: path.split('/')[3], status: 'cancelled' }))
     }
+    // Matching tasks (V1 工单 08)
+    else if (path === '/api/matching-preview' && method === 'POST') {
+      const data = JSON.parse(body)
+      const target = jobTargets.find((t) => t.id === data.job_target_id) ?? null
+      res.end(JSON.stringify({
+        input_snapshot: {
+          scope: 'job_matching',
+          sections: [],
+          unrecognized_segments: [],
+          allow_identity_info: Boolean(data.allow_identity_info),
+          job_target: target ? { id: target.id, position_name: target.position_name, jd: target.jd, company: target.company } : null,
+        },
+        service: 'mock://model',
+        config_id: data.config_id ?? 1,
+        config_revision: 1,
+        raw_revision: data.raw_revision ?? 1,
+        structure_revision: data.structure_revision ?? 1,
+        scope: 'job_matching',
+      }))
+    } else if (path === '/api/matching-tasks' && method === 'POST') {
+      const data = JSON.parse(body)
+      const target = jobTargets.find((t) => t.id === data.job_target_id) ?? null
+      const task = {
+        task_id: `match-${nextId++}`,
+        status: 'created',
+        input_snapshot: {
+          scope: 'job_matching',
+          sections: [],
+          unrecognized_segments: [],
+          allow_identity_info: Boolean(data.allow_identity_info),
+          job_target: target ? { id: target.id, position_name: target.position_name, jd: target.jd, company: target.company } : null,
+        },
+        service: 'mock://model',
+        config_revision: 1,
+        task_type: 'job_matching',
+        resume_id: data.resume_id ?? selectedVersion()?.id ?? null,
+        job_target_id: data.job_target_id,
+      }
+      tasks.push(task)
+      res.end(JSON.stringify(task))
+    } else if (path.match(/^\/api\/matching-tasks\/[^/]+\/start$/) && method === 'POST') {
+      const taskId = path.split('/')[3]
+      const task = tasks.find((t) => t.task_id === taskId)
+      if (task) {
+        task.status = 'succeeded'
+        const target = task.input_snapshot?.job_target ?? { id: task.job_target_id, position_name: '示例岗位', jd: '', company: null }
+        task.record = {
+          id: `mrec-${nextId++}`,
+          type: 'job_matching',
+          resume_id: task.resume_id,
+          job_target_id: task.job_target_id,
+          raw_revision: 1,
+          structure_revision: 1,
+          input_snapshot: task.input_snapshot,
+          target_snapshot: target,
+          matching: {
+            dimensions: [
+              { key: 'keyword_match', name: '关键词匹配', score: 80, status: 'scored', basis: 'JD 关键词与简历用词对应', jd_evidence: ['任职要求关键词'], resume_evidence: ['工作经历 · 条目 1'] },
+              { key: 'experience_match', name: '经历匹配', score: 70, status: 'scored', basis: '岗位职责与工作经历重合', jd_evidence: ['岗位职责'], resume_evidence: ['工作经历 · 条目 1'] },
+              { key: 'skill_match', name: '技能匹配', score: 90, status: 'scored', basis: '技能要求与技能清单对应', jd_evidence: ['技能要求'], resume_evidence: ['技能清单'] },
+            ],
+            overall_score: 80,
+            matched_keywords: [{ term: '服务开发', resume_evidence: '工作经历 · 条目 1' }],
+            missing_keywords: ['页面开发'],
+            matched_skills: [{ term: 'Python', resume_evidence: '技能清单' }],
+            missing_skills: ['React'],
+            missing_requirements: ['5 年以上经验'],
+            disclaimer: '匹配分析是辅助判断，不预测招聘或录用结果。',
+          },
+          config_revision: 1,
+        }
+        matchingRecords.unshift({
+          id: task.record.id,
+          task_id: taskId,
+          type: 'job_matching',
+          created_at: new Date().toISOString(),
+          resume_id: task.resume_id,
+          resume_name: selectedVersion()?.name ?? null,
+          job_target_id: task.job_target_id,
+          raw_revision: 1,
+          structure_revision: 1,
+          config_revision: 1,
+          input_snapshot: task.input_snapshot,
+          target_snapshot: target,
+          matching: task.record.matching,
+          input_stale: false,
+          target_stale: false,
+        })
+      }
+      res.end(JSON.stringify({ task_id: taskId, status: 'running' }))
+    } else if (path.match(/^\/api\/matching-tasks\/[^/]+\/events$/) && method === 'GET') {
+      const taskId = path.split('/')[3]
+      const task = tasks.find((t) => t.task_id === taskId)
+      res.setHeader('Content-Type', 'text/event-stream')
+      res.end(`event: status\ndata: ${JSON.stringify({ task_id: taskId, status: task?.status ?? 'failed', record: task?.record ?? null, error_category: null })}\n\n`)
+    } else if (path.match(/^\/api\/matching-tasks\/[^/]+\/retry$/) && method === 'POST') {
+      const taskId = path.split('/')[3]
+      const previous = tasks.find((t) => t.task_id === taskId)
+      retryFailedTask(res, previous, {
+        notFoundDetail: '找不到可重试的匹配任务。',
+        notFailedDetail: '只有失败的匹配任务可以重试。',
+        noConfigDetail: '请先选择模型配置后再重试匹配分析。',
+        newTaskId: () => `match-${nextId++}`,
+        inputSnapshot: previous?.input_snapshot ?? {},
+        retriedFrom: taskId,
+      })
+    } else if (path.match(/^\/api\/matching-tasks\/[^/]+\/cancel$/) && method === 'POST') {
+      res.end(JSON.stringify({ task_id: path.split('/')[3], status: 'cancelled' }))
+    } else if (path === '/api/matching-records' && method === 'GET') {
+      const url = new URL(req.url, 'http://localhost')
+      const targetFilter = url.searchParams.get('job_target_id')
+      const list = targetFilter ? matchingRecords.filter((r) => String(r.job_target_id) === targetFilter) : matchingRecords
+      res.end(JSON.stringify({ records: list, resume_id: selectedVersion()?.id ?? null, resume_name: selectedVersion()?.name ?? null }))
+    } else if (path.match(/^\/api\/matching-records\/[^/]+$/) && method === 'GET') {
+      const id = path.split('/')[3]
+      const record = matchingRecords.find((r) => r.id === id)
+      if (!record) { res.statusCode = 404; res.end(JSON.stringify({ detail: '匹配记录不存在。' })) }
+      else res.end(JSON.stringify({ record }))
+    }
     // Clear all
     else if (path === '/api/clear-all' && method === 'DELETE') {
-      versions = []; configs = []; optimizationRecords = []; diagnosisRecords = []; tasks = []; jobTargets = []
+      versions = []; configs = []; optimizationRecords = []; diagnosisRecords = []; matchingRecords = []; tasks = []; jobTargets = []
       res.end(JSON.stringify({ deleted: true, cancelled_running_tasks: 0 }))
     }
     // Health

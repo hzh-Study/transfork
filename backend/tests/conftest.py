@@ -24,6 +24,7 @@ TABLES = (
     "generation_tasks",
     "optimization_records",
     "diagnosis_records",
+    "matching_records",
     "model_configs",
     "current_resume",
     "resume_versions",
