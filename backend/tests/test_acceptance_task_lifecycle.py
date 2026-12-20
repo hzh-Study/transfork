@@ -7,7 +7,8 @@
 
 对应验收条：
 - ticket04 第7条：只有完成信号+内容完整+输入版本可关联才保存优化记录；
-  失败/取消/超时清除部分输出（含 httpx 30s 超时 → failed 与 SSE 30s → timeout 两条路径）。
+  失败/取消/超时清除部分输出（含 httpx 读超时 → failed 与 SSE 轮询窗口超时 → timeout 两条路径，
+  超时秒数由 OFFRESUME_TASK_TIMEOUT_SECONDS 配置，测试钉为 2s）。
 - ticket04 第9条：失败任务重试端到端契约（失败→重试→成功）。
 - ticket05 第5条：润色任务断线恢复、取消、失败清除、配置竞态、重试；完整成功才保存。
 - ticket06 第6条：诊断任务流式输出、断线恢复、取消、失败清除、配置竞态、重试；
@@ -248,17 +249,18 @@ async def test_optimization_truncated_response_fails_and_clears_output(client, m
     assert await count_optimization_records() == 0
 
 
-async def test_optimization_slow_response_httpx_timeout_becomes_failed(client, mock_openai):
-    """无 SSE 客户端时的慢响应：httpx 30s 读超时 → failed（不是 timeout 状态）。约 31s。"""
-    mock_openai.set_mode("slow", delay=36.0)
+async def test_optimization_slow_response_httpx_timeout_becomes_failed(client, mock_openai, monkeypatch):
+    """无 SSE 客户端时的慢响应：httpx 读超时（US65 可配置，测试钉 2s）→ failed，类别明确为超时。约 3s。"""
+    monkeypatch.setenv("OFFRESUME_TASK_TIMEOUT_SECONDS", "2")
+    mock_openai.set_mode("slow", delay=6.0)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
     await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
 
-    body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}", timeout=40.0)
+    body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}", timeout=15.0)
     assert body["status"] == "failed", f"httpx 超时应落成 failed，实际 {body}"
-    assert body["error_category"] == "模型服务未返回完整结果"
+    assert body["error_category"] == "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
     assert body["output"] is None
 
     task = await get_task(created["task_id"])
@@ -740,18 +742,21 @@ async def test_diagnosis_retry_requires_failed_status(client, mock_openai):
     assert resp.status_code == 409
 
 
-async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_openai):
-    """SSE 客户端在线时的超时路径：30s 轮询后写入 timeout 状态并清除输出。约 31s。
+async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_openai, monkeypatch):
+    """SSE 客户端在线时的超时路径：轮询窗口（US65 可配置，测试钉 2s）写入 timeout 状态并清除输出；
+    后台迟到结果不得覆盖该终态。约 4s。
 
-    与 httpx 30s 读超时 → failed 的路径（见 optimization slow 用例）相互区分。
+    与 httpx 读超时 → failed 的路径（见 optimization slow 用例）相互区分。
     """
-    mock_openai.set_mode("stream_hang", chunk_interval=5.0, chunk_count=40)
+    monkeypatch.setenv("OFFRESUME_TASK_TIMEOUT_SECONDS", "2")
+    # chunk_interval < 超时：后台流保持存活（不触发 httpx 超时），只由 SSE 窗口判定 timeout
+    mock_openai.set_mode("stream_hang", chunk_interval=0.5, chunk_count=40)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
     await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
 
-    frames = await read_events_until_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}/events", timeout=40.0)
+    frames = await read_events_until_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}/events", timeout=15.0)
     final = frames[-1][1]
     assert final["status"] == "timeout", f"SSE 超时路径应写入 timeout，实际 {final}"
     assert final.get("error_category") == "生成任务超时"
@@ -763,12 +768,11 @@ async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_ope
     assert task.terminal_at is not None
     assert await count_diagnosis_records() == 0
 
-    # 清理：结束挂起的模型流，等待后台任务退出，避免泄漏到后续用例
+    # 清理：结束挂起的模型流；timeout 为终态，后台结果一律丢弃，状态保持 timeout
     mock_openai.hang_stop.set()
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         task = await get_task(created["task_id"])
-        if task.status != "timeout":
-            break
+        assert task.status == "timeout", f"迟到结果不应覆盖 timeout 终态，实际 {task.status}"
         await asyncio.sleep(0.2)
     assert await count_diagnosis_records() == 0

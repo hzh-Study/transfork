@@ -55,6 +55,21 @@ def decrypt_api_key(ciphertext: str) -> str:
         ) from error
 
 
+def task_timeout_seconds() -> float:
+    """任务级模型响应超时（秒）。规格 US65：超时由部署环境配置。默认 120。"""
+    raw = os.getenv("OFFRESUME_TASK_TIMEOUT_SECONDS", "120")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 120.0
+    return value if value > 0 else 120.0
+
+
+def sse_poll_iterations() -> int:
+    """SSE 轮询窗口与 task_timeout_seconds 对齐（每拍 0.25 秒）。"""
+    return max(1, int(task_timeout_seconds() / 0.25))
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -945,7 +960,7 @@ async def get_optimization_task(task_id: str) -> dict[str, Any]:
 @app.get("/api/optimization-tasks/{task_id}/events")
 async def stream_optimization_task(task_id: str) -> StreamingResponse:
     async def events():
-        for _ in range(120):
+        for _ in range(sse_poll_iterations()):
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
                 if task is None:
@@ -1116,7 +1131,7 @@ async def run_diagnosis_task(task_id: str) -> None:
     try:
         content_parts: list[str] = []
         completed = False
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
             async with client.stream(
                 "POST",
                 f"{base_url}/chat/completions",
@@ -1139,7 +1154,7 @@ async def run_diagnosis_task(task_id: str) -> None:
                         content_parts.append(delta)
                         async with SessionFactory() as session:
                             task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status == "cancelled":
+                            if task is None or task.status in {"cancelled", "timeout"}:
                                 return
                             if task.status == "running":
                                 task.output_text = "".join(content_parts)
@@ -1150,7 +1165,7 @@ async def run_diagnosis_task(task_id: str) -> None:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
-            if task is None or task.status in {"cancelled", "succeeded"}:
+            if task is None or task.status in {"cancelled", "succeeded", "timeout"}:
                 return
             if config is None or config.config_revision != task.config_revision:
                 set_task_status(task, "failed")
@@ -1193,10 +1208,19 @@ async def run_diagnosis_task(task_id: str) -> None:
                         ensure_ascii=False,
                     )
             await session.commit()
+    except httpx.TimeoutException:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
     except (httpx.HTTPError, ValueError, json.JSONDecodeError):
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
-            if task and task.status not in {"cancelled", "succeeded"}:
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
                 set_task_status(task, "failed")
                 task.error_category = "模型返回的诊断结果不完整或格式不可用"
                 task.record_json = None
@@ -1243,7 +1267,7 @@ async def run_optimization_task(task_id: str) -> None:
             "stream": False,
         }
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
             response = await client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -1253,7 +1277,7 @@ async def run_optimization_task(task_id: str) -> None:
             category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
-                if task and task.status not in {"cancelled", "succeeded"}:
+                if task and task.status not in {"cancelled", "succeeded", "timeout"}:
                     set_task_status(task, "failed")
                     task.error_category = category
                     task.output_text = None
@@ -1267,7 +1291,7 @@ async def run_optimization_task(task_id: str) -> None:
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
-            if task is None or task.status in {"cancelled", "succeeded"}:
+            if task is None or task.status in {"cancelled", "succeeded", "timeout"}:
                 return
             if config is None or config.config_revision != task.config_revision:
                 set_task_status(task, "failed")
@@ -1304,10 +1328,18 @@ async def run_optimization_task(task_id: str) -> None:
                     ensure_ascii=False,
                 )
             await session.commit()
+    except httpx.TimeoutException:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
+                task.output_text = None
+                await session.commit()
     except (httpx.HTTPError, ValueError):
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
-            if task and task.status not in {"cancelled", "succeeded"}:
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
                 set_task_status(task, "failed")
                 task.error_category = "模型服务未返回完整结果"
                 task.output_text = None
@@ -1472,7 +1504,7 @@ async def get_diagnosis_task(task_id: str) -> dict[str, Any]:
 @app.get("/api/diagnosis-tasks/{task_id}/events")
 async def stream_diagnosis_task(task_id: str) -> StreamingResponse:
     async def events():
-        for _ in range(120):
+        for _ in range(sse_poll_iterations()):
             async with SessionFactory() as session:
                 task = await session.get(GenerationTaskRow, task_id)
                 if task is None:
