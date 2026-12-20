@@ -11,6 +11,7 @@ import type {
   ResumeVersionImpact,
 } from '../domain/resume-versions-api'
 import type { JobTarget, JobTargetImpact } from '../domain/job-targets-api'
+import { JOB_CATEGORIES } from '../domain/role-rules'
 
 const versionsStore = useResumeVersionsStore()
 const jobTargetsStore = useJobTargetsStore()
@@ -55,7 +56,6 @@ const targetStatusText = computed(() => {
 })
 const targetVersionName = computed(() => versionsStore.selected?.name ?? '暂无版本')
 
-const JOB_CATEGORIES = ['通用', '前端开发', '后端开发', '产品经理', '运营', '设计', '市场', '人事行政']
 const TASK_TYPE_LABELS: Record<string, string> = {
   entry_optimization: '单条经历优化',
   full_resume_polish: '全文润色',
