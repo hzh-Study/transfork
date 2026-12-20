@@ -8,7 +8,8 @@ import type { ModelConfig } from '../domain/model-config-api'
 import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, retryOptimizationTask, startOptimizationTask } from '../domain/optimization-api'
 import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
 import type { FullResumePreview, OptimizationTask, RetryPreview } from '../domain/optimization-api'
-import type { ResumeVersionImpact } from '../domain/resume-versions-api'
+import { deleteSourceFile, getSourceFileInfo, importResumeFile, sourceFileDownloadUrl } from '../domain/resume-versions-api'
+import type { ResumeVersionImpact, SourceFileInfo } from '../domain/resume-versions-api'
 import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
@@ -48,7 +49,112 @@ onMounted(async () => {
   await Promise.all([store.load(), versionsStore.load()])
   draft.value = store.resume?.rawText ?? ''
   modelConfigs.value = await listModelConfigs().catch(() => [])
+  await refreshSourceFile()
 })
+
+// —— PDF/.docx 导入（工单 05）：选文件 → 确认对话框 → 仅成功后创建新版本 ——
+const MAX_IMPORT_BYTES = 20 * 1024 * 1024
+const pdfDocxInput = ref<HTMLInputElement>()
+const importDialogOpen = ref(false)
+const importBusy = ref(false)
+const importError = ref('')
+const importFileName = ref('')
+const importVersionName = ref('')
+const importKeepSource = ref(false)
+const pendingImportFile = ref<File | null>(null)
+const sourceFile = ref<SourceFileInfo | null>(null)
+
+function openPdfDocxImport() {
+  importError.value = ''
+  pdfDocxInput.value?.click()
+}
+
+function fileStem(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name
+}
+
+function beginPdfDocxImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  pendingImportFile.value = file
+  importFileName.value = file.name
+  importVersionName.value = fileStem(file.name)
+  importKeepSource.value = false
+  importError.value = ''
+  importDialogOpen.value = true
+}
+
+function cancelPdfDocxImport() {
+  importDialogOpen.value = false
+  pendingImportFile.value = null
+  importError.value = ''
+}
+
+async function confirmPdfDocxImport() {
+  const file = pendingImportFile.value
+  if (!file || importBusy.value) return
+  if (file.size > MAX_IMPORT_BYTES) {
+    importError.value = '文件超过 20 MB 大小限制，请压缩或拆分后再导入。'
+    return
+  }
+  const name = importVersionName.value.trim()
+  if (!name) {
+    importError.value = '版本名称不能为空'
+    return
+  }
+  importBusy.value = true
+  importError.value = ''
+  try {
+    await importResumeFile(file, { keepSource: importKeepSource.value, versionName: name })
+    importDialogOpen.value = false
+    pendingImportFile.value = null
+    store.error = ''
+    await versionsStore.load()
+    await store.load()
+    draft.value = store.resume?.rawText ?? ''
+    draftIsUnpersisted.value = false
+    await refreshSourceFile()
+  } catch (cause) {
+    // 提取/解析失败：后端未创建版本，保留对话框供修正重试
+    importError.value = cause instanceof Error ? cause.message : '导入失败，未创建简历版本。'
+  } finally {
+    importBusy.value = false
+  }
+}
+
+async function refreshSourceFile() {
+  sourceFile.value = null
+  if (versionsStore.selectedId === null) return
+  try {
+    sourceFile.value = await getSourceFileInfo(versionsStore.selectedId)
+  } catch {
+    sourceFile.value = null
+  }
+}
+
+async function removeSourceFile() {
+  if (versionsStore.selectedId === null || !sourceFile.value) return
+  try {
+    await deleteSourceFile(versionsStore.selectedId)
+    sourceFile.value = null
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '删除导入源文件失败。'
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+watch(
+  () => versionsStore.selectedId,
+  () => { void refreshSourceFile() },
+)
 
 // 空状态（尚无任何简历版本）首次保存/导入前，先要求填写非空版本名称（工单 01 第 22 条）
 const firstVersionOpen = ref(false)
@@ -437,7 +543,7 @@ async function confirmClearAll() {
         <template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
         <form @submit.prevent="submit">
           <label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
-          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
+          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button data-testid="open-import-pdf-docx" @click="openPdfDocxImport">导入 PDF/Word</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><input ref="pdfDocxInput" class="hidden" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择 PDF 或 Word 文件" data-testid="import-file-input" @change="beginPdfDocxImport" /><div v-if="sourceFile && versionsStore.selectedId !== null" class="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700" data-testid="source-file-info"><p class="font-medium">导入源文件</p><p class="mt-1 break-all">{{ sourceFile.filename }}（{{ formatFileSize(sourceFile.size) }}，保留于 {{ sourceFile.created_at.slice(0, 10) }}）</p><div class="mt-2 flex items-center gap-3"><el-link type="primary" :href="sourceFileDownloadUrl(versionsStore.selectedId)" target="_blank" rel="noopener" data-testid="source-file-download">打开 / 下载</el-link><el-button size="small" type="danger" plain data-testid="source-file-delete" @click="removeSourceFile">单独删除源文件</el-button></div></div><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
           <el-button v-if="hasResume && !stale && store.saveStatus !== 'unsaved'" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
         </form>
       </el-card>
@@ -463,6 +569,7 @@ async function confirmClearAll() {
             <li>诊断记录：{{ deleteImpact.diagnosis_records }} 条</li>
             <li>生成任务：{{ deleteImpact.tasks }} 个（含输入快照 {{ deleteImpact.input_snapshots }} 份）</li>
             <li>其中运行中任务：{{ deleteImpact.running_tasks }} 个（将先取消并清除部分输出）</li>
+            <li>导入源文件：{{ deleteImpact.source_file ? '1 份（将一并删除）' : '无' }}</li>
           </ul>
           <p v-if="deleteImpact.is_last" role="alert" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
             这是最后一份简历版本，普通删除不允许删空；如需清空全部数据请使用「清空全部数据」。
@@ -503,6 +610,37 @@ async function confirmClearAll() {
       <template #footer>
         <el-button data-testid="cancel-first-version" @click="firstVersionOpen = false">取消</el-button>
         <el-button type="primary" data-testid="confirm-first-version" @click="confirmFirstVersion">确认并保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="importDialogOpen"
+      title="导入 PDF/Word 简历"
+      width="min(520px, 92vw)"
+      :close-on-click-modal="false"
+      data-testid="import-dialog"
+    >
+      <p class="text-sm leading-6 text-slate-600">
+        已选择文件：<strong class="break-all">{{ importFileName }}</strong>。本地提取并解析成功后才会创建新简历版本（默认名取文件名，可修改，成功后自动选中）；失败或取消不会更改任何现有数据。
+      </p>
+      <label for="import-version-name" class="mb-1 mt-4 block text-sm font-medium text-slate-700">版本名称</label>
+      <el-input
+        id="import-version-name"
+        v-model="importVersionName"
+        placeholder="例如：前端投递版"
+        aria-label="版本名称"
+        data-testid="import-version-name"
+        @keyup.enter="confirmPdfDocxImport"
+      />
+      <el-checkbox v-model="importKeepSource" class="mt-4" data-testid="import-keep-source">
+        保留源文件（默认不保存；保留后可查看、下载或单独删除，删除版本时一并删除）
+      </el-checkbox>
+      <p v-if="importError" role="alert" class="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800" data-testid="import-error">
+        {{ importError }}
+      </p>
+      <template #footer>
+        <el-button data-testid="import-cancel" @click="cancelPdfDocxImport">取消</el-button>
+        <el-button type="primary" data-testid="import-confirm" :loading="importBusy" @click="confirmPdfDocxImport">开始导入</el-button>
       </template>
     </el-dialog>
   </main>

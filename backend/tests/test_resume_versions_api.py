@@ -47,6 +47,7 @@ async def client():
             "model_configs",
             "current_resume",
             "resume_versions",
+            "resume_source_files",
         ):
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 

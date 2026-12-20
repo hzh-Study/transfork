@@ -27,6 +27,7 @@ TABLES = (
     "model_configs",
     "current_resume",
     "resume_versions",
+    "resume_source_files",
 )
 
 

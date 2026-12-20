@@ -1,3 +1,5 @@
+import type { StructuredResume } from './resume'
+
 export type ResumeVersion = {
   id: number
   name: string
@@ -25,6 +27,14 @@ export type ResumeVersionImpact = {
   tasks: number
   running_tasks: number
   input_snapshots: number
+  source_file: boolean
+}
+
+export type SourceFileInfo = {
+  filename: string
+  size: number
+  content_type: string
+  created_at: string
 }
 
 export type RunningTask = {
@@ -110,4 +120,42 @@ export async function deleteResumeVersion(versionId: number): Promise<{ deleted:
 
 export async function listRunningTasks(): Promise<{ tasks: RunningTask[]; count: number }> {
   return json(await fetch(`${apiBase}/running-tasks`))
+}
+
+/** 导入文本型 PDF/.docx 创建新简历版本（工单 05）；失败时后端不创建任何版本。 */
+export async function importResumeFile(
+  file: File,
+  options: { keepSource?: boolean; versionName?: string } = {},
+): Promise<{ version: ResumeVersion; resume: StructuredResume }> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('keep_source', options.keepSource ? 'true' : 'false')
+  if (options.versionName) form.append('version_name', options.versionName)
+  const value = await json<{ version: ResumeVersion; resume: StructuredResume }>(
+    await fetch(`${apiBase}/resume-versions/import`, { method: 'POST', body: form }),
+  )
+  return value
+}
+
+/** 读取版本保留的源文件信息；未保留（404）时返回 null。 */
+export async function getSourceFileInfo(versionId: number): Promise<SourceFileInfo | null> {
+  const response = await fetch(`${apiBase}/resume-versions/${versionId}/source-file`)
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error('读取导入源文件信息失败。')
+  const value = (await response.json()) as { source_file: SourceFileInfo }
+  return value.source_file
+}
+
+/** 保留源文件的下载地址（附件形式返回原始字节）。 */
+export function sourceFileDownloadUrl(versionId: number): string {
+  return `${apiBase}/resume-versions/${versionId}/source-file/content`
+}
+
+/** 单独删除版本保留的源文件；不影响版本本身。 */
+export async function deleteSourceFile(versionId: number): Promise<void> {
+  const response = await fetch(`${apiBase}/resume-versions/${versionId}/source-file`, { method: 'DELETE' })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(typeof body.detail === 'string' ? body.detail : '删除导入源文件失败。')
+  }
 }
