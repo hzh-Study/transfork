@@ -1,7 +1,11 @@
-/** 工单 11：ATS 文本检测 —— 本地检测、检测记录与文本整改确认。 */
+/** 工单 11/12：ATS 检测 —— 本地检测（文本 + 版式来源）、检测记录与整改确认。 */
 
 export type AtsDetectableStatus = 'detectable' | 'undetectable'
 export type RemediationState = 'pending' | 'accepted' | 'rejected' | 'edited'
+/** 版式来源三选一：保留源文件（默认）/ 本次临时文件 / 纯文本 */
+export type AtsCheckSource = 'auto' | 'retained' | 'text_only'
+/** UI 来源选择：temp 走临时文件上传端点，其余映射为 AtsCheckSource */
+export type AtsSourceMode = 'auto' | 'temp' | 'text_only'
 
 export interface AtsItem {
   key: string
@@ -54,8 +58,17 @@ export interface AtsRemediation {
   conflict?: { blocked: boolean; reason: string | null }
 }
 
+export interface AtsSource {
+  kind: 'text_only' | 'retained' | 'temp'
+  label: string
+  /** 版式来源文件名（保留源文件 / 临时文件） */
+  name?: string
+  /** 临时文件与版本内容可能不一致的非阻断核对提示 */
+  mismatch_hint?: string
+}
+
 export interface AtsAnalysis {
-  source: { kind: string; label: string }
+  source: AtsSource
   dimensions: AtsDimension[]
   composite: AtsComposite
   coverage: AtsCoverage
@@ -71,12 +84,17 @@ export interface AtsRecord {
   resume_name: string | null
   raw_revision: number
   structure_revision: number
-  source: { kind: string; label: string } | null
+  source: AtsSource | null
+  /** 来源类型与名称（记录列表展示） */
+  source_kind: 'text_only' | 'retained' | 'temp'
+  source_name: string | null
   analysis: AtsAnalysis
   input_snapshot: { sections: unknown[]; unrecognizedSegments: string[] }
   remediation_states: Record<string, { state: RemediationState; decided_at?: string | null }>
   remediations: AtsRemediation[]
   input_stale: boolean
+  /** 所用保留源文件被修改、替换或删除 → 记录基于旧内容 */
+  source_stale: boolean
 }
 
 export interface AtsApplyAction {
@@ -102,12 +120,36 @@ async function json<T>(response: Response): Promise<T> {
   return response.json() as Promise<T>
 }
 
-/** 用户主动发起一次本地检测（不调用模型、不外发简历）。 */
-export async function createAtsCheck(): Promise<AtsRecord> {
+/** 用户主动发起一次本地检测（不调用模型、不外发简历）。source 默认 auto（保留源文件→纯文本回退）。 */
+export async function createAtsCheck(source: AtsCheckSource = 'auto'): Promise<AtsRecord> {
   const body = await json<{ record: AtsRecord }>(
-    await fetch(`${apiBase}/ats/checks`, { method: 'POST' }),
+    await fetch(`${apiBase}/ats/checks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source }),
+    }),
   )
   return body.record
+}
+
+/** 为本次检测临时选择 PDF/.docx：仅本次读取、不持久化（工单 12）。 */
+export async function createAtsCheckTempFile(file: File): Promise<AtsRecord> {
+  const form = new FormData()
+  form.append('file', file)
+  const body = await json<{ record: AtsRecord }>(
+    await fetch(`${apiBase}/ats/checks/temp-file`, { method: 'POST', body: form }),
+  )
+  return body.record
+}
+
+/** 版本保留源文件的元信息（没有保留文件时为 null）。 */
+export async function fetchRetainedSourceFile(
+  versionId: number,
+): Promise<{ filename: string; size: number } | null> {
+  const response = await fetch(`${apiBase}/resume-versions/${versionId}/source-file`)
+  if (!response.ok) return null
+  const body = (await response.json()) as { source_file?: { filename: string; size: number } }
+  return body.source_file ?? null
 }
 
 /** 当前选中简历版本的检测记录（时间倒序）。 */
