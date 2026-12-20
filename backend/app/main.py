@@ -1069,6 +1069,13 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     issues = parsed.get("issues")
     if not isinstance(issues, list) or not all(isinstance(issue, dict) for issue in issues):
         raise ValueError("诊断结果必须包含问题清单。")
+    # 兼容模型用 severity 代替 priority（提示词未点名字段名时的同义漂移）
+    issues = [
+        {**issue, "priority": issue["severity"]}
+        if issue.get("priority") is None and issue.get("severity") in {"high", "medium", "low"}
+        else issue
+        for issue in issues
+    ]
     priorities = []
     for issue in issues:
         if issue.get("priority") not in {"high", "medium", "low"}:
@@ -1082,12 +1089,12 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     overall = parsed.get("overall_score")
     if len(scores) == 3:
         expected = sum(scores) / 3
-        if (
-            not isinstance(overall, (int, float))
-            or isinstance(overall, bool)
-            or abs(float(overall) - expected) > 0.000001
-        ):
+        if not isinstance(overall, (int, float)) or isinstance(overall, bool):
             raise ValueError("综合分必须是三个维度分数的算术平均值。")
+        if abs(float(overall) - expected) > 0.5:
+            raise ValueError("综合分必须是三个维度分数的算术平均值。")
+        # 容忍模型对均值的舍入（如 31.67 vs 31.666…），存回精确算术平均
+        overall = expected
     elif overall is not None:
         raise ValueError("任一维度信息不足时不计算综合分。")
     return {
@@ -1141,7 +1148,8 @@ async def run_diagnosis_task(task_id: str) -> None:
                         "name（中文名称）、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
                         "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
                         "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
-                        "issues[] 按 high、medium、low 排序，每条含 location、problem、reason、suggestion。"
+                        "issues[] 按 high、medium、low 排序，每条必须含 priority 字段"
+                        "（只能是 high、medium、low）、location、problem、reason、suggestion。"
                         "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
                         + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
                     ),

@@ -91,3 +91,30 @@ def json_text(payload) -> str:
     import json
 
     return "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+def test_severity_alias_for_priority_accepted():
+    """真实模型漂移：issue 用 severity 而非 priority（提示词未点名字段时）。"""
+    payload = copy.deepcopy(BASE)
+    issue = payload["issues"][0]
+    issue["severity"] = issue.pop("priority")
+    result = extract_json_diagnosis(json_text(payload))
+    assert result["issues"][0]["priority"] == "high"
+
+
+def test_overall_rounded_to_two_decimals_normalized_to_exact_mean():
+    """真实模型漂移：综合分四舍五入到两位小数（31.67），应接受并归一化为精确均值。"""
+    payload = copy.deepcopy(BASE)
+    for dimension, score in zip(payload["dimensions"], (40, 20, 35)):
+        dimension["score"] = score
+    payload["overall_score"] = 31.67
+    result = extract_json_diagnosis(json_text(payload))
+    assert abs(result["overall_score"] - (40 + 20 + 35) / 3) < 1e-9
+
+
+def test_overall_far_from_mean_still_rejected():
+    """综合分与均值偏差超出舍入范围 → 仍拒绝（防幻觉综合分）。"""
+    payload = copy.deepcopy(BASE)
+    payload["overall_score"] = 50
+    with pytest.raises(ValueError, match="综合分"):
+        extract_json_diagnosis(json_text(payload))
