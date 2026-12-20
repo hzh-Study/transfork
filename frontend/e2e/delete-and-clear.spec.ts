@@ -20,8 +20,9 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
   await page.getByRole('button', { name: '删除', exact: true }).first().click()
   await expect(confirmDialog).toBeVisible()
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
-  // 状态提示在 DELETE 响应返回后才渲染；等它出现即表示删除已完成，避免与异步请求竞态
-  await expect(page.getByText(/已永久删除记录/)).toBeVisible()
+  // 状态提示在 DELETE 响应返回后才渲染；DELETE 走 stall-retry（最坏12s），
+  // 与 :33/:90 同一负载类——断言不变，等待对齐15s
+  await expect(page.getByText(/已永久删除记录/)).toBeVisible({ timeout: 15000 })
 
   const afterDelete = await page.evaluate(async () => {
     const r = await fetch('/api/results')
