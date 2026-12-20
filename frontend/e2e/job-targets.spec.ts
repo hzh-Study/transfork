@@ -4,6 +4,9 @@ import { expect, test, type Page } from '@playwright/test'
 // V1 工单 07：岗位目标用户旅程。
 // 创建/编辑/选择/删除影响与持久化在真实后端与 mock 下均可运行；
 // 自我评价优化预填需要真实后端解析出自我评价模块，mock 模式显式 skip。
+// mock 模式下运行中的三条旅程改用本文件内的 page.route 自包含桩
+// （export-resume-documents.spec 同款）：mock-api.mjs 是多 worker 共享的
+// 全局单例，其它规范的 clear-all/删除旅程会中途清掉本测试的数据。
 
 type ControlledModel = {
   baseUrl: string
@@ -110,8 +113,223 @@ async function seedConfig(page: Page, baseUrl: string): Promise<number> {
   return configId
 }
 
+type StubVersion = {
+  id: number
+  name: string
+  is_selected: boolean
+  content: Record<string, unknown> | null
+  created_at: string
+  updated_at: string
+}
+
+type StubTarget = {
+  id: number
+  resume_id: number
+  position_name: string
+  jd: string
+  company: string | null
+  created_at: string
+  updated_at: string
+}
+
+function stubFirstNonemptyLine(value: string): string {
+  for (const line of value.split('\n')) {
+    const stripped = line.trim()
+    if (stripped) return stripped
+  }
+  return ''
+}
+
+/**
+ * mock 模式专用：把 /api/** 拦截为本测试私有的内存实现（隔离真后端不装桩）。
+ *
+ * 为什么不用共享的 mock-api.mjs：它为整个 mock 套件（默认多 worker）持有
+ * 一份全局内存状态，delete-and-clear 等旅程的 clear-all/删除会把本测试的
+ * 版本与岗位目标中途清掉（复现：full mock 中 create 后 listitem 消失）。
+ * export-resume-documents.spec 已用 page.route 自包含桩规避同一问题。
+ * 桩内语义与 mock-api.mjs 保持一致（含 JD 首行默认名），断言一字不改；
+ * 真后端语义由 isolated 套件与 pytest 覆盖。
+ */
+async function installSelfContainedApi(page: Page) {
+  let seq = 1
+  let stamp = 0
+  const versions: StubVersion[] = []
+  const targets: StubTarget[] = []
+  const now = () => {
+    stamp += 1
+    return new Date(Date.now() + stamp).toISOString()
+  }
+  const stripVersion = (v: StubVersion) => ({
+    id: v.id,
+    name: v.name,
+    job_category: null,
+    target_role: null,
+    industry: null,
+    company: null,
+    is_selected: v.is_selected,
+    is_blank: !v.content,
+    is_stale: false,
+    created_at: v.created_at,
+    updated_at: v.updated_at,
+  })
+
+  await page.route('**/api/**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    const method = request.method()
+    const json = (body: unknown, status = 200) => route.fulfill({ status, json: body as Record<string, unknown> })
+    const fail = (detail: string, status: number) => json({ detail }, status)
+    const selected = () => versions.find((v) => v.is_selected) ?? null
+
+    let match = path.match(/^\/api\/resume-versions\/(\d+)\/job-targets$/)
+    if (match && method === 'GET') {
+      const versionId = Number(match[1])
+      if (!versions.some((v) => v.id === versionId)) return fail('简历版本不存在。', 404)
+      const list = targets
+        .filter((t) => t.resume_id === versionId)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+      return json({ targets: list })
+    }
+    if (match && method === 'POST') {
+      const versionId = Number(match[1])
+      if (!versions.some((v) => v.id === versionId)) return fail('简历版本不存在。', 404)
+      const data = (request.postDataJSON() ?? {}) as { jd?: string; position_name?: string; company?: string | null }
+      const jd = String(data.jd ?? '')
+      if (!jd.trim()) return fail('JD 不能为空。', 422)
+      const target: StubTarget = {
+        id: seq++,
+        resume_id: versionId,
+        position_name: String(data.position_name ?? '').trim() || stubFirstNonemptyLine(jd).slice(0, 200),
+        jd,
+        company: data.company ? String(data.company).trim() : null,
+        created_at: now(),
+        updated_at: now(),
+      }
+      targets.push(target)
+      return json({ target })
+    }
+
+    match = path.match(/^\/api\/job-targets\/(\d+)$/)
+    if (match && method === 'PUT') {
+      const targetId = Number(match[1])
+      const target = targets.find((t) => t.id === targetId)
+      if (!target) return fail('岗位目标不存在。', 404)
+      const data = (request.postDataJSON() ?? {}) as { position_name?: string | null; jd?: string; company?: string | null }
+      if ('jd' in data) {
+        const jd = String(data.jd ?? '')
+        if (!jd.trim()) return fail('JD 不能为空。', 422)
+        target.jd = jd
+      }
+      if ('position_name' in data) {
+        const name = String(data.position_name ?? '').trim()
+        target.position_name = name || stubFirstNonemptyLine(target.jd).slice(0, 200)
+      }
+      if ('company' in data) target.company = data.company ? String(data.company).trim() : null
+      target.updated_at = now()
+      return json({ target })
+    }
+    if (match && method === 'DELETE') {
+      const targetId = Number(match[1])
+      const index = targets.findIndex((t) => t.id === targetId)
+      if (index < 0) return fail('岗位目标不存在。', 404)
+      targets.splice(index, 1)
+      return json({ deleted: true, cancelled_running_tasks: 0 })
+    }
+
+    match = path.match(/^\/api\/job-targets\/(\d+)\/deletion-impact$/)
+    if (match && method === 'GET') {
+      const targetId = Number(match[1])
+      const target = targets.find((t) => t.id === targetId)
+      if (!target) return fail('岗位目标不存在。', 404)
+      return json({ target, tasks: 0, running_tasks: 0, bound_records: {} })
+    }
+
+    if (path === '/api/clear-all' && method === 'DELETE') {
+      versions.length = 0
+      targets.length = 0
+      return json({ deleted: true, cancelled_running_tasks: 0 })
+    }
+
+    if (path === '/api/resume/current' && method === 'GET') {
+      return json({ resume: selected()?.content ?? null })
+    }
+    if (path === '/api/resume/current' && method === 'PUT') {
+      const data = (request.postDataJSON() ?? {}) as { raw_text: string; version_name?: string }
+      const content = {
+        rawText: data.raw_text,
+        sections: [],
+        unrecognizedSegments: [],
+        parseStatus: 'parsed',
+        parseError: null,
+        rawRevision: 1,
+        structureRevision: 1,
+        parsedFromRawRevision: 1,
+        isStale: false,
+      }
+      let current = selected()
+      if (!current) {
+        const name = String(data.version_name ?? '').trim()
+        if (!name) return fail('版本名称不能为空', 422)
+        versions.forEach((v) => {
+          v.is_selected = false
+        })
+        current = { id: seq++, name, is_selected: true, content, created_at: now(), updated_at: now() }
+        versions.push(current)
+      } else {
+        current.content = content
+        current.updated_at = now()
+      }
+      return json({ resume: content })
+    }
+
+    if (path === '/api/resume-versions' && method === 'GET') {
+      const sorted = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+      return json({ versions: sorted.map(stripVersion), selected_id: selected()?.id ?? null })
+    }
+    if (path === '/api/resume-versions' && method === 'POST') {
+      const data = (request.postDataJSON() ?? {}) as { name?: string }
+      const name = String(data.name ?? '').trim()
+      if (!name) return fail('版本名称不能为空', 422)
+      versions.forEach((v) => {
+        v.is_selected = false
+      })
+      const version: StubVersion = { id: seq++, name, is_selected: true, content: null, created_at: now(), updated_at: now() }
+      versions.push(version)
+      return json({ version: stripVersion(version) })
+    }
+
+    match = path.match(/^\/api\/resume-versions\/(\d+)$/)
+    if (match && method === 'DELETE') {
+      const versionId = Number(match[1])
+      const index = versions.findIndex((v) => v.id === versionId)
+      if (index < 0) return fail('简历版本不存在。', 404)
+      if (versions.length <= 1) return fail('至少保留一份简历版本；如需清空请使用「清空全部数据」。', 409)
+      versions.splice(index, 1)
+      for (let i = targets.length - 1; i >= 0; i -= 1) {
+        if (targets[i].resume_id === versionId) targets.splice(i, 1)
+      }
+      if (!versions.some((v) => v.is_selected)) {
+        const rest = [...versions].sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id)
+        if (rest[0]) rest[0].is_selected = true
+      }
+      return json({ deleted: true, cancelled_running_tasks: 0, selected_id: selected()?.id ?? null })
+    }
+
+    if (path === '/api/running-tasks' && method === 'GET') return json({ tasks: [], count: 0 })
+    if (path === '/api/model-configs' && method === 'GET') return json({ configs: [] })
+    if (path === '/api/health') return json({ status: 'ok' })
+    return fail('Not found', 404)
+  })
+}
+
+/** 按运行模式准备页面：mock 模式先装自包含桩，两种模式都执行同一归一化流程。 */
+async function preparePage(page: Page, name: string, rawText?: string) {
+  if (process.env.MOCK_API === '1') await installSelfContainedApi(page)
+  await resetToVersion(page, name, rawText)
+}
+
 controlledModelTest('用户可新建多个岗位目标：JD 首行默认名、公司可选、空 JD 被拒绝', async ({ page }) => {
-  await resetToVersion(page, '目标创建版本', RAW_WITH_SELF_EVAL)
+  await preparePage(page, '目标创建版本', RAW_WITH_SELF_EVAL)
   await openTargets(page)
   const dialog = targetsDialog(page)
 
@@ -143,7 +361,7 @@ controlledModelTest('用户可新建多个岗位目标：JD 首行默认名、�
 })
 
 controlledModelTest('用户可编辑岗位目标，修改自动保存并在重开对话框后仍可见', async ({ page }) => {
-  await resetToVersion(page, '目标编辑版本', RAW_WITH_SELF_EVAL)
+  await preparePage(page, '目标编辑版本', RAW_WITH_SELF_EVAL)
   await page.evaluate(async (jd) => {
     const list = (await (await fetch('/api/resume-versions')).json()) as { selected_id: number }
     await fetch(`/api/resume-versions/${list.selected_id}/job-targets`, {
@@ -187,7 +405,7 @@ controlledModelTest('用户可编辑岗位目标，修改自动保存并在重�
 controlledModelTest('选择岗位目标后自我评价优化的目标岗位预填，可编辑或清空走通用表达', async ({ page, controlledModel }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP_SELF_EVAL)
 
-  await resetToVersion(page, '自我评价版本', RAW_WITH_SELF_EVAL)
+  await preparePage(page, '自我评价版本', RAW_WITH_SELF_EVAL)
   await seedConfig(page, controlledModel.baseUrl)
   // 配置经 API 播种；重新加载让录入页的模型配置列表刷新，自我评价优化入口的
   // “已选模型配置”校验才可通过（与 :229 用例 reload 后再发起的模式一致）
@@ -232,7 +450,7 @@ controlledModelTest('选择岗位目标后自我评价优化的目标岗位预�
 controlledModelTest('编辑目标岗位后发起自我评价优化携带修改后的名称', async ({ page, controlledModel }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP_SELF_EVAL)
 
-  await resetToVersion(page, '目标改名版本', RAW_WITH_SELF_EVAL)
+  await preparePage(page, '目标改名版本', RAW_WITH_SELF_EVAL)
   await seedConfig(page, controlledModel.baseUrl)
   await page.evaluate(async (jd) => {
     const list = (await (await fetch('/api/resume-versions')).json()) as { selected_id: number }
@@ -266,7 +484,7 @@ controlledModelTest('编辑目标岗位后发起自我评价优化携带修改�
 })
 
 controlledModelTest('删除前展示影响预览，确认后删除目标且不影响其他目标与简历内容', async ({ page }) => {
-  await resetToVersion(page, '删除目标版本', RAW_WITH_SELF_EVAL)
+  await preparePage(page, '删除目标版本', RAW_WITH_SELF_EVAL)
   await page.evaluate(async (jd) => {
     const list = (await (await fetch('/api/resume-versions')).json()) as { selected_id: number }
     for (const name of ['前端工程师', '产品经理']) {
