@@ -71,7 +71,9 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
   await expect(confirmDialog).toContainText('优化记录')
   await expect(confirmDialog).toContainText('生成任务')
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
-  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible()
+  // 删除成功提示在 DELETE 响应返回后才渲染；DELETE 走 stall-retry（最坏12s），
+  // 断言不变，等待与防御预算对齐
+  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible({ timeout: 15000 })
 
   const afterDelete = await page.evaluate(async () => {
     const versions = await (await fetch('/api/resume-versions')).json() as { versions: Array<{ name: string }> }
