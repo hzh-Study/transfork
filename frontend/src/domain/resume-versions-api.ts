@@ -1,4 +1,5 @@
 import type { StructuredResume } from './resume'
+import { withStallRetry } from './stall-retry'
 
 export type ResumeVersion = {
   id: number
@@ -92,7 +93,7 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 export async function listResumeVersions(): Promise<ResumeVersionList> {
-  return json(await fetch(`${apiBase}/resume-versions`))
+  return withStallRetry(() => fetch(`${apiBase}/resume-versions`).then((r) => json<ResumeVersionList>(r)))
 }
 
 export async function createResumeVersion(payload: {
@@ -147,7 +148,9 @@ export async function duplicateResumeVersion(versionId: number): Promise<ResumeV
 }
 
 export async function getResumeVersionDeletionImpact(versionId: number): Promise<ResumeVersionImpact> {
-  return json(await fetch(`${apiBase}/resume-versions/${versionId}/deletion-impact`))
+  return withStallRetry(() =>
+    fetch(`${apiBase}/resume-versions/${versionId}/deletion-impact`).then((r) => json<ResumeVersionImpact>(r)),
+  )
 }
 
 export async function deleteResumeVersion(versionId: number): Promise<{ deleted: boolean; selected_id: number | null }> {
