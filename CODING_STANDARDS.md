@@ -15,4 +15,4 @@
 2. **测试断言不放宽**：修测试只允许修竞态、导航路径、文案/枚举对齐；若改动让原本失败的断言变得能过，提交说明必须写明原断言为何本就不成立（对照规格）。
 3. **后端单文件**：路由与模型放 `backend/app/main.py`（CLAUDE.md 约定）；拆分模块前先改 CLAUDE.md 与本条。
 4. **重复三处即抽**：同一校验链、快照构造或文案渲染出现第三处拷贝时，抽共享函数/组件（retry 端点、简历过期四条件、`retrySnapshotText` 皆此规则产物）。
-5. **合 PR 前 checks 全绿**：合并任何 PR（含 Dependabot）前 `gh pr checks <n>` 必须显示 workflow-lint/frontend/backend/e2e 全部 pass——本仓库为免费计划私有库，分支保护/Rulesets 均需付费，此规则是唯一合闸。直接 push 不受此限（pre-push 钩子 + push 后 CI 兜底）。
+5. **改动走分支 + PR，checks 全绿才合**：main 已启用分支保护（4项 required checks + enforce_admins），**直接 push 会被 GH006 拒绝**——一切改动（含小修）推到 feature 分支、开 PR，用 `gh pr merge <n> --squash --auto` 等 CI 绿后自动合入；pre-push 钩子仍是推送前的第一道本地检查。
