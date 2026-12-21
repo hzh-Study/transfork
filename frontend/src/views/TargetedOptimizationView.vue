@@ -144,8 +144,9 @@ async function begin() {
 function cancel() {
   source?.close()
   open.value = false
-  task.value = null
   retryPreview.value = false
+  // 成功结果（含「确认 AI 建议」入口）保留在页面上；仅未产生记录时清空任务态
+  if (!task.value?.record) task.value = null
 }
 
 function beginWatchTargetedTask(created: TargetedTask) {
