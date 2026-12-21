@@ -56,6 +56,11 @@ jobs:
       - run: pip check
       - run: ruff check backend/
       - run: ruff format --check backend/
+      - run: python scripts/check-glossary-avoid.py
+      # 迁移回滚用例用 TRIGGER 注入中段失败；binlog 开启时建触发器需要 SUPER 或本变量，
+      # 而 CI 的 offresume 测试用户两者皆无（本机便携 MySQL 权限宽，不复现）
+      - name: 允许测试建触发器
+        run: python -c "import pymysql; c = pymysql.connect(host='127.0.0.1', user='root', password='ci-root-password'); c.cursor().execute('SET GLOBAL log_bin_trust_function_creators = 1'); c.close()"
       # compileall（compile()）会校验 await 上下文；ast.parse 不会——不能改回
       - run: python -m compileall -q backend
       - run: pytest -q

@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { expect, test } from '@playwright/test'
+import { handleFirstVersionDialog } from './helpers'
 
 type CapturedRequest = {
   authorization: string | undefined
@@ -141,6 +142,7 @@ diagnosisFixture('用户可以预览并完成全文诊断，保存三维证据�
     '保留的未识别片段',
   ].join('\n'))
   await page.getByRole('button', { name: /保存并解析/ }).click()
+  await handleFirstVersionDialog(page, '诊断测试简历')
   await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible()
 
   // 首页按钮跳转到 /diagnosis；诊断页的“全文诊断”按钮才打开预览对话框
@@ -180,10 +182,10 @@ diagnosisFixture('任一维度信息不足时不计算综合分', async ({ page,
   const configName = `信息不足配置-${Date.now()}`
   diagnosisService.setInsufficient(true)
 
-  // 前序用例可能留下当前简历；本旅程从干净状态开始
+  // 前序用例可能留下当前简历；本旅程从干净状态开始（V1 清空全部数据含简历版本）
   await page.goto('/')
   await page.evaluate(async () => {
-    try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无简历时忽略 */ }
+    try { await fetch('/api/clear-all', { method: 'DELETE' }) } catch { /* 无后端时忽略 */ }
   })
 
   await page.goto('/settings/models')
@@ -198,6 +200,7 @@ diagnosisFixture('任一维度信息不足时不计算综合分', async ({ page,
   await page.goto('/')
   await page.getByLabel('原始简历文本').fill('## 工作经历\n某公司｜工程师\n• 负责开发')
   await page.getByRole('button', { name: /保存并解析/ }).click()
+  await handleFirstVersionDialog(page, '信息不足测试简历')
   // 首页按钮跳转到 /diagnosis；诊断页的“全文诊断”按钮才打开预览对话框
   await page.getByRole('button', { name: '全文诊断' }).click()
   await expect(page.getByRole('heading', { name: '全文诊断', level: 1 })).toBeVisible()

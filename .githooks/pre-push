@@ -17,6 +17,9 @@ echo "pre-push: lock 同步 + pip check"
 "$PY" scripts/check-lock-sync.py
 "$PY" -m pip check
 
+echo "pre-push: GLOSSARY Avoid 词条检查"
+"$PY" scripts/check-glossary-avoid.py
+
 echo "pre-push: eslint + vue-tsc"
 npx eslint frontend/src --ext .ts,.vue
 npx vue-tsc --noEmit

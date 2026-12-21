@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { expect, test } from '@playwright/test'
+import { handleFirstVersionDialog } from './helpers'
 
 type ControlledModel = {
   baseUrl: string
@@ -59,10 +60,10 @@ controlledModelTest(
       '星河科技｜工程师\n- 负责服务开发',
     ].join('\n')
 
-    // 前序用例可能留下当前简历；本旅程从干净状态开始
+    // 前序用例可能留下当前简历；本旅程从干净状态开始（V1 清空全部数据含简历版本）
     await page.goto('/')
     await page.evaluate(async () => {
-      try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无后端时由 skip 守卫处理 */ }
+      try { await fetch('/api/clear-all', { method: 'DELETE' }) } catch { /* 无后端时由 skip 守卫处理 */ }
     })
 
     await page.goto('/settings/models')
@@ -81,6 +82,7 @@ controlledModelTest(
     await page.goto('/')
     await page.getByLabel('原始简历文本').fill(rawResume)
     await page.getByRole('button', { name: '保存并解析' }).click()
+    await handleFirstVersionDialog(page, '重试测试简历')
     await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toBeVisible()
 
     await page.getByRole('button', { name: '优化此条经历' }).click()

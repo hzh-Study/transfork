@@ -11,8 +11,12 @@ export const useResumeStore = defineStore('resume', () => {
   const parseFailed = ref(false)
   const isStale = ref(false)
   const saveStatus = ref<'saved' | 'saving' | 'unsaved'>('saved')
+  // 仅在 load()（切换/删除版本等重载）带回不同原文时递增；
+  // 供录入页把原文草稿同步到新版本内容，保存/重解析响应不经过这里，不会覆盖正在输入的草稿
+  const contentRevision = ref(0)
 
   async function load() {
+    const previousRawText = resume.value?.rawText
     loading.value = true
     error.value = ''
     try {
@@ -23,10 +27,11 @@ export const useResumeStore = defineStore('resume', () => {
       error.value = cause instanceof Error ? cause.message : '读取简历失败。'
     } finally {
       loading.value = false
+      if ((resume.value?.rawText ?? '') !== (previousRawText ?? '')) contentRevision.value += 1
     }
   }
 
-  async function save(rawText: string) {
+  async function save(rawText: string, versionName?: string) {
     if (!rawText.trim()) {
       error.value = '请输入非空的简历内容。'
       throw new Error(error.value)
@@ -35,7 +40,7 @@ export const useResumeStore = defineStore('resume', () => {
     error.value = ''
     parseFailed.value = false
     try {
-      resume.value = await saveResume(rawText)
+      resume.value = await saveResume(rawText, versionName)
       parseFailed.value = resume.value.parseStatus === 'parse_failed'
       isStale.value = resume.value.isStale ?? parseFailed.value
       if (parseFailed.value) error.value = resume.value.parseError ?? '解析失败，原始简历文本仍已保存。'
@@ -106,7 +111,7 @@ export const useResumeStore = defineStore('resume', () => {
     }
   }
 
-  async function confirmReparse(rawText: string, stagedImport = false) {
+  async function confirmReparse(rawText: string, stagedImport = false, versionName?: string) {
     saving.value = true
     error.value = ''
     try {
@@ -116,7 +121,7 @@ export const useResumeStore = defineStore('resume', () => {
         resume.value = { ...saved, sections: current.sections, structureRevision: current.structureRevision }
       }
       const updated = resume.value
-      resume.value = await replaceResume(rawText, updated?.rawRevision ?? 1, updated?.structureRevision ?? 0)
+      resume.value = await replaceResume(rawText, updated?.rawRevision ?? 1, updated?.structureRevision ?? 0, versionName)
       isStale.value = false
       parseFailed.value = false
       draftIsChanged.value = false
@@ -134,5 +139,5 @@ export const useResumeStore = defineStore('resume', () => {
 
   const draftIsChanged = ref(false)
 
-  return { resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, load, save, retry, saveSections, previewReparse, confirmReparse, markStale }
+  return { resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, contentRevision, load, save, retry, saveSections, previewReparse, confirmReparse, markStale }
 })

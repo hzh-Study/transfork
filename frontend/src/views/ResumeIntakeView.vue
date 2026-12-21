@@ -1,15 +1,38 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useResumeStore } from '../stores/resume'
+import { useResumeVersionsStore } from '../stores/resumeVersions'
+import { useJobTargetsStore } from '../stores/jobTargets'
+import ResumeHistoryDialog from '../components/ResumeHistoryDialog.vue'
 import type { ResumeSection, StructuredResume } from '../domain/resume'
 import { confirmResumeOutbound, listModelConfigs } from '../domain/model-config-api'
 import type { ModelConfig } from '../domain/model-config-api'
 import { createFullResumePolishTask, createOptimizationTask, optimizationEventsUrl, previewFullResumePolish, retryOptimizationTask, startOptimizationTask } from '../domain/optimization-api'
 import { deleteCurrentResume, clearAllLocalData } from '../domain/results-api'
 import type { FullResumePreview, OptimizationTask, RetryPreview } from '../domain/optimization-api'
+import { deleteSourceFile, getSourceFileInfo, importResumeFile, sourceFileDownloadUrl } from '../domain/resume-versions-api'
+import type { ResumeVersionImpact, SourceFileInfo } from '../domain/resume-versions-api'
 import { retrySnapshotText } from '../domain/retry-snapshot'
+import {
+  DEFAULT_OPTIMIZATION_STRENGTH,
+  JOB_CATEGORIES,
+  OPTIMIZATION_STRENGTHS,
+  ROLE_RULE_SCOPE_NOTE,
+  STRENGTH_DESCRIPTIONS,
+} from '../domain/role-rules'
 
 const store = useResumeStore()
+const versionsStore = useResumeVersionsStore()
+const jobTargetsStore = useJobTargetsStore()
+// 修改历史（工单 03）：查看/恢复当前选中版本的历史状态
+const historyOpen = ref(false)
+const historyRestoreDisabled = computed(() => stale.value || store.saveStatus !== 'saved')
+const historyRestoreHint = computed(() => {
+  if (sourceChanged.value) return '原始简历文本有未保存的修改；请先预览并确认重解析后再恢复历史。'
+  if (store.isStale) return '原始简历文本已修改，过期结构化内容不可恢复。'
+  if (store.saveStatus !== 'saved') return '结构化编辑尚未保存完成，请稍候再恢复。'
+  return ''
+})
 const draft = ref('')
 const markdownInput = ref<HTMLInputElement>()
 const preview = ref<StructuredResume | null>(null)
@@ -24,7 +47,16 @@ const stale = computed(() => Boolean(store.isStale || sourceChanged.value))
 const optimizationOpen = ref(false)
 const selectedEntry = ref<{ sectionIndex: number; entryIndex: number; sectionType: string; text: string } | null>(null)
 const additionalRequest = ref('')
+// 自我评价优化的目标岗位（工单 07 第 12 条）：预填已选岗位目标的职位名称，可编辑/清空
+const targetPosition = ref('')
 const allowIdentityInfo = ref(false)
+// 岗位类别 + 优化强度（工单 09）：打开对话框时预填版本默认类别与中度，可单次覆盖
+const optimizationCategory = ref<string>('通用')
+const optimizationStrength = ref<string>(DEFAULT_OPTIMIZATION_STRENGTH)
+const polishCategory = ref<string>('通用')
+const polishStrength = ref<string>(DEFAULT_OPTIMIZATION_STRENGTH)
+const versionDefaultCategory = computed(() => versionsStore.selected?.job_category ?? '通用')
+const strengthHint = (value: string) => STRENGTH_DESCRIPTIONS[value] ?? ''
 const optimizationTask = ref<OptimizationTask | null>(null)
 const optimizationPreview = ref('')
 const polishOpen = ref(false)
@@ -42,10 +74,168 @@ const optimizationWatchers: Record<WatchTarget, { task: typeof optimizationTask;
 }
 
 onMounted(async () => {
-  await store.load()
+  await Promise.all([store.load(), versionsStore.load()])
   draft.value = store.resume?.rawText ?? ''
   modelConfigs.value = await listModelConfigs().catch(() => [])
+  if (versionsStore.selectedId !== null) await jobTargetsStore.load(versionsStore.selectedId)
+  await refreshSourceFile()
 })
+
+// 切换简历版本后重载该版本的岗位目标（选择状态随版本从本地恢复）
+watch(
+  () => versionsStore.selectedId,
+  (versionId) => {
+    if (versionId !== null) void jobTargetsStore.load(versionId)
+  },
+)
+
+// —— PDF/.docx 导入（工单 05）：选文件 → 确认对话框 → 仅成功后创建新版本 ——
+const MAX_IMPORT_BYTES = 20 * 1024 * 1024
+const pdfDocxInput = ref<HTMLInputElement>()
+const importDialogOpen = ref(false)
+const importBusy = ref(false)
+const importError = ref('')
+const importFileName = ref('')
+const importVersionName = ref('')
+const importKeepSource = ref(false)
+const pendingImportFile = ref<File | null>(null)
+const sourceFile = ref<SourceFileInfo | null>(null)
+
+function openPdfDocxImport() {
+  importError.value = ''
+  pdfDocxInput.value?.click()
+}
+
+function fileStem(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name
+}
+
+function beginPdfDocxImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  pendingImportFile.value = file
+  importFileName.value = file.name
+  importVersionName.value = fileStem(file.name)
+  importKeepSource.value = false
+  importError.value = ''
+  importDialogOpen.value = true
+}
+
+function cancelPdfDocxImport() {
+  importDialogOpen.value = false
+  pendingImportFile.value = null
+  importError.value = ''
+}
+
+async function confirmPdfDocxImport() {
+  const file = pendingImportFile.value
+  if (!file || importBusy.value) return
+  if (file.size > MAX_IMPORT_BYTES) {
+    importError.value = '文件超过 20 MB 大小限制，请压缩或拆分后再导入。'
+    return
+  }
+  const name = importVersionName.value.trim()
+  if (!name) {
+    importError.value = '版本名称不能为空'
+    return
+  }
+  importBusy.value = true
+  importError.value = ''
+  try {
+    await importResumeFile(file, { keepSource: importKeepSource.value, versionName: name })
+    importDialogOpen.value = false
+    pendingImportFile.value = null
+    store.error = ''
+    await versionsStore.load()
+    await store.load()
+    draft.value = store.resume?.rawText ?? ''
+    draftIsUnpersisted.value = false
+    await refreshSourceFile()
+  } catch (cause) {
+    // 提取/解析失败：后端未创建版本，保留对话框供修正重试
+    importError.value = cause instanceof Error ? cause.message : '导入失败，未创建简历版本。'
+  } finally {
+    importBusy.value = false
+  }
+}
+
+async function refreshSourceFile() {
+  sourceFile.value = null
+  if (versionsStore.selectedId === null) return
+  try {
+    sourceFile.value = await getSourceFileInfo(versionsStore.selectedId)
+  } catch {
+    sourceFile.value = null
+  }
+}
+
+async function removeSourceFile() {
+  if (versionsStore.selectedId === null || !sourceFile.value) return
+  try {
+    await deleteSourceFile(versionsStore.selectedId)
+    sourceFile.value = null
+  } catch (cause) {
+    store.error = cause instanceof Error ? cause.message : '删除导入源文件失败。'
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+watch(
+  () => versionsStore.selectedId,
+  () => { void refreshSourceFile() },
+)
+
+// 空状态（尚无任何简历版本）首次保存/导入前，先要求填写非空版本名称（工单 01 第 22 条）
+const firstVersionOpen = ref(false)
+const firstVersionName = ref('')
+const firstVersionError = ref('')
+type FirstVersionAction = 'paste' | 'import'
+const firstVersionAction = ref<FirstVersionAction>('paste')
+const pendingImportText = ref('')
+
+function beginFirstVersion(action: FirstVersionAction, importText = '') {
+  firstVersionAction.value = action
+  pendingImportText.value = importText
+  firstVersionName.value = ''
+  firstVersionError.value = ''
+  firstVersionOpen.value = true
+}
+
+async function confirmFirstVersion() {
+  const name = firstVersionName.value.trim()
+  if (!name) {
+    firstVersionError.value = '版本名称不能为空'
+    return
+  }
+  firstVersionError.value = ''
+  const action = firstVersionAction.value
+  const importText = pendingImportText.value
+  try {
+    if (action === 'paste') {
+      await store.save(draft.value, name)
+      draftIsUnpersisted.value = false
+      firstVersionOpen.value = false
+    } else {
+      draft.value = importText
+      await store.save(importText, name)
+      draftIsUnpersisted.value = false
+      firstVersionOpen.value = false
+    }
+    await versionsStore.load()
+  } catch (cause) {
+    // 解析或保存失败：后端不创建版本，保留草稿供重试
+    firstVersionError.value = cause instanceof Error ? cause.message : '保存失败，尚未创建简历版本。'
+    if (action === 'import') draft.value = importText
+  }
+}
 
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
@@ -61,7 +251,12 @@ function beginOptimization(sectionIndex: number, entryIndex: number, sectionType
   selectedEntry.value = { sectionIndex, entryIndex, sectionType, text }
   optimizationPreview.value = text.replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, '[已过滤身份信息]').replace(/(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)/g, '[已过滤身份信息]')
   additionalRequest.value = ''
+  // 自我评价优化：目标岗位预填已选岗位目标的职位名称；无选择则留空（通用表达）
+  targetPosition.value = sectionType === 'self_evaluation' ? (jobTargetsStore.selectedTarget?.position_name ?? '') : ''
   allowIdentityInfo.value = false
+  // 预填版本默认类别与默认强度（中度）；用户可在本对话框内单次覆盖
+  optimizationCategory.value = versionDefaultCategory.value
+  optimizationStrength.value = DEFAULT_OPTIMIZATION_STRENGTH
   optimizationTask.value = null
   optimizationOpen.value = true
 }
@@ -96,6 +291,11 @@ async function confirmOptimization() {
       entry_index: selectedEntry.value.entryIndex,
       entry_text: selectedEntry.value.text,
       additional_request: additionalRequest.value,
+      // 清空目标岗位 → 不携带目标，模型按通用表达优化（工单 07 第 12 条）
+      target_position: targetPosition.value.trim() || undefined,
+      // 岗位类别与优化强度固定进本任务参数；重试由后端复制参数沿用（工单 09）
+      job_category: optimizationCategory.value,
+      strength: optimizationStrength.value,
       allow_identity_info: allowIdentityInfo.value,
       config_id: selectedConfig.id,
     })
@@ -155,6 +355,9 @@ async function beginFullResumePolish() {
   polishPreview.value = null
   polishTask.value = null
   polishAllowIdentityInfo.value = false
+  // 预填版本默认类别与默认强度（中度）；可单次覆盖（工单 09）
+  polishCategory.value = versionDefaultCategory.value
+  polishStrength.value = DEFAULT_OPTIMIZATION_STRENGTH
   try {
     polishPreview.value = await previewFullResumePolish({
       raw_revision: resume.rawRevision ?? 1,
@@ -192,6 +395,9 @@ async function confirmFullResumePolish() {
     const task = await createFullResumePolishTask({
       raw_revision: resume.rawRevision ?? 1,
       allow_identity_info: polishAllowIdentityInfo.value,
+      // 岗位类别与优化强度固定进本任务参数（工单 09）
+      job_category: polishCategory.value,
+      strength: polishStrength.value,
       config_id: selectedConfig.id,
     })
     await startOptimizationTask(task.task_id)
@@ -239,6 +445,10 @@ function cancelFullResumePolish() {
 
 async function submit() {
   if (!draft.value.trim()) return
+  if (!versionsStore.versions.length) {
+    beginFirstVersion('paste')
+    return
+  }
   if (!hasResume.value) {
     try { await store.save(draft.value); draftIsUnpersisted.value = false } catch { /* error is visible */ }
     return
@@ -273,8 +483,15 @@ async function importMarkdown(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  const incomingText = await file.text()
+  if (!versionsStore.versions.length) {
+    // 空状态导入：先填写非空版本名称，解析并保存成功后才创建并选中版本
+    input.value = ''
+    beginFirstVersion('import', incomingText)
+    return
+  }
   if (hasResume.value && !window.confirm('导入新简历将替换当前简历。新内容解析成功并确认后才会替换，取消或失败时保留当前简历。是否继续？')) { input.value = ''; return }
-  const incomingText = await file.text(); store.error = ''
+  store.error = ''
   if (hasResume.value) {
     draft.value = incomingText; replacingImport.value = true
     try { preview.value = await store.previewReparse(incomingText, true); draft.value = store.resume?.rawText ?? incomingText; previewOpen.value = true }
@@ -324,11 +541,59 @@ async function copyUnsavedDraft() {
   catch { store.error = '无法访问剪贴板。未保存草稿仍保留在页面中。' }
 }
 
+// 未保存草稿导出（MVP 行为）：仅纯文本/Markdown，文件内明确标注未保存状态与来源版本
+const draftExportFormat = ref<'markdown' | 'text'>('markdown')
+
+function exportUnsavedDraft() {
+  const body = store.resume?.sections.map((section) => `## ${section.title}\n${section.entries.join('\n\n')}`).join('\n\n') ?? draft.value
+  const markdown = draftExportFormat.value === 'markdown'
+  const text = markdown ? body : body.replace(/^##\s+/gm, '')
+  const versionName = versionsStore.selected?.name ?? ''
+  const content = `【未保存草稿】\n来源：当前结构化简历\n简历版本：${versionName || '未命名版本'}\n\n${text}`
+  const blob = new Blob([content], { type: markdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url; link.download = `offresume-unsaved-draft.${markdown ? 'md' : 'txt'}`; link.click(); URL.revokeObjectURL(url)
+  store.error = `已导出未保存草稿（${markdown ? 'Markdown' : '纯文本'}）；该内容尚未保存到当前简历。`
+}
+
 watch(draft, (value) => { if (store.resume) store.isStale = value !== store.resume.rawText })
 
-const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
+// 版本切换/删除等 load() 重载带回不同原文时，草稿跟随新版本内容
+// （含从比较对话框跳回对应版本）；保存/重解析响应不触发，不会覆盖正在输入的草稿
+watch(
+  () => store.contentRevision,
+  () => {
+    draft.value = store.resume?.rawText ?? ''
+  },
+)
 
-function beginDeleteResume() { confirmDialog.value = 'delete-resume' }
+const confirmDialog = ref<'delete-resume' | 'clear-all' | null>(null)
+const deleteImpact = ref<ResumeVersionImpact | null>(null)
+const deleteImpactError = ref('')
+const deleteImpactLoading = ref(false)
+
+async function beginDeleteResume() {
+  confirmDialog.value = 'delete-resume'
+  deleteImpact.value = null
+  deleteImpactError.value = ''
+  deleteImpactLoading.value = true
+  try {
+    // 版本列表可能尚未加载完成（与简历内容并发拉取）；先补齐再取影响，
+    // 避免 selectedId 为空时对话框停留在无版本名的兜底文案
+    if (versionsStore.selectedId === null) await versionsStore.load()
+    const targetId = versionsStore.selectedId
+    if (targetId !== null) {
+      deleteImpact.value = await versionsStore.fetchDeletionImpact(targetId)
+    } else {
+      deleteImpactError.value = '当前没有选中的简历版本，无法读取删除影响。'
+    }
+  } catch (cause) {
+    deleteImpactError.value = cause instanceof Error ? cause.message : '读取删除影响失败。'
+  } finally {
+    deleteImpactLoading.value = false
+  }
+}
 function beginClearAll() { confirmDialog.value = 'clear-all' }
 
 async function confirmDeleteResume() {
@@ -337,8 +602,9 @@ async function confirmDeleteResume() {
     store.resume = null
     draft.value = ''
     store.error = '当前简历及其关联数据已永久删除。'
+    await versionsStore.load()
   } catch (cause) { store.error = cause instanceof Error ? cause.message : '删除失败。' }
-  finally { confirmDialog.value = null }
+  finally { confirmDialog.value = null; deleteImpact.value = null }
 }
 
 async function confirmClearAll() {
@@ -361,32 +627,113 @@ async function confirmClearAll() {
         <template #header><div><h2 class="text-lg font-semibold text-slate-900">录入原始简历文本</h2><p class="mt-1 text-sm text-slate-500">支持粘贴纯文本，也可以导入 Markdown 文件。</p></div></template>
         <form @submit.prevent="submit">
           <label for="resume-text" class="mb-2 block text-sm font-medium text-slate-700">原始简历文本</label><el-input id="resume-text" v-model="draft" type="textarea" :rows="18" resize="vertical" maxlength="100000" show-word-limit placeholder="粘贴简历内容，例如：\n\n## 工作经历\n2021-2023 星河科技｜工程师\n- 负责服务开发" aria-label="原始简历文本" />
-          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button></div></div>
+          <p v-if="stale" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">原始简历文本已修改。当前结构化内容已过期，只能查看；预览并确认重解析后才会替换。</p><div class="mt-5 flex flex-wrap gap-3"><el-button type="primary" native-type="submit" :loading="store.saving" :disabled="!draft.trim()">{{ hasResume ? '预览并重新解析' : '保存并解析' }}</el-button><el-button @click="openMarkdownImport">导入 Markdown</el-button><el-button data-testid="open-import-pdf-docx" @click="openPdfDocxImport">导入 PDF/Word</el-button><el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button></div><input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" /><input ref="pdfDocxInput" class="hidden" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择 PDF 或 Word 文件" data-testid="import-file-input" @change="beginPdfDocxImport" /><div v-if="sourceFile && versionsStore.selectedId !== null" class="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700" data-testid="source-file-info"><p class="font-medium">导入源文件</p><p class="mt-1 break-all">{{ sourceFile.filename }}（{{ formatFileSize(sourceFile.size) }}，保留于 {{ sourceFile.created_at.slice(0, 10) }}）</p><div class="mt-2 flex items-center gap-3"><el-link type="primary" :href="sourceFileDownloadUrl(versionsStore.selectedId)" target="_blank" rel="noopener" data-testid="source-file-download">打开 / 下载</el-link><el-button size="small" type="danger" plain data-testid="source-file-delete" @click="removeSourceFile">单独删除源文件</el-button></div></div><p v-if="store.error" role="alert" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ store.error }}</p><div v-if="store.parseFailed && hasResume" class="mt-4"><el-button type="warning" plain :loading="store.saving" @click="retry">重试解析</el-button></div><div v-if="store.saveStatus === 'unsaved'" class="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900">编辑草稿尚未保存。保存成功前不能用于 AI 操作；可复制或导出此草稿后再重试。<div class="mt-3 flex flex-wrap items-center gap-2"><el-button size="small" @click="copyUnsavedDraft">复制未保存草稿</el-button><select v-model="draftExportFormat" aria-label="草稿导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportUnsavedDraft">导出草稿</el-button></div></div>
           <el-button v-if="hasResume && !stale && store.saveStatus !== 'unsaved'" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
         </form>
       </el-card>
       <section aria-labelledby="structured-resume-heading">
         <el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200">
-          <template #header><div class="flex items-center justify-between gap-3"><div><h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2><p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p></div><span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span></div></template>
-          <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div><div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">尚未保存简历。录入非空内容后即可查看解析结果。</div><div v-else class="space-y-6"><section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4"><h3 class="font-semibold text-slate-900">{{ section.title }}</h3><template v-if="section.type === 'work_experience' || section.type === 'project_experience'"><ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700"><li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap"><el-input v-if="!stale" :model-value="entry" type="textarea" :rows="Math.min(6, Math.max(2, entry.split('\n').length))" :aria-label="`${section.title}条目 ${entryIndex + 1}`" @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)" /><span v-else>{{ entry }}</span><div v-if="!stale" class="mt-1 flex gap-2"><el-button size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button><el-button size="small" text type="primary" @click="beginOptimization(sectionIndex, entryIndex, section.type, entry)">优化此条经历</el-button></div></li></ol><el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button></template><template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'"><el-input v-if="!stale" :model-value="section.entries.join('\n\n')" type="textarea" :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))" :aria-label="`${section.title}内容`" @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)" /><p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p></template></section><section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading"><h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3><p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原文后重新解析。</p><div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950"><p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p></div><p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p></section></div>
+          <template #header><div class="flex items-center justify-between gap-3"><div><h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2><p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p></div><div class="flex items-center gap-2"><el-button v-if="hasResume" size="small" data-testid="history-button" aria-label="打开修改历史" @click="historyOpen = true">修改历史</el-button><span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span></div></div></template>
+          <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div><div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">尚未保存简历。录入非空内容后即可查看解析结果。</div><div v-else class="space-y-6"><section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4"><h3 class="font-semibold text-slate-900">{{ section.title }}</h3><template v-if="section.type === 'work_experience' || section.type === 'project_experience'"><ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700"><li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap"><el-input v-if="!stale" :model-value="entry" type="textarea" :rows="Math.min(6, Math.max(2, entry.split('\n').length))" :aria-label="`${section.title}条目 ${entryIndex + 1}`" @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)" /><span v-else>{{ entry }}</span><div v-if="!stale" class="mt-1 flex gap-2"><el-button size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button><el-button size="small" text type="primary" @click="beginOptimization(sectionIndex, entryIndex, section.type, entry)">优化此条经历</el-button></div></li></ol><el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button></template><template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'"><el-input v-if="!stale" :model-value="section.entries.join('\n\n')" type="textarea" :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))" :aria-label="`${section.title}内容`" @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)" /><p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p><el-button v-if="section.type === 'self_evaluation' && !stale && section.entries.join('').trim()" size="small" type="primary" aria-label="优化自我评价" data-testid="optimize-self-evaluation" @click="beginOptimization(sectionIndex, 0, 'self_evaluation', section.entries.join('\n\n'))">优化自我评价</el-button></template></section><section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading"><h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3><p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原始简历文本后重新解析。</p><div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950"><p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p></div><p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p></section></div>
         </el-card>
       </section>
     </section>
-    <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原文的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
-    <el-dialog v-model="optimizationOpen" title="确认单条经历优化" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：仅当前工作/项目经历及你的补充要求。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else-if="optimizationRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(optimizationTask?.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“优化此条经历”或“全文润色”。</p></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><template v-if="!optimizationTask"><el-button @click="cancelOptimizationPreview">取消</el-button><el-button type="primary" @click="confirmOptimization">确认并发送</el-button></template><template v-else-if="optimizationRetryPreview"><el-button @click="cancelOptimizationRetryPreview">返回</el-button><el-button type="primary" @click="confirmOptimizationRetry">确认重试</el-button></template><template v-else><el-button v-if="optimizationTask.status === 'failed'" type="primary" @click="openOptimizationRetryPreview">重试</el-button><el-button @click="optimizationOpen = false">关闭</el-button></template></template></el-dialog>
-    <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask && polishRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(polishTask.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文润色”。</p></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><template v-if="!polishTask"><el-button @click="cancelFullResumePolish">取消</el-button><el-button v-if="polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button></template><template v-else-if="polishRetryPreview"><el-button @click="cancelPolishRetryPreview">返回</el-button><el-button type="primary" @click="confirmPolishRetry">确认重试</el-button></template><template v-else><el-button v-if="polishTask.status === 'failed'" type="primary" @click="openPolishRetryPreview">重试</el-button><el-button @click="cancelFullResumePolish">关闭</el-button></template></template></el-dialog>
+    <el-dialog v-model="previewOpen" :title="replacingImport ? '确认替换当前简历' : '确认重新解析'" width="min(720px, 92vw)" :close-on-click-modal="false"><p class="mb-4 text-sm text-amber-900">确认后，新解析结果会替换当前结构化简历，并覆盖尚未应用到原始简历文本的手动编辑。取消不会更改当前结构化简历。</p><div v-if="preview" class="max-h-[50vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4"><section v-for="section in preview.sections" :key="`${section.order}-${section.type}`"><h3 class="font-semibold">{{ section.title }}</h3><p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm">{{ entry }}</p></section><section v-for="(fragment, index) in preview.unrecognizedSegments" :key="`unrecognized-${index}`"><h3 class="font-semibold">未识别内容</h3><p class="mt-1 whitespace-pre-wrap text-sm">{{ fragment }}</p></section></div><template #footer><el-button @click="cancelPreview">取消</el-button><el-button type="primary" :loading="store.saving" @click="confirmReparse">{{ replacingImport ? '确认替换' : '确认重新解析' }}</el-button></template></el-dialog>
+    <el-dialog v-model="optimizationOpen" :title="selectedEntry?.sectionType === 'self_evaluation' ? '确认自我评价优化' : '确认单条经历优化'" width="min(680px, 92vw)" :close-on-click-modal="false"><template v-if="!optimizationTask"><p class="leading-6 text-slate-700">接收服务：{{ modelConfigs.find((config) => config.is_selected)?.base_url || '未选择模型配置' }}</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ selectedEntry?.sectionType === 'self_evaluation' ? '自我评价内容、目标岗位及你的补充要求' : '仅当前工作/项目经历及你的补充要求' }}。模型服务政策和潜在费用由配置服务方决定。</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationPreview }}</pre><el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><template v-if="selectedEntry?.sectionType === 'self_evaluation'"><label class="mt-4 block text-sm font-medium" for="self-eval-target-position">目标岗位</label><el-input id="self-eval-target-position" v-model="targetPosition" placeholder="预填自已选岗位目标；清空则使用通用表达" aria-label="自我评价优化目标岗位" data-testid="self-eval-target-position" /><p class="mt-1 text-xs text-slate-500">来自已选择的岗位目标，可修改或清空；清空后按通用表达优化。</p></template><div class="mt-4 grid gap-3 sm:grid-cols-2" data-testid="optimization-rules"><div><label class="mb-1 block text-sm font-medium" for="optimization-category">岗位类别</label><el-select id="optimization-category" v-model="optimizationCategory" class="w-full" aria-label="岗位类别" data-testid="optimization-category"><el-option v-for="category in JOB_CATEGORIES" :key="category" :label="category" :value="category" /></el-select><p class="mt-1 text-xs text-slate-500">默认取版本默认类别（当前：{{ versionDefaultCategory }}）；本次选择只作用于该任务，不改版本默认值。</p></div><div><label class="mb-1 block text-sm font-medium" for="optimization-strength">优化强度</label><el-select id="optimization-strength" v-model="optimizationStrength" class="w-full" aria-label="优化强度" data-testid="optimization-strength"><el-option v-for="item in OPTIMIZATION_STRENGTHS" :key="item" :label="item" :value="item" /></el-select><p class="mt-1 text-xs text-slate-500">{{ strengthHint(optimizationStrength) }}；默认中度。</p></div></div><p class="mt-2 text-xs text-slate-500" data-testid="role-rule-scope-note">{{ ROLE_RULE_SCOPE_NOTE }}</p><label class="mt-4 block text-sm font-medium">补充要求</label><el-input v-model="additionalRequest" type="textarea" :rows="3" placeholder="可选：说明希望强调的表达方向" /></template><template v-else-if="optimizationRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-48 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(optimizationTask?.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“优化此条经历”或“全文润色”。</p></template><template v-else><p role="status" class="text-sm text-slate-700">任务状态：{{ optimizationTask.status }}</p><pre v-if="optimizationTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ optimizationTask.output }}</pre><p v-if="optimizationTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ optimizationTask.error_category }}</p></template><template #footer><template v-if="!optimizationTask"><el-button @click="cancelOptimizationPreview">取消</el-button><el-button type="primary" @click="confirmOptimization">确认并发送</el-button></template><template v-else-if="optimizationRetryPreview"><el-button @click="cancelOptimizationRetryPreview">返回</el-button><el-button type="primary" @click="confirmOptimizationRetry">确认重试</el-button></template><template v-else><el-button v-if="optimizationTask.status === 'failed'" type="primary" @click="openOptimizationRetryPreview">重试</el-button><el-button @click="optimizationOpen = false">关闭</el-button></template></template></el-dialog>
+    <el-dialog v-model="polishOpen" title="确认全文润色" width="min(760px, 92vw)" :close-on-click-modal="false"><template v-if="!polishTask && polishPreview"><p class="leading-6 text-slate-700">接收服务：{{ polishPreview.service }}（模型：{{ polishPreview.model }}）</p><p class="mt-1 leading-6 text-slate-700">发送范围：{{ polishPreview.scope }}</p><p class="mt-1 leading-6 text-slate-700">模型服务方数据处理政策和潜在费用由该服务提供方决定；本实例不接收或中转模型请求。</p><el-checkbox v-model="polishAllowIdentityInfo" class="mt-4" @change="updateFullResumePolishPreview">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox><div class="mt-4 grid gap-3 sm:grid-cols-2" data-testid="polish-rules"><div><label class="mb-1 block text-sm font-medium" for="polish-category">岗位类别</label><el-select id="polish-category" v-model="polishCategory" class="w-full" aria-label="岗位类别" data-testid="polish-category"><el-option v-for="category in JOB_CATEGORIES" :key="category" :label="category" :value="category" /></el-select><p class="mt-1 text-xs text-slate-500">默认取版本默认类别（当前：{{ versionDefaultCategory }}）；本次选择只作用于该任务，不改版本默认值。</p></div><div><label class="mb-1 block text-sm font-medium" for="polish-strength">优化强度</label><el-select id="polish-strength" v-model="polishStrength" class="w-full" aria-label="优化强度" data-testid="polish-strength"><el-option v-for="item in OPTIMIZATION_STRENGTHS" :key="item" :label="item" :value="item" /></el-select><p class="mt-1 text-xs text-slate-500">{{ strengthHint(polishStrength) }}；默认中度。</p></div></div><p class="mt-2 text-xs text-slate-500" data-testid="polish-role-rule-scope-note">{{ ROLE_RULE_SCOPE_NOTE }}</p><p class="mt-3 text-sm text-slate-600">实际发送文本预览：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishPreview.final_text }}</pre></template><template v-else-if="polishTask && polishRetryPreview"><p class="text-sm font-medium text-slate-700">重试将创建新任务，原任务状态保留不变。</p><p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p><pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(polishTask.input_snapshot) }}</pre><p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p><p class="mt-1 text-sm text-slate-700">{{ selectedModelConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedModelConfig?.model_name || '未知' }}，配置版本 {{ selectedModelConfig?.config_revision ?? '未知' }}）</p><p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文润色”。</p></template><template v-else-if="polishTask"><p role="status" class="text-sm text-slate-700">任务状态：{{ polishTask.status }}</p><pre v-if="polishTask.output" class="mt-3 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ polishTask.output }}</pre><p v-if="polishTask.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ polishTask.error_category }}</p></template><template v-else><p role="status" class="text-sm text-slate-600">正在生成最终发送文本预览…</p></template><template #footer><template v-if="!polishTask"><el-button @click="cancelFullResumePolish">取消</el-button><el-button v-if="polishPreview" type="primary" @click="confirmFullResumePolish">确认并发送</el-button></template><template v-else-if="polishRetryPreview"><el-button @click="cancelPolishRetryPreview">返回</el-button><el-button type="primary" @click="confirmPolishRetry">确认重试</el-button></template><template v-else><el-button v-if="polishTask.status === 'failed'" type="primary" @click="openPolishRetryPreview">重试</el-button><el-button @click="cancelFullResumePolish">关闭</el-button></template></template></el-dialog>
 
     <el-dialog v-model="confirmDialog" title="确认操作" width="min(480px, 92vw)" :close-on-click-modal="false">
       <template v-if="confirmDialog === 'delete-resume'">
-        <p class="leading-6 text-slate-700">确认永久删除当前简历及其关联的全部优化记录、诊断记录和生成任务吗？此操作不可撤销，应用内不提供恢复。</p>
+        <div v-if="deleteImpactLoading" class="py-4 text-center text-sm text-slate-500">正在读取删除影响…</div>
+        <template v-else-if="deleteImpactError">
+          <p role="alert" class="text-sm text-rose-600">{{ deleteImpactError }}</p>
+          <p class="mt-3 leading-6 text-slate-700">确认永久删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
+        </template>
+        <template v-else-if="deleteImpact">
+          <p class="leading-6 text-slate-700">确认永久删除版本“<strong>{{ deleteImpact.version.name }}</strong>”吗？以下关联数据将一并永久删除，应用内不提供恢复：</p>
+          <ul class="mt-3 list-disc space-y-1 pl-6 text-sm text-slate-700" aria-label="将一并删除的数据">
+            <li>优化记录：{{ deleteImpact.optimization_records }} 条</li>
+            <li>诊断记录：{{ deleteImpact.diagnosis_records }} 条</li>
+            <li>生成任务：{{ deleteImpact.tasks }} 个（含输入快照 {{ deleteImpact.input_snapshots }} 份）</li>
+            <li>其中运行中任务：{{ deleteImpact.running_tasks }} 个（将先取消并清除部分输出）</li>
+            <li>修改历史：{{ deleteImpact.edit_history ?? 0 }} 条</li>
+            <li>导入源文件：{{ deleteImpact.source_file ? '1 份（将一并删除）' : '无' }}</li>
+          </ul>
+          <p v-if="deleteImpact.is_last" role="alert" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            这是最后一份简历版本，普通删除不允许删空；如需清空全部数据请使用「清空全部数据」。
+          </p>
+        </template>
+        <p v-else class="leading-6 text-slate-700">确认永久删除当前简历版本及其关联数据吗？此操作不可撤销。</p>
       </template>
       <template v-else-if="confirmDialog === 'clear-all'">
-        <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除简历、全部优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>
+        <p class="leading-6 text-slate-700">确认清空全部本地数据吗？此操作将删除全部简历版本、优化和诊断记录、生成任务、模型配置和 API Key，且不可撤销。已发送到模型服务的内容无法由本地清除撤回。应用外的导出文件和备份不受影响。</p>
       </template>
       <template #footer>
         <el-button @click="confirmDialog = null">取消</el-button>
-        <el-button v-if="confirmDialog === 'delete-resume'" type="danger" @click="confirmDeleteResume">确认删除</el-button>
+        <el-button
+          v-if="confirmDialog === 'delete-resume'"
+          type="danger"
+          data-testid="confirm-delete-resume"
+          :disabled="deleteImpactLoading || Boolean(deleteImpact?.is_last) || Boolean(deleteImpactError)"
+          @click="confirmDeleteResume"
+        >
+          确认删除
+        </el-button>
         <el-button v-else type="danger" @click="confirmClearAll">确认清空</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="firstVersionOpen" title="先填写版本名称" width="min(440px, 92vw)" :close-on-click-modal="false">
+      <p class="mb-3 text-sm leading-6 text-slate-700">这是第一份简历版本。名称必填（可重复），解析并保存成功后才会创建并选中该版本。</p>
+      <label for="first-version-name" class="mb-1 block text-sm font-medium text-slate-700">版本名称</label>
+      <el-input
+        id="first-version-name"
+        v-model="firstVersionName"
+        placeholder="例如：我的简历"
+        aria-label="版本名称"
+        data-testid="first-version-name"
+        @keyup.enter="confirmFirstVersion"
+      />
+      <p v-if="firstVersionError" role="alert" class="mt-2 text-sm text-rose-600">{{ firstVersionError }}</p>
+      <template #footer>
+        <el-button data-testid="cancel-first-version" @click="firstVersionOpen = false">取消</el-button>
+        <el-button type="primary" data-testid="confirm-first-version" @click="confirmFirstVersion">确认并保存</el-button>
+      </template>
+    </el-dialog>
+
+    <ResumeHistoryDialog
+      v-model="historyOpen"
+      :restore-disabled="historyRestoreDisabled"
+      :restore-hint="historyRestoreHint"
+    />
+    <el-dialog
+      v-model="importDialogOpen"
+      title="导入 PDF/Word 简历"
+      width="min(520px, 92vw)"
+      :close-on-click-modal="false"
+      data-testid="import-dialog"
+    >
+      <p class="text-sm leading-6 text-slate-600">
+        已选择文件：<strong class="break-all">{{ importFileName }}</strong>。本地提取并解析成功后才会创建新简历版本（默认名取文件名，可修改，成功后自动选中）；失败或取消不会更改任何现有数据。
+      </p>
+      <label for="import-version-name" class="mb-1 mt-4 block text-sm font-medium text-slate-700">版本名称</label>
+      <el-input
+        id="import-version-name"
+        v-model="importVersionName"
+        placeholder="例如：前端投递版"
+        aria-label="版本名称"
+        data-testid="import-version-name"
+        @keyup.enter="confirmPdfDocxImport"
+      />
+      <el-checkbox v-model="importKeepSource" class="mt-4" data-testid="import-keep-source">
+        保留源文件（默认不保存；保留后可查看、下载或单独删除，删除版本时一并删除）
+      </el-checkbox>
+      <p v-if="importError" role="alert" class="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800" data-testid="import-error">
+        {{ importError }}
+      </p>
+      <template #footer>
+        <el-button data-testid="import-cancel" @click="cancelPdfDocxImport">取消</el-button>
+        <el-button type="primary" data-testid="import-confirm" :loading="importBusy" @click="confirmPdfDocxImport">开始导入</el-button>
       </template>
     </el-dialog>
   </main>

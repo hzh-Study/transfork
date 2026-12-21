@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { expect, test } from '@playwright/test'
+import { handleFirstVersionDialog } from './helpers'
 
 type CapturedRequest = {
   authorization: string | undefined
@@ -64,10 +65,10 @@ modelServiceTest('全文润色预览并发送当前简历，默认过滤身份�
     '补充说明：开源贡献经历',
   ].join('\n')
 
-  // 前序用例可能留下当前简历；本旅程从干净状态开始
+  // 前序用例可能留下当前简历；本旅程从干净状态开始（V1 清空全部数据含简历版本）
   await page.goto('/')
   await page.evaluate(async () => {
-    try { await fetch('/api/resume/current', { method: 'DELETE' }) } catch { /* 无后端时由真实后端用例的 skip 守卫处理 */ }
+    try { await fetch('/api/clear-all', { method: 'DELETE' }) } catch { /* 无后端时由真实后端用例的 skip 守卫处理 */ }
   })
 
   await page.goto('/settings/models')
@@ -86,6 +87,7 @@ modelServiceTest('全文润色预览并发送当前简历，默认过滤身份�
   await page.goto('/')
   await page.getByLabel('原始简历文本').fill(rawResume)
   await page.getByRole('button', { name: '保存并解析' }).click()
+  await handleFirstVersionDialog(page, '全文润色测试简历')
   await expect(page.getByRole('button', { name: '全文润色' })).toBeVisible()
   await page.getByRole('button', { name: '全文润色' }).click()
 

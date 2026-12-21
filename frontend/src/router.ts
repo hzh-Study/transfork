@@ -3,12 +3,18 @@ import ResumeIntakeView from './views/ResumeIntakeView.vue'
 import ModelConfigsView from './views/ModelConfigsView.vue'
 import DiagnosisView from './views/DiagnosisView.vue'
 import ResultsView from './views/ResultsView.vue'
+import MatchingView from './views/MatchingView.vue'
+import AtsCheckView from './views/AtsCheckView.vue'
+import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
 
 export default createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'resume-intake', component: ResumeIntakeView },
     { path: '/diagnosis', name: 'diagnosis', component: DiagnosisView },
+    { path: '/matching', name: 'matching', component: MatchingView },
+    { path: '/targeted-optimization', name: 'targeted-optimization', component: TargetedOptimizationView },
+    { path: '/ats', name: 'ats-check', component: AtsCheckView },
     { path: '/settings/models', name: 'model-configs', component: ModelConfigsView },
     { path: '/results', name: 'results', component: ResultsView },
   ],

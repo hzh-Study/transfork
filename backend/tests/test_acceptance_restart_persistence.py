@@ -170,15 +170,19 @@ async def _run_restart_check(log_path) -> None:
         await _wait_healthy()
 
         async with httpx.AsyncClient(timeout=10.0) as http:
-            # 清空历史数据，保证从干净状态开始
+            # 清空历史数据，保证从干净状态开始。
+            # V1 普通删除不允许删除最后一份简历版本，清理改走「清空全部数据」
             resp = await http.get(f"{BASE_URL}/api/resume/current")
             assert resp.status_code == 200, resp.text
             if resp.json()["resume"] is not None:
-                resp = await http.delete(f"{BASE_URL}/api/resume/current")
+                resp = await http.delete(f"{BASE_URL}/api/clear-all")
                 assert resp.status_code == 200, resp.text
 
             # 创建简历并读取快照
-            resp = await http.put(f"{BASE_URL}/api/resume/current", json={"raw_text": RAW_RESUME})
+            resp = await http.put(
+                f"{BASE_URL}/api/resume/current",
+                json={"raw_text": RAW_RESUME, "version_name": "重启验收简历"},
+            )
             assert resp.status_code == 200, resp.text
             before = resp.json()["resume"]
             assert before["parseStatus"] == "parsed"

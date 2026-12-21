@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { acquireLock, releaseLock } from './e2e-lock.mjs'
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const BACKEND_PORT = 8002
@@ -69,6 +70,12 @@ function encryptionKey() {
 }
 
 async function main() {
+  // 0) E2E 互斥锁（docs/e2e.md）：多 agent/多终端并行时串行化，活锁等待、陈旧接管
+  if (!(await acquireLock('isolated-e2e', { waitSec: Number(process.env.E2E_LOCK_WAIT_SEC || 900) }))) {
+    process.exit(1)
+  }
+  process.on('exit', () => releaseLock())
+
   // 1) 停掉占用5173的 vite：其代理可能指向开发库（8000），复用会破坏隔离
   const vitePid = portPid(VITE_PORT)
   if (vitePid) {
@@ -83,7 +90,10 @@ async function main() {
   const logFd = openSync(logPath, 'w')
   const backend = spawn(
     pythonExe(),
-    ['-m', 'uvicorn', 'app.main:app', '--app-dir', 'backend', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
+    ['-m', 'uvicorn', 'app.main:app', '--app-dir', 'backend', '--host', '127.0.0.1', '--port', String(BACKEND_PORT),
+      // 主仓实证：默认5s空闲即关连接，客户端(Vite/node>=19 keep-alive)复用已关
+      // socket 在 Windows 上静默丢请求；75s 使测试流内复用始终有效
+      '--timeout-keep-alive', '75'],
     {
       cwd: ROOT,
       env: {

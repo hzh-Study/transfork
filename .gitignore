@@ -1,4 +1,5 @@
 node_modules/
+frontend/.vite-cache/
 dist/
 coverage/
 test-results/
@@ -10,4 +11,5 @@ __pycache__/
 .env
 !.env.example
 isolated-e2e-backend.log
+.e2e.lock
 .tools/
