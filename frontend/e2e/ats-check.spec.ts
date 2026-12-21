@@ -10,8 +10,10 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 const MOCK_SKIP = 'mock-api 不模拟 ATS 检测旅程，需要真实后端'
 
 // 宿主停顿（Defender/目录扫描，stall-retry round-6 实测可达12-13s）与 vite
-// 冷变换会让默认30s预算在导航/点击等待上耗尽；给旅程有界余量，断言语义不变。
-test.describe.configure({ timeout: 90000 })
+// 冷变换会让默认30s预算在导航/点击/检测响应等待上耗尽；全量套件负载下停顿
+// 与慢响应（round-6 实测13s级仍会到达）叠加可超过60s。给旅程有界余量，
+// 断言语义不变。
+test.describe.configure({ timeout: 120000 })
 
 const RAW_MESSY = [
   '## 个人信息',
@@ -107,18 +109,36 @@ function sectionEntries(resume: NonNullable<Awaited<ReturnType<typeof currentRes
   return resume.sections.find((s) => s.type === type)?.entries ?? []
 }
 
+async function openAtsPage(page: Page): Promise<void> {
+  // 就绪锚点 = 检测按钮出现（真实前置）：其所在区块 v-if="!store.loading"，
+  // 按钮出现即 store.load(GET /resume/current) 已完成——来源单选与检测按钮
+  // 的可用性都以它为根。仅锚 h1 会在 store.load 仍挂起时误判就绪（按钮所在
+  // 区块未渲染，toBeEnabled 报 element-not-found）。
+  // commit 导航后模块变换/首 GET 在套件负载或宿主停顿下可能停滞：锚点超时
+  // 则整页重导航（新文档、新请求），最多3次。
+  let lastError: unknown
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await page.goto('/ats', { waitUntil: 'commit' })
+      await expect(page.getByTestId('start-ats-check')).toBeVisible({ timeout: 30000 })
+      return
+    } catch (cause) {
+      lastError = cause
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
+}
+
 async function runDetection(page: Page) {
-  // commit 即返回：/ats 首次访问要过一遍视图模块变换，load 事件在套件负载或
-  // 宿主停顿下可能拖过导航超时（复现报告 :105）；就绪改由元素等待锚定。
-  await page.goto('/ats', { waitUntil: 'commit' })
-  await expect(page.getByRole('heading', { name: 'ATS 检测', level: 1 })).toBeVisible({ timeout: 30000 })
+  await openAtsPage(page)
   const button = page.getByTestId('start-ats-check')
-  // 视图挂载时的 GET /resume/current 未返回前按钮禁用；等待其启用。
-  // 不做整页重载兜底——重载会与停顿窗口下的导航竞态（ERR_ABORTED / frame
-  // detached，复现报告 :112），拉取最终会完成（后端 GET 已在播种时校验过）。
+  // store.load 已完成（锚点保证），等待 canDetect 条件（已保存+已解析+无草稿）
   await expect(button).toBeEnabled({ timeout: 30000 })
   await button.click({ timeout: 30000 })
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 30000 })
+  // 检测 POST 走 vite 代理：套件负载下慢响应可达30s+（叠加宿主停顿），
+  // round-6 证据表明仍会到达——等足60s 而不是重发（检测 POST 非幂等，
+  // 重发会重复建记录，与「每次主动检测一条记录」冲突）。
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 60000 })
 }
 
 test('检测旅程：来源显示、四维评分、部分覆盖与版式维度无法检测', async ({ page, request }) => {
