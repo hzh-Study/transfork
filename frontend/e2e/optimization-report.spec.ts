@@ -182,9 +182,14 @@ test('选择全文优化记录并附带诊断导出报告：请求只带所选�
 
   await sourceSelect.selectOption(FULL_RECORD.id)
   const diagnosisSelect = page.getByTestId('report-diagnosis-select')
-  // <option> 永不参与可见性判定（Playwright 视为 hidden），改断言存在性
-  await expect(diagnosisSelect.locator('option', { hasText: '不附带诊断' })).toHaveCount(1)
+  // 原生 option 在关闭的 <select> 内不满足 Playwright 可见性语义（恒 hidden），
+  // 改断言：「不附带诊断」选项存在、且是默认选中值；随后 selectOption 选中诊断
+  // 即验证同一用户可见行为——该选择存在且可被选择
+  await expect(diagnosisSelect).toHaveValue('')
+  const diagnosisOptions = await diagnosisSelect.locator('option').allTextContents()
+  expect(diagnosisOptions.join(' ')).toContain('不附带诊断')
   await diagnosisSelect.selectOption(DIAGNOSIS_RECORD.id)
+  await expect(diagnosisSelect).toHaveValue(DIAGNOSIS_RECORD.id)
 
   const { name, body } = await readDownload(page, () => page.getByTestId('export-report').click())
 
