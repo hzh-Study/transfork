@@ -1,10 +1,11 @@
 import { expect, test } from '@playwright/test'
+import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 
 // 主仓插桩实测（final-final）：冷 vite 导航可 >60s、确认步骤停滞 ~35s、
-// 影响预览往返 15.3s——聚合墙 120s 吸收宿主扫描/冷优化；每个断言仍带
-// 30s 上限（≈2×实测最坏），真实挂起依旧有界。
-test.describe.configure({ timeout: 120000 })
+// 影响预览往返 15.3s——聚合墙与网络跟随断言统一引用 helpers.ts 预算族
+// （墙 ≥ 各断言预算之和），真实挂起依旧有界。
+test.describe.configure({ timeout: FILE_WALL_TIMEOUT })
 
 test('用户可删除单条优化记录，删除后对应任务标记结果已删除', async ({ page }) => {
   await page.goto('/results')
@@ -80,7 +81,7 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
   // 删除成功提示在 DELETE 响应返回后才渲染。主仓插桩实测：5次重发后孤本
   // 响应到达于 ~25-35s（30s 预算下 C1/Q1/W1 全红、M1 快照显示 toast 恰在
   // 超时后出现）——等待45s（≥1.3×实测最坏到达），断言内容不变
-  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible({ timeout: 45000 })
+  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   const afterDelete = await page.evaluate(async () => {
     const versions = await (await fetch('/api/resume-versions')).json() as { versions: Array<{ name: string }> }
@@ -112,7 +113,7 @@ test('用户可清空全部本地数据，确认后简历、记录、任务和�
   await confirmDialog.getByRole('button', { name: '确认清空' }).click()
   // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；主仓实测5次重发后
   // 响应 ~25-35s 才到达（30s 预算红）——等待45s（≥1.3×实测最坏），断言不变
-  await expect(page.getByText('全部本地数据已清空')).toBeVisible({ timeout: 45000 })
+  await expect(page.getByText('全部本地数据已清空')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   const afterClear = await page.evaluate(async () => {
     const [resume, configs, results] = await Promise.all([

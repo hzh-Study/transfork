@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 // V1 工单 11：ATS 文本检测的用户旅程（真实 FastAPI/MySQL；纯本地检测，无需模型服务）。
 // mock-api 不模拟 ATS 检测与整改语义，按约定显式 skip，不静默降低断言。
@@ -9,12 +10,9 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 
 const MOCK_SKIP = 'mock-api 不模拟 ATS 检测旅程，需要真实后端'
 
-// 宿主停顿（Defender/目录扫描，stall-retry round-6 实测可达12-13s）与 vite
-// 冷变换会让默认30s预算在导航/点击/检测响应等待上耗尽；全量套件负载下停顿
-// 与慢响应（round-6 实测13s级仍会到达）叠加可超过60s，ticket-01 主仓实测
-// 浏览器→vite→backend 往返在扫描窗可达25-35s（整改旅程到达 L190 前已耗
-// 96s）。文件墙取各断言45-60s 预算之和的上界，断言语义不变。
-test.describe.configure({ timeout: 300000 })
+// 宿主停顿（Defender/目录扫描）与 vite 冷变换会让默认预算在导航/点击/检测响应
+// 等待上耗尽；文件墙取各断言预算之和的上界（见 helpers.ts 常量注释），断言语义不变。
+test.describe.configure({ timeout: FILE_WALL_TIMEOUT })
 
 const RAW_MESSY = [
   '## 个人信息',
@@ -189,8 +187,8 @@ test('文本整改确认：逐条接受写入当前版本并生成一条修改�
   await contactItem.getByRole('button', { name: '接受' }).click()
   // 点击后的写入往返在宿主扫描窗可达25-35s（ticket-01 主仓实测），状态断言
   // 按套件既定45s预算等待（91c9018 同款），断言内容不变
-  await expect(page.getByTestId('ats-status')).toContainText('生成一条修改历史', { timeout: 45000 })
-  await expect(contactItem).toContainText('已接受', { timeout: 45000 })
+  await expect(page.getByTestId('ats-status')).toContainText('生成一条修改历史', { timeout: NETWORK_ASSERT_TIMEOUT })
+  await expect(contactItem).toContainText('已接受', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 编辑时间格式整改并写入
   const educationItem = page.getByTestId('ats-remediation-rm-education-entry-0')
@@ -199,13 +197,13 @@ test('文本整改确认：逐条接受写入当前版本并生成一条修改�
     .getByTestId('ats-remediation-rm-education-entry-0-edit-text')
     .fill('星河大学｜2018.09-2022.06（已核对）')
   await educationItem.getByRole('button', { name: '确认写入' }).click()
-  await expect(page.getByTestId('ats-status')).toContainText('生成一条修改历史', { timeout: 45000 })
+  await expect(page.getByTestId('ats-status')).toContainText('生成一条修改历史', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 拒绝只翻状态，不改简历
   const skillsItem = page.getByTestId('ats-remediation-rm-skills-entry-0')
   const resumeBeforeReject = await currentResume(page)
   await skillsItem.getByRole('button', { name: '拒绝' }).click()
-  await expect(page.getByTestId('ats-status')).toContainText('未修改简历', { timeout: 45000 })
+  await expect(page.getByTestId('ats-status')).toContainText('未修改简历', { timeout: NETWORK_ASSERT_TIMEOUT })
   const resumeAfterReject = await currentResume(page)
   expect(resumeAfterReject.resume!.structureRevision).toBe(resumeBeforeReject.resume!.structureRevision)
 

@@ -34,7 +34,10 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 
 - `npm run build` — typecheck + Vite production build
 - `npm run lint` — ESLint on `frontend/src`
-- `npm run test:e2e` — Playwright browser tests (needs FastAPI + MySQL)
-- `npm run test:e2e:mock` — Playwright + Mock API (no Python/Docker)
+- `npm run test:e2e:isolated` — 真后端 Playwright（隔离库+端口清理；本地日常用这条）
+- `npm run test:e2e:mock` — Playwright + Mock API（无 Python/Docker）
+- 裸 `npm run test:e2e` 会清空本地开发库——本地只用上面两条
 - `pytest -q` — backend API/acceptance tests (needs MySQL; see `backend/tests/`)
-- `ruff check backend/` — Python lint (requires Python 3.x installed)
+- `ruff check backend/` + `ruff format --check backend/` — Python lint/format（与 CI/pre-push 同门禁）
+- `python scripts/check-glossary-avoid.py` — GLOSSARY Avoid 词条检查（pre-push/CI 强制）
+- E2E 运维（互斥锁、断言预算族、端口/库约定）→ `docs/e2e.md`

@@ -1,0 +1,46 @@
+# E2E 运维
+
+跑或改 Playwright 套件前读本文件。CI（Linux、干净容器）与本机（Windows、宿主扫描窗）环境差异见文末。
+
+## 跑哪条命令
+
+- **真后端全套**：`npm run test:e2e:isolated` — 起独立后端(8002)+独立库(`offresume_e2e`)，并清理 5173。
+- **mock 全套**：`npm run test:e2e:mock` — 起 mock-api(18080)，workers 默认 1（与 CI 对齐；mock-api 是单进程有状态内存后端）。
+- **裸 `npm run test:e2e` 对本地是禁区**：直打开发库，其中的 clear-all 用例会清空本地开发数据。CI 的裸跑是受控容器特例，本地不用。
+- 单 spec：`npm run test:e2e:isolated -- frontend/e2e/<file>.spec.ts`（mock 同理）。
+
+## 互斥锁（runner 自动执行）
+
+两个 runner 起跑时都会自动 `acquire`（默认等 900s，`E2E_LOCK_WAIT_SEC` 可调），结束时释放——多 agent/多终端并行时自动串行化，无需手工纪律。
+
+- 手动跑 Playwright 前：`node scripts/e2e-lock.mjs acquire <标签>`（进程常驻持有，另一终端 `release`，Ctrl+C 退出）
+- 查看状态：`node scripts/e2e-lock.mjs status`（锁持有者+年龄+三端口占用者 cmdline+孤儿 mock 标记）
+- 应急清除他人残留锁：`node scripts/e2e-lock.mjs release --force`
+- 判定：pid 已死或年龄 >15min 视为陈旧，任何后续 acquire 自动接管
+
+## 断言预算族（`frontend/e2e/helpers.ts`）
+
+- `NETWORK_ASSERT_TIMEOUT = 45_000`：点击/提交等**跟随网络**的动作之后的状态断言一律引用它。依据：主仓实测浏览器→vite→后端往返在宿主扫描窗可达 25–35s，默认 5s 必然误报。
+- `FILE_WALL_TIMEOUT = 300_000`：单文件 `describe` 聚合墙，须 ≥ 文件内各断言预算之和。
+- 新 spec 不自造预算字面量；确需第三档（如等待自有请求完成的 60s）在 spec 内注释实测依据。
+
+## 私有 e2e 库
+
+共享 `offresume_e2e` 会被前序 spec 的 clear-all/并发互踩。定向复跑用私库：
+
+```sh
+# 例（portable mysql.exe 建库后）
+E2E_DATABASE_URL=...offresume_v1_0N_e2e npm run test:e2e:isolated -- frontend/e2e/<file>.spec.ts
+```
+
+## Worktree（子代理/分支开发）
+
+- worktree 没有 `node_modules`/`.venv`：用 **PowerShell** `New-Item -ItemType Junction` 建到主仓（Git Bash 里 `cmd //c mklink` 会建出 `C:\C:\...` 坏链 → vite `cacheDir` ENOENT → 页面白屏全超时；坏链症状即此，重建即可）。
+- vite `cacheDir` 已是树内本地（`frontend/.vite-cache/`，已 gitignore），跨树不共享。
+
+## 已知宿主问题与假绿两型
+
+- **宿主扫描窗**（疑 Defender 实时扫描整合仓）：请求 25–35s 才到。根治建议（需管理员）：给 Defender 加排除——仓库树、`node_modules`、`frontend/.vite-cache`、Playwright profile。预算族只是缓冲，不是根治。
+- **假绿 A**：18080 上死 mock → 守卫全 skip 且 exit 0。runner 已预清端口；跑完仍应核对 mock health 与实跑用例数。
+- **假绿 B**：5173 上他树/历史 vite（代理指向已死端口）被 `reuseExistingServer` 复用。runner 已预杀 5173；手动跑前先 `e2e-lock.mjs status`。
+- Windows 下 `kill(-pid)` 进程组杀不掉 mock → 每轮留孤儿；runner 已按 pid 杀 + 预清双保险。

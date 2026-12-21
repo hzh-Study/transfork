@@ -4,7 +4,7 @@
 
 ## 导航指针
 
-- **术语** → `GLOSSARY.md`：命名与用户可见文案使用表内术语；表中 `_Avoid_` 条目（如指代当前简历内容时的「原文」）是评审打回项。
+- **术语** → `GLOSSARY.md`：命名与用户可见文案使用表内术语；表中 `_Avoid_` 条目（如指代当前简历内容时的「原文」）是评审打回项。无条件词条由 `scripts/check-glossary-avoid.py` 在 pre-push/CI 机械强制（作用域：`.py` 字符串字面量与 `.vue` 模板）；带条件词条与「是否用户可见」的边界留给本文件的评审判断。
 - **架构** → `docs/adr/0001`（单可信使用者实例）、`docs/adr/0002`（版本化解析状态）：违反 ADR 的实现直接打回。
 - **产品边界** → `docs/product/requirements.md` 与 `.scratch/<feature>/spec.md` 的 Out of Scope：范围外功能先开票再实现。
 - **流程** → `docs/agents/issue-tracker.md`、`docs/agents/triage-labels.md`、`docs/agents/domain.md`。
@@ -16,3 +16,4 @@
 3. **后端单文件**：路由与模型放 `backend/app/main.py`（CLAUDE.md 约定）；拆分模块前先改 CLAUDE.md 与本条。
 4. **重复三处即抽**：同一校验链、快照构造或文案渲染出现第三处拷贝时，抽共享函数/组件（retry 端点、简历过期四条件、`retrySnapshotText` 皆此规则产物）。
 5. **改动走分支 + PR，checks 全绿才合**：main 已启用分支保护（4项 required checks + enforce_admins），**直接 push 会被 GH006 拒绝**——一切改动（含小修）推到 feature 分支、开 PR，用 `gh pr merge <n> --squash --auto` 等 CI 绿后自动合入；pre-push 钩子仍是推送前的第一道本地检查。
+6. **e2e 断言预算族**：点击/提交等跟随网络的动作之后的状态断言引用 `frontend/e2e/helpers.ts` 的 `NETWORK_ASSERT_TIMEOUT`，单文件 `describe` 墙引用 `FILE_WALL_TIMEOUT`（≥ 各断言预算之和）。新 spec 里出现网络动作后默认 5s 断言、或自造墙值/预算字面量 = 评审打回；机理与实测数据见 `docs/e2e.md`。

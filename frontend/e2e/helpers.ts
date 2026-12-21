@@ -1,5 +1,18 @@
 import type { Page } from '@playwright/test'
 
+/**
+ * 断言预算族（docs/e2e.md）：点击/提交等「跟随网络」的动作之后的状态断言统一用
+ * NETWORK_ASSERT_TIMEOUT——本机主仓实测浏览器→vite→后端往返在宿主扫描窗可达
+ * 25-35s，默认 5s 必然误报；45s ≈ 1.3× 实测最坏。
+ */
+export const NETWORK_ASSERT_TIMEOUT = 45_000
+
+/**
+ * 单文件 describe 聚合墙：须 ≥ 文件内各断言预算之和（慢宿主下多段 45s 串联）。
+ * 新 spec 直接引用本常量，不再自造墙值。
+ */
+export const FILE_WALL_TIMEOUT = 300_000
+
 /** V1 空状态首次保存会先要求填写版本名称；版本已存在时无此对话框，直接保存。 */
 export async function handleFirstVersionDialog(page: Page, versionName: string) {
   const count = await page
