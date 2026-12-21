@@ -148,9 +148,9 @@ test('保留源文件默认来源：导入保留后默认检测并显示来源�
   await page.getByTestId('start-ats-check').click()
   await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
 
-  // 记录显示来源类型与名称
+  // 记录显示来源类型与名称（与本用例 145/152 及产品 label 的「：」格式一致）
   await expect(page.getByTestId('ats-record-source')).toContainText('保留源文件：layout_table.docx')
-  await expect(page.getByTestId('ats-record-source-label')).toContainText('保留源文件（layout_table.docx）')
+  await expect(page.getByTestId('ats-record-source-label')).toContainText('保留源文件：layout_table.docx')
 
   // 版式发现：表格可检测且有风险 + 依据
   const tables = page.getByTestId('ats-item-special_elements-tables')
