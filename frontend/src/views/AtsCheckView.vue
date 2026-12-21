@@ -363,7 +363,7 @@ async function exportPdf(record: AtsRecord) {
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="min-w-0">
                 <p class="text-sm font-semibold text-slate-900">{{ remediation.location }} · {{ remediation.title }}</p>
-                <p class="mt-1 text-sm text-slate-600"><span class="text-slate-400">原文：</span>{{ remediation.original_text }}</p>
+                <p class="mt-1 text-sm text-slate-600"><span class="text-slate-400">原始文本：</span>{{ remediation.original_text }}</p>
                 <p class="mt-1 text-sm text-slate-700"><span class="text-slate-400">建议：</span>{{ remediation.proposed_text }}</p>
                 <p v-if="remediation.conflict?.blocked" class="mt-2 text-xs text-rose-700" data-testid="ats-remediation-conflict">
                   {{ remediation.conflict.reason }}
