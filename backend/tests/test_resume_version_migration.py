@@ -176,6 +176,11 @@ async def test_migration_failure_rolls_back_and_retries_next_start():
         async with app.router.lifespan_context(app):
             pass  # pragma: no cover - 启动必须失败
 
+    # 启动失败不会执行 lifespan 关闭路径 → engine 池残留本测试 loop 的连接；
+    # 不在此处 dispose，下一测试（新 loop）从池里取到旧 loop 连接会报
+    # “Future attached to a different loop”（CI 时序下必现）。同 loop 内 dispose 是安全的。
+    await engine.dispose()
+
     # 回滚后：旧数据原样可用，且没有产生半套版本
     async with engine.begin() as conn:
         old_resume = (await conn.exec_driver_sql("SELECT id, raw_text FROM current_resume")).fetchall()
