@@ -9,6 +9,10 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 
 const MOCK_SKIP = 'mock-api 不模拟 ATS 检测旅程，需要真实后端'
 
+// 宿主停顿（Defender/目录扫描，stall-retry round-6 实测可达12-13s）与 vite
+// 冷变换会让默认30s预算在导航/点击等待上耗尽；给旅程有界余量，断言语义不变。
+test.describe.configure({ timeout: 90000 })
+
 const RAW_MESSY = [
   '## 个人信息',
   '',
@@ -63,9 +67,11 @@ async function resetToVersion(request: APIRequestContext, page: Page, name: stri
       if (!body.resume || body.resume.parseStatus !== 'parsed') {
         throw new Error(`播种后简历不可用: parseStatus=${body.resume?.parseStatus ?? 'null'}`)
       }
-      await page.goto('/')
+      // commit 即返回：load 事件在宿主停顿/vite 变换期间可能拖过导航超时；
+      // 页面就绪由后续「全文诊断」元素等待保证
+      await page.goto('/', { waitUntil: 'commit' })
       // 解析成功信号：首页出现「全文诊断」入口（仅在已保存且解析成功时渲染）
-      await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible({ timeout: 10000 })
+      await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible({ timeout: 30000 })
       return
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause)
@@ -102,18 +108,17 @@ function sectionEntries(resume: NonNullable<Awaited<ReturnType<typeof currentRes
 }
 
 async function runDetection(page: Page) {
-  await page.goto('/ats')
+  // commit 即返回：/ats 首次访问要过一遍视图模块变换，load 事件在套件负载或
+  // 宿主停顿下可能拖过导航超时（复现报告 :105）；就绪改由元素等待锚定。
+  await page.goto('/ats', { waitUntil: 'commit' })
+  await expect(page.getByRole('heading', { name: 'ATS 检测', level: 1 })).toBeVisible({ timeout: 30000 })
   const button = page.getByTestId('start-ats-check')
-  // 视图挂载时的 GET /resume/current 若遇并发干扰返回500，store.resume 为空会让
-  // 按钮一直禁用；等待启用，未启用则整页重载一次（重新拉起即可恢复）。
-  try {
-    await expect(button).toBeEnabled({ timeout: 5000 })
-  } catch {
-    await page.reload()
-    await expect(button).toBeEnabled({ timeout: 15000 })
-  }
-  await button.click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  // 视图挂载时的 GET /resume/current 未返回前按钮禁用；等待其启用。
+  // 不做整页重载兜底——重载会与停顿窗口下的导航竞态（ERR_ABORTED / frame
+  // detached，复现报告 :112），拉取最终会完成（后端 GET 已在播种时校验过）。
+  await expect(button).toBeEnabled({ timeout: 30000 })
+  await button.click({ timeout: 30000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 30000 })
 }
 
 test('检测旅程：来源显示、四维评分、部分覆盖与版式维度无法检测', async ({ page, request }) => {
