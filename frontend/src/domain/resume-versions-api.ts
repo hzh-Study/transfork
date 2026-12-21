@@ -94,7 +94,12 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 export async function listResumeVersions(): Promise<ResumeVersionList> {
-  return withStallRetry(() => fetch(`${apiBase}/resume-versions`).then((r) => json<ResumeVersionList>(r)))
+  // 主仓实测停滞 ~15.3s：单次赛跑 4s 会把慢但会完成的响应误判重发；
+  // 6s×2 只救静默丢失，慢响应由最终 await 与调用方超时兜底
+  return withStallRetry(() => fetch(`${apiBase}/resume-versions`).then((r) => json<ResumeVersionList>(r)), {
+    attempts: 5,
+    stallMs: 6000,
+  })
 }
 
 export async function createResumeVersion(payload: {
@@ -149,8 +154,9 @@ export async function duplicateResumeVersion(versionId: number): Promise<ResumeV
 }
 
 export async function getResumeVersionDeletionImpact(versionId: number): Promise<ResumeVersionImpact> {
-  return withStallRetry(() =>
-    fetch(`${apiBase}/resume-versions/${versionId}/deletion-impact`).then((r) => json<ResumeVersionImpact>(r)),
+  return withStallRetry(
+    () => fetch(`${apiBase}/resume-versions/${versionId}/deletion-impact`).then((r) => json<ResumeVersionImpact>(r)),
+    { attempts: 5, stallMs: 6000 },
   )
 }
 

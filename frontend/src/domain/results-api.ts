@@ -27,15 +27,31 @@ export async function getCurrentResumeForExport(): Promise<CurrentResumeSource |
 export async function deleteOptimizationRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/optimization-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
 export async function deleteDiagnosisRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/diagnosis-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
 export async function deleteCurrentResume(): Promise<void> {
-  // 单次尝试、不重发：该 DELETE 非幂等——响应慢被 stall-retry 超时误判后
-  // 重发，第二次会命中「至少保留一份简历版本」409（首轮其实已删除成功），
-  // 走错误分支吞掉成功 toast（round-6 T4 快照实证）。慢响应由 toast 15s 兜底。
-  await read<{ deleted: boolean }>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' }))
+  // 主仓实测（final-final 插桩）：vite 事件循环可冻结 ~15s 或把请求静默丢在
+  // vite↔mock 之间（proxyReq 有、proxyRes 无）——单发会永远挂起。
+  // 重发恢复「丢失」请求；若首轮其实已成功、重发收到409「至少保留一份」，
+  // 说明正是我们刚删掉后的合法状态 → 视为成功（UI 仅在 is_last=false 时才
+  // 允许确认，真实误用409不可达）。stallMs 6s：低于实测最坏停滞15.3s 的
+  // 一半以上误判慢响应为丢失（round-6 T4 教训），只救真正的静默丢失。
+  const { withStallRetry } = await import('./stall-retry')
+  try {
+    await withStallRetry(
+      async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' })),
+      { attempts: 5, stallMs: 6000 } // 主仓 vite 冻结实测15.3~30s+：5次重发覆盖<30s的冻结窗，总窗≈24s<toast30s,
+    )
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    if (message.includes('至少保留一份简历版本')) return
+    throw cause
+  }
 }
 export async function clearAllLocalData(): Promise<void> {
-  // 单次尝试、不重发：重发时首请求可能仍在途——race 以第二次响应返回后，
-  // 首次的 clear-all 会晚到并擦掉测试随后新建的数据（final round 级联红实证：
-  // 下游多 spec 状态被清、版本404）。幂等≠可乱序；破坏性请求一律单发，
-  // 慢响应由 toast 15s 兜底。
-  await read<{ deleted: boolean }>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' }))
+  // 幂等：重复执行同为200；stallMs 6s 只在静默丢失时重发（主仓 :96 实证：
+  // proxyReq 有、mock 无记录、无 proxyRes）。慢但 <6s 的响应不重发，
+  // 避免晚到的重复 clear 擦掉测试随后新建的状态。
+  const { withStallRetry } = await import('./stall-retry')
+  await withStallRetry(
+    async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' })),
+    { attempts: 5, stallMs: 6000 } // 主仓 vite 冻结实测15.3~30s+：5次重发覆盖<30s的冻结窗，总窗≈24s<toast30s,
+  )
 }

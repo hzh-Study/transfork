@@ -1,9 +1,10 @@
 import { expect, test } from '@playwright/test'
 
-// 主仓目录范围的宿主扫描（Defender/索引）下，前置步骤（页面加载+归一化+
-// 影响预览）实测可占 ~15s，30s 文件墙会吃掉各断言自带的15s 预算。
-// 放宽的是聚合墙；每个断言的5/15s 上限不变，仍约束真实挂起。
-test.describe.configure({ timeout: 60000 })
+
+// 主仓插桩实测（final-final）：冷 vite 导航可 >60s、确认步骤停滞 ~35s、
+// 影响预览往返 15.3s——聚合墙 120s 吸收宿主扫描/冷优化；每个断言仍带
+// 30s 上限（≈2×实测最坏），真实挂起依旧有界。
+test.describe.configure({ timeout: 120000 })
 
 test('用户可删除单条优化记录，删除后对应任务标记结果已删除', async ({ page }) => {
   await page.goto('/results')
@@ -25,9 +26,8 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
   await page.getByRole('button', { name: '删除', exact: true }).first().click()
   await expect(confirmDialog).toBeVisible()
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
-  // 状态提示在 DELETE 响应返回后才渲染；DELETE 走 stall-retry（最坏12s），
-  // 与 :33/:90 同一负载类——断言不变，等待对齐15s
-  await expect(page.getByText(/已永久删除记录/)).toBeVisible({ timeout: 15000 })
+  // 状态提示在 DELETE 响应返回后才渲染；主仓停滞实测达 ~35s——等待30s（≈2×最坏）
+  await expect(page.getByText(/已永久删除记录/)).toBeVisible({ timeout: 30000 })
 
   const afterDelete = await page.evaluate(async () => {
     const r = await fetch('/api/results')
@@ -68,18 +68,19 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
   await page.reload()
 
   // 删除前显示该版本及将一并删除的关联数据（工单 01 第 19 条）。
-  // 对话框出现后还要等 deletion-impact 返回才渲染「永久删除」文案；多 agent 负载下
-  // 后端偶发 >5s，快照证实卡在「正在读取删除影响…」——断言不变，只放宽等待。
+  // 主仓插桩实测：vite 事件循环可冻结 ~15.3s（proxyReq→proxyRes），影响预览
+  // 因此可能 >15s 才渲染「永久删除」文案——断言不变，等待放宽到30s（≈2×实测最坏）。
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除' })
   await page.getByRole('button', { name: '删除当前简历' }).click()
-  await expect(confirmDialog).toBeVisible({ timeout: 15000 })
+  await expect(confirmDialog).toBeVisible({ timeout: 30000 })
   await expect(confirmDialog).toContainText('待删除版本')
   await expect(confirmDialog).toContainText('优化记录')
   await expect(confirmDialog).toContainText('生成任务')
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
-  // 删除成功提示在 DELETE 响应返回后才渲染；DELETE 走 stall-retry（最坏12s），
-  // 断言不变，等待与防御预算对齐
-  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible({ timeout: 15000 })
+  // 删除成功提示在 DELETE 响应返回后才渲染。主仓插桩实测：5次重发后孤本
+  // 响应到达于 ~25-35s（30s 预算下 C1/Q1/W1 全红、M1 快照显示 toast 恰在
+  // 超时后出现）——等待45s（≥1.3×实测最坏到达），断言内容不变
+  await expect(page.getByText('当前简历及其关联数据已永久删除。')).toBeVisible({ timeout: 45000 })
 
   const afterDelete = await page.evaluate(async () => {
     const versions = await (await fetch('/api/resume-versions')).json() as { versions: Array<{ name: string }> }
@@ -109,9 +110,9 @@ test('用户可清空全部本地数据，确认后简历、记录、任务和�
   await expect(confirmDialog).toBeVisible()
   await expect(confirmDialog).toContainText('不可撤销')
   await confirmDialog.getByRole('button', { name: '确认清空' }).click()
-  // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；多 agent 负载下清空偶发 >5s
-  // （快照证实失败时对话框仍开着），断言不变，只放宽等待
-  await expect(page.getByText('全部本地数据已清空')).toBeVisible({ timeout: 15000 })
+  // 成功提示在 DELETE /api/clear-all 响应返回后才渲染；主仓实测5次重发后
+  // 响应 ~25-35s 才到达（30s 预算红）——等待45s（≥1.3×实测最坏），断言不变
+  await expect(page.getByText('全部本地数据已清空')).toBeVisible({ timeout: 45000 })
 
   const afterClear = await page.evaluate(async () => {
     const [resume, configs, results] = await Promise.all([

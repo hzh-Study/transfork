@@ -83,7 +83,10 @@ async function main() {
   const logFd = openSync(logPath, 'w')
   const backend = spawn(
     pythonExe(),
-    ['-m', 'uvicorn', 'app.main:app', '--app-dir', 'backend', '--host', '127.0.0.1', '--port', String(BACKEND_PORT)],
+    ['-m', 'uvicorn', 'app.main:app', '--app-dir', 'backend', '--host', '127.0.0.1', '--port', String(BACKEND_PORT),
+      // 主仓实证：默认5s空闲即关连接，客户端(Vite/node>=19 keep-alive)复用已关
+      // socket 在 Windows 上静默丢请求；75s 使测试流内复用始终有效
+      '--timeout-keep-alive', '75'],
     {
       cwd: ROOT,
       env: {

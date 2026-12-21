@@ -106,7 +106,12 @@ function retryFailedTask(res, previous, { notFoundDetail, notFailedDetail, noCon
   }
 }
 
+// 主仓插桩实证（final-final）：请求带 proxyReq 却永不到达本进程（心跳全程正常）
+// —— Node>=19 客户端 keep-alive 复用本服务5s空闲即关的连接，Windows 上写入
+// 半开 socket 静默丢失。置 keepAliveTimeout=0 → 每响应 Connection: close，
+// 客户端不再池化复用，根治死连接复用。
 const server = http.createServer((req, res) => {
+  res.setHeader('Connection', 'close')
   const url = new URL(req.url, 'http://localhost')
   const path = url.pathname
   const method = req.method
@@ -719,6 +724,7 @@ const server = http.createServer((req, res) => {
   })
 })
 
+server.keepAliveTimeout = 0
 server.listen(18080, '127.0.0.1', () => {
   console.log('Mock API server running on http://127.0.0.1:18080')
 })
