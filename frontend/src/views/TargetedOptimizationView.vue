@@ -144,10 +144,9 @@ async function begin() {
 function cancel() {
   source?.close()
   open.value = false
-  // 成功产生记录后关闭对话框要保留页面结果区（对话框文案「已显示在页面上方」
-  // 即指向该区，且「确认 AI 建议」入口在其中）；仅未产生记录时才清空任务
-  if (!task.value?.record) task.value = null
   retryPreview.value = false
+  // 成功结果（含「确认 AI 建议」入口）保留在页面上；仅未产生记录时清空任务态
+  if (!task.value?.record) task.value = null
 }
 
 function beginWatchTargetedTask(created: TargetedTask) {

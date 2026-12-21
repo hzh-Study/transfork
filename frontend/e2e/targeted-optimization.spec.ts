@@ -182,13 +182,13 @@ targetedFixture('用户可预览并完成岗位定向优化，缺失关键词只
   await expect(preview).toContainText('保留的未识别片段')
   await expect(preview).not.toContainText('zhangsan@example.com')
   // 类别/强度可单次覆盖（默认版本类别与中度）
+  // Element Plus 将下拉面板传送到 body，选项按 page 级定位（role-rules-strength.spec 同款）
   await expect(preview.getByTestId('targeted-category')).toBeVisible()
   await expect(preview.getByTestId('targeted-strength')).toBeVisible()
   await preview.getByTestId('targeted-category').click()
-  // el-select 选项层 teleport 到 body，不能在对话框作用域内定位
-  await page.getByRole('option', { name: '前端开发' }).click()
+  await page.getByRole('option', { name: '前端开发', exact: true }).click()
   await preview.getByTestId('targeted-strength').click()
-  await page.getByRole('option', { name: '深度' }).click()
+  await page.getByRole('option', { name: '深度', exact: true }).click()
   await preview.getByRole('button', { name: '确认并发送' }).click()
 
   await expect(page.getByText('岗位定向优化记录已保存', { exact: true })).toBeVisible()
@@ -196,8 +196,10 @@ targetedFixture('用户可预览并完成岗位定向优化，缺失关键词只
   await expect(page.getByTestId('targeted-missing-keyword')).toHaveText(['页面开发'])
   await expect(page.getByText('仅作建议，需核实后经确认流程写入')).toBeVisible()
   await expect(page.getByText('只有接受或编辑后的内容才会写入当前简历版本')).toBeVisible()
-  // 成功对话框明确不提供一键套用（成功态文案为「不会被自动覆盖」）
-  await expect(page.getByRole('dialog', { name: '确认岗位定向优化' })).toContainText('不会被自动覆盖')
+  // 成功对话框明确不提供一键套用（产品文案：不自动覆盖 + 必须逐条确认后才写入）
+  const successDialog = page.getByRole('dialog', { name: '确认岗位定向优化' })
+  await expect(successDialog).toContainText('当前简历不会被自动覆盖')
+  await expect(successDialog).toContainText('逐条接受、编辑或拒绝后才会写入')
 
   // 断言可控服务实际收到的请求内容与范围
   expect(targetedService.requests).toHaveLength(1)
@@ -257,20 +259,25 @@ targetedFixture('定向优化建议经逐条确认后才写入并生成修改历
   await page.getByTestId('start-targeted-button').click()
   await page.getByRole('dialog', { name: '确认岗位定向优化' }).getByRole('button', { name: '确认并发送' }).click()
   await expect(page.getByText('岗位定向优化记录已保存', { exact: true })).toBeVisible()
+  // 成功结果区（含建议确认入口）在对话框打开期间即渲染
+  await expect(page.locator('section[aria-label="定向优化结果"]')).toBeVisible()
+  await expect(page.getByTestId('open-suggestion-review')).toBeVisible()
   const successDialog = page.getByRole('dialog', { name: '确认岗位定向优化' })
   await successDialog.getByRole('button', { name: '关闭' }).click()
   await expect(successDialog).toBeHidden()
+  // 关闭对话框后结果区与建议确认入口保留（不清空成功任务态）
+  await expect(page.getByTestId('open-suggestion-review')).toBeVisible()
 
   // 当前简历未被直接改写（写入前结构版本不变）
   const beforeText = await page.evaluate(() => fetch('/api/resume/current').then((r) => r.json()))
   expect(JSON.stringify(beforeText)).not.toContain('覆盖团队核心页面方向')
 
   // 打开建议确认面（04 流程），逐条接受
+  // 解析会把日期标题行与列表行拆成独立条目：变更发生在工作经历条目 2（entry_index 1）
   await page.getByTestId('open-suggestion-review').click()
-  const review = page.getByRole('dialog', { name: /确认 AI 优化建议|建议确认/ })
+  const review = page.getByTestId('suggestion-review-dialog')
   await expect(review).toBeVisible()
-  // 派生建议的条目索引取决于快照拆条（表头行独立成条时为1），按模块前缀定位
-  const item = page.locator('[data-testid^="suggestion-item-work_experience-"]').first()
+  const item = page.locator('[data-testid^="suggestion-item-work_experience-1-"]').first()
   await expect(item).toBeVisible()
   await item.getByRole('button', { name: '接受' }).click()
   await expect(review.getByText('已写入当前简历版本，并生成一条修改历史。')).toBeVisible()
