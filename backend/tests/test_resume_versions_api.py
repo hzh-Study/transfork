@@ -221,8 +221,7 @@ async def test_duplicate_inherits_content_but_not_records(client: AsyncClient, m
     """副本继承原文/结构/解析状态/元数据，名称加“副本”，自动选中；不继承记录与任务（第 18、19 条）。"""
     source_resume = await save_first_resume(client, RAW_A, "源版本")
     await client.put(
-        "/api/resume-versions/"
-        + str((await client.get("/api/resume-versions")).json()["selected_id"]),
+        "/api/resume-versions/" + str((await client.get("/api/resume-versions")).json()["selected_id"]),
         json={"job_category": "后端开发", "target_role": "后端", "company": "示例公司"},
     )
     config = await seed_config(client, mock_openai.base_url)
@@ -272,7 +271,9 @@ async def test_results_filtered_by_selected_version(client: AsyncClient, mock_op
     assert payload["resume_name"] == "乙版本"
 
     # 切回甲 → 记录出现并带版本名
-    first_id = next(v["id"] for v in (await client.get("/api/resume-versions")).json()["versions"] if v["name"] == "甲版本")
+    first_id = next(
+        v["id"] for v in (await client.get("/api/resume-versions")).json()["versions"] if v["name"] == "甲版本"
+    )
     await client.post(f"/api/resume-versions/{first_id}/select")
     payload = (await client.get("/api/results")).json()
     assert len(payload["records"]) == 1

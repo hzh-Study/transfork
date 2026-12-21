@@ -46,15 +46,11 @@ KIND_TITLES: dict[str, str] = {
 
 # 日期：年份限 1xxx/2xxx，月份限 01-12 且后随非数字（避免吞掉 "2018-2022" 年份区间
 # 与电话号中的数字段），规范形为 YYYY.MM（可带 .DD）
-_DATE_RE = re.compile(
-    r"([12]\d{3})([./\-年])(0?[1-9]|1[0-2])(?!\d)月?(?:[./\-](0?[1-9]|[12]\d|3[01])(?!\d)日?)?"
-)
+_DATE_RE = re.compile(r"([12]\d{3})([./\-年])(0?[1-9]|1[0-2])(?!\d)月?(?:[./\-](0?[1-9]|[12]\d|3[01])(?!\d)日?)?")
 # 手机号：11 位（或 +86 + 11 位），数字间仅允许单个空格/点/短横分隔
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s.-]*)?1[3-9]\d(?:[\s.-]?\d){8}(?!\d)")
 _MARKUP_RE = re.compile(r"\*\*|`[^`]*`|~~[^~]*~~|\[[^\]]*\]\([^)]*\)")
-_SYMBOL_RE = re.compile(
-    r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F→←↑↓★☆✦✧✨⚡❄♥❤♦♠♣]"
-)
+_SYMBOL_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F→←↑↓★☆✦✧✨⚡❄♥❤♦♠♣]")
 
 
 def _normalize_date_match(match: re.Match[str]) -> str:
@@ -147,9 +143,7 @@ def _location(section_type: str, entry_index: int | None) -> str:
     return f"〈{label}〉条目 {entry_index + 1}"
 
 
-def _scan_text_items(
-    entries: list[tuple[str, str]], unrecognized: list[str]
-) -> dict[str, list[str]]:
+def _scan_text_items(entries: list[tuple[str, str]], unrecognized: list[str]) -> dict[str, list[str]]:
     """扫描所有文本检查项，返回 item_key → 依据行（已按出现顺序去重）。"""
     evidence: dict[str, list[str]] = {
         "time_format": [],

@@ -232,9 +232,7 @@ async def wait_task_terminal(client, path: str, timeout: float = 20.0) -> dict:
     raise AssertionError(f"任务未在 {timeout}s 内进入终态: {path}")
 
 
-async def run_entry_task_and_capture_system(
-    client, resume: dict, config: dict, **overrides
-) -> str:
+async def run_entry_task_and_capture_system(client, resume: dict, config: dict, **overrides) -> str:
     """创建并运行单条优化任务，返回 mock 服务实际收到的 system 消息内容。"""
     created = await create_entry_task(client, resume, config, **overrides)
     resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")

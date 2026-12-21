@@ -379,8 +379,7 @@ async def test_batch_accept_writes_once_one_history(client, mock_openai, monkeyp
     assert len(pending["suggestions"]) == 2
 
     actions = [
-        {"record_id": record["id"], "suggestion_id": s["id"], "action": "accept"}
-        for s in pending["suggestions"]
+        {"record_id": record["id"], "suggestion_id": s["id"], "action": "accept"} for s in pending["suggestions"]
     ]
     resp = await apply_actions(client, actions)
     assert resp.status_code == 200, resp.text
@@ -409,8 +408,7 @@ async def test_batch_reject_flips_states_without_write(client, mock_openai, monk
     pending = await get_pending(client)
 
     actions = [
-        {"record_id": record["id"], "suggestion_id": s["id"], "action": "reject"}
-        for s in pending["suggestions"]
+        {"record_id": record["id"], "suggestion_id": s["id"], "action": "reject"} for s in pending["suggestions"]
     ]
     resp = await apply_actions(client, actions)
     assert resp.status_code == 200, resp.text
@@ -433,14 +431,10 @@ async def test_sequential_accepts_from_same_record(client, mock_openai, monkeypa
     pending = await get_pending(client)
     first, second = pending["suggestions"][0], pending["suggestions"][1]
 
-    resp = await apply_actions(
-        client, [{"record_id": record["id"], "suggestion_id": first["id"], "action": "accept"}]
-    )
+    resp = await apply_actions(client, [{"record_id": record["id"], "suggestion_id": first["id"], "action": "accept"}])
     assert resp.status_code == 200, resp.text
 
-    resp = await apply_actions(
-        client, [{"record_id": record["id"], "suggestion_id": second["id"], "action": "accept"}]
-    )
+    resp = await apply_actions(client, [{"record_id": record["id"], "suggestion_id": second["id"], "action": "accept"}])
     assert resp.status_code == 200, resp.text
 
     after = (await client.get("/api/resume/current")).json()["resume"]

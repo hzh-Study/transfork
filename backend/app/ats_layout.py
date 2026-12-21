@@ -311,8 +311,10 @@ def _analyze_pdf(data: bytes) -> dict[str, dict[str, Any]]:
     unique_fonts = _dedup(fonts)
     if unique_fonts:
         font_family = _font_family_item(unique_fonts)
-        font_size = _font_size_item(sorted(set(points))) if points else _detectable(
-            "font_size", 100, ["未读取到字号信息，沿用文档默认"]
+        font_size = (
+            _font_size_item(sorted(set(points)))
+            if points
+            else _detectable("font_size", 100, ["未读取到字号信息，沿用文档默认"])
         )
     else:
         # 没有可读文本（扫描件等）：字体/字号如实标为无法检测，不计零分

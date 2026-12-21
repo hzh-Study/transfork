@@ -138,9 +138,7 @@ async def wait_terminal(client: AsyncClient, path: str, timeout: float = 20.0) -
     raise AssertionError(f"任务未在 {timeout}s 内进入终态: {path}")
 
 
-async def create_and_start_targeted(
-    client: AsyncClient, resume: dict, config: dict, target: dict, **overrides
-) -> dict:
+async def create_and_start_targeted(client: AsyncClient, resume: dict, config: dict, target: dict, **overrides) -> dict:
     payload = {
         "raw_revision": resume["rawRevision"],
         "structure_revision": resume["structureRevision"],
@@ -359,9 +357,7 @@ async def test_successful_targeted_saves_independent_record(client: AsyncClient,
     assert len(resp.json()["records"]) == 2
 
 
-async def test_targeted_version_default_category_and_strength(
-    client: AsyncClient, mock_openai: MockOpenAIServer
-):
+async def test_targeted_version_default_category_and_strength(client: AsyncClient, mock_openai: MockOpenAIServer):
     """未覆盖时用版本默认岗位类别与默认中度强度；覆盖值不写回版本默认（工单 09 接缝）。"""
     mock_openai.set_mode("targeted_optimization_ok")
     resume = await seed_resume(client)
@@ -505,9 +501,7 @@ async def test_retry_binds_original_snapshot_target_and_params(client: AsyncClie
     version_id = await current_version_id(client)
     target = await create_target(client, version_id)
 
-    created = await create_and_start_targeted(
-        client, resume, config, target, job_category="后端开发", strength="轻度"
-    )
+    created = await create_and_start_targeted(client, resume, config, target, job_category="后端开发", strength="轻度")
     body = await wait_terminal(client, f"/api/targeted-optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed"
 
@@ -686,11 +680,7 @@ async def test_targeted_suggestions_flow_through_review(client: AsyncClient, moc
     history_before = len((await client.get("/api/resume/current/history")).json()["history"])
     resp = await client.post(
         "/api/suggestions/apply",
-        json={
-            "actions": [
-                {"record_id": record_id, "suggestion_id": rejected["id"], "action": "reject"}
-            ]
-        },
+        json={"actions": [{"record_id": record_id, "suggestion_id": rejected["id"], "action": "reject"}]},
     )
     assert resp.status_code == 200, resp.text
     result = resp.json()
@@ -706,11 +696,7 @@ async def test_targeted_suggestions_flow_through_review(client: AsyncClient, moc
     accepted = next(s for s in targeted if s["id"] != rejected["id"])
     resp = await client.post(
         "/api/suggestions/apply",
-        json={
-            "actions": [
-                {"record_id": record_id, "suggestion_id": accepted["id"], "action": "accept"}
-            ]
-        },
+        json={"actions": [{"record_id": record_id, "suggestion_id": accepted["id"], "action": "accept"}]},
     )
     assert resp.status_code == 200, resp.text
     result = resp.json()
@@ -738,9 +724,7 @@ async def test_targeted_suggestions_flow_through_review(client: AsyncClient, moc
 # ---------------------------------------------------------------------------
 
 
-async def test_target_deletion_cascades_targeted_records_and_tasks(
-    client: AsyncClient, mock_openai: MockOpenAIServer
-):
+async def test_target_deletion_cascades_targeted_records_and_tasks(client: AsyncClient, mock_openai: MockOpenAIServer):
     """删除岗位目标：影响预览计数定向优化记录与在途任务；确认后级联删除，07 端点零改动（第 7 条）。"""
     mock_openai.set_mode("targeted_optimization_ok")
     resume = await seed_resume(client)
@@ -782,9 +766,7 @@ async def test_target_deletion_cascades_targeted_records_and_tasks(
         assert await session.get(GenerationTaskRow, done["task_id"]) is None
 
 
-async def test_version_delete_and_clear_all_remove_targeted_records(
-    client: AsyncClient, mock_openai: MockOpenAIServer
-):
+async def test_version_delete_and_clear_all_remove_targeted_records(client: AsyncClient, mock_openai: MockOpenAIServer):
     """删除简历版本与清空全部数据都包含定向优化记录（第 7 条）。"""
     mock_openai.set_mode("targeted_optimization_ok")
     resume = await seed_resume(client)

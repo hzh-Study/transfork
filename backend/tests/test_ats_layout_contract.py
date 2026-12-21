@@ -115,9 +115,7 @@ def test_creative_docx_flags_fonts_sizes_columns_image_and_textbox():
     assert item(result, "font_size")["score"] == 0
     assert item(result, "font_size")["evidence"] == ["存在过小字号：8 磅（建议正文不小于 10.5 磅）"]
     assert item(result, "single_column")["score"] == 0
-    assert item(result, "single_column")["evidence"] == [
-        "检测到 2 栏分栏布局，ATS 可能无法按顺序解析"
-    ]
+    assert item(result, "single_column")["evidence"] == ["检测到 2 栏分栏布局，ATS 可能无法按顺序解析"]
     assert item(result, "images")["score"] == 0
     assert item(result, "images")["evidence"] == ["发现图片 1 处，ATS 可能无法解析图片内容"]
     assert item(result, "text_boxes")["score"] == 0
@@ -249,9 +247,7 @@ def test_merge_temp_source_label_and_mismatch_hint():
     assert source["mismatch_hint"]
 
     # 没有提示时不携带 mismatch_hint 键（纯文本来源的 source 保持工单 11 形状）
-    plain = analyze_with_layout(
-        CLEAN_SNAPSHOT, "layout_image.pdf", fixture_bytes("layout_image.pdf"), kind="temp"
-    )
+    plain = analyze_with_layout(CLEAN_SNAPSHOT, "layout_image.pdf", fixture_bytes("layout_image.pdf"), kind="temp")
     assert "mismatch_hint" not in plain["source"]
 
 

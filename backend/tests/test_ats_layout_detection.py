@@ -99,8 +99,11 @@ def item(analysis: dict, dimension_key: str, item_key: str) -> dict:
 
 async def test_default_check_uses_retained_source_and_shows_it(client):
     await import_file(
-        client, "layout_table.docx", fixture_bytes("layout_table.docx"),
-        keep_source=True, version_name="保留源文件版式",
+        client,
+        "layout_table.docx",
+        fixture_bytes("layout_table.docx"),
+        keep_source=True,
+        version_name="保留源文件版式",
     )
     record = await run_check(client)
 
@@ -156,8 +159,11 @@ async def test_explicit_source_selection_and_fallbacks(client):
 
     # 显式纯文本：即使之后有了保留源文件也走纯文本
     await import_file(
-        client, "layout_image.pdf", fixture_bytes("layout_image.pdf"),
-        keep_source=True, version_name="有源文件的版本",
+        client,
+        "layout_image.pdf",
+        fixture_bytes("layout_image.pdf"),
+        keep_source=True,
+        version_name="有源文件的版本",
     )
     text_only = await run_check(client, {"source": "text_only"})
     assert text_only["source_kind"] == "text_only"
@@ -194,8 +200,11 @@ async def test_temp_file_check_reads_once_and_never_persists(client):
 
 async def test_temp_file_mismatch_hint_is_non_blocking(client):
     await import_file(
-        client, "resume_text.docx", fixture_bytes("resume_text.docx"),
-        keep_source=False, version_name="内容比对",
+        client,
+        "resume_text.docx",
+        fixture_bytes("resume_text.docx"),
+        keep_source=False,
+        version_name="内容比对",
     )
     # 内容一致的临时文件 → 无提示
     matching = await run_temp_check(client, "resume_text.docx", fixture_bytes("resume_text.docx"))
@@ -240,15 +249,16 @@ async def test_layout_detection_is_fully_local_never_egresses(client, monkeypatc
     monkeypatch.setattr(
         urllib.request,
         "urlopen",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("ATS 版式检测期间不允许任何外发 HTTP 请求")
-        ),
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("ATS 版式检测期间不允许任何外发 HTTP 请求")),
     )
 
     # 保留源文件路径 + 临时文件路径都完全本地
     await import_file(
-        client, "layout_creative.docx", fixture_bytes("layout_creative.docx"),
-        keep_source=True, version_name="零外发保留源",
+        client,
+        "layout_creative.docx",
+        fixture_bytes("layout_creative.docx"),
+        keep_source=True,
+        version_name="零外发保留源",
     )
     retained = await run_check(client)
     assert retained["source_kind"] == "retained"
@@ -309,7 +319,9 @@ async def test_text_remediation_flow_intact_with_layout_source(client):
     history_before = await get_history(client)
     resp = await client.post(
         "/api/ats/suggestions/apply",
-        json={"actions": [{"record_id": record["id"], "suggestion_id": "rm:personal_info:entry:0", "action": "accept"}]},
+        json={
+            "actions": [{"record_id": record["id"], "suggestion_id": "rm:personal_info:entry:0", "action": "accept"}]
+        },
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -329,8 +341,11 @@ async def test_text_remediation_flow_intact_with_layout_source(client):
 
 async def test_record_marked_stale_when_retained_source_deleted(client):
     await import_file(
-        client, "layout_image.pdf", fixture_bytes("layout_image.pdf"),
-        keep_source=True, version_name="源文件删除标记",
+        client,
+        "layout_image.pdf",
+        fixture_bytes("layout_image.pdf"),
+        keep_source=True,
+        version_name="源文件删除标记",
     )
     record = await run_check(client)
     assert record["source_stale"] is False
@@ -359,8 +374,11 @@ async def test_record_marked_stale_when_retained_source_deleted(client):
 
 async def test_input_content_change_still_marks_stale_with_layout_source(client):
     await import_file(
-        client, "layout_table.docx", fixture_bytes("layout_table.docx"),
-        keep_source=True, version_name="内容变化标记",
+        client,
+        "layout_table.docx",
+        fixture_bytes("layout_table.docx"),
+        keep_source=True,
+        version_name="内容变化标记",
     )
     record = await run_check(client)
     assert record["input_stale"] is False
@@ -393,14 +411,15 @@ async def test_input_content_change_still_marks_stale_with_layout_source(client)
 
 async def test_record_pdf_export_with_layout_source(client):
     await import_file(
-        client, "layout_image.pdf", fixture_bytes("layout_image.pdf"),
-        keep_source=True, version_name="版式导出",
+        client,
+        "layout_image.pdf",
+        fixture_bytes("layout_image.pdf"),
+        keep_source=True,
+        version_name="版式导出",
     )
     record = await run_check(client)
 
-    resp = await client.post(
-        "/api/exports/ats-record", json={"record_id": record["id"], "format": "pdf"}
-    )
+    resp = await client.post("/api/exports/ats-record", json={"record_id": record["id"], "format": "pdf"})
     assert resp.status_code == 200, resp.text
     assert resp.headers["content-type"] == "application/pdf"
     assert resp.content.startswith(b"%PDF")

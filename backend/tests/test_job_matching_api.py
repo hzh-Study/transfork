@@ -136,9 +136,7 @@ async def wait_terminal(client: AsyncClient, path: str, timeout: float = 20.0) -
     raise AssertionError(f"任务未在 {timeout}s 内进入终态: {path}")
 
 
-async def create_and_start_matching(
-    client: AsyncClient, resume: dict, config: dict, target: dict, **overrides
-) -> dict:
+async def create_and_start_matching(client: AsyncClient, resume: dict, config: dict, target: dict, **overrides) -> dict:
     payload = {
         "raw_revision": resume["rawRevision"],
         "structure_revision": resume["structureRevision"],
@@ -551,9 +549,7 @@ async def test_target_and_input_changes_mark_record_stale(client: AsyncClient, m
 # ---------------------------------------------------------------------------
 
 
-async def test_target_deletion_cascades_matching_records_and_tasks(
-    client: AsyncClient, mock_openai: MockOpenAIServer
-):
+async def test_target_deletion_cascades_matching_records_and_tasks(client: AsyncClient, mock_openai: MockOpenAIServer):
     """删除岗位目标：影响预览计数匹配记录与在途任务；确认后级联删除，07 端点零改动（第 15 条）。"""
     mock_openai.set_mode("matching_ok")
     resume = await seed_resume(client)
@@ -597,9 +593,7 @@ async def test_target_deletion_cascades_matching_records_and_tasks(
     # 已删目标的任务端点 404/不产生新记录
 
 
-async def test_inflight_matching_task_cancelled_on_target_delete(
-    client: AsyncClient, mock_openai: MockOpenAIServer
-):
+async def test_inflight_matching_task_cancelled_on_target_delete(client: AsyncClient, mock_openai: MockOpenAIServer):
     """目标删除先取消绑定的在途匹配任务并清除部分输出（第 15 条）。"""
     mock_openai.set_mode("stream_hang", chunk_interval=0.2)
     resume = await seed_resume(client)

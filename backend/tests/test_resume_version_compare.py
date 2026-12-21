@@ -204,17 +204,13 @@ async def test_compare_includes_stale_structured_content_with_stale_flags(client
     base, other = await seed_two_versions(client)
 
     # 双方先后修改原始文本 → 结构化内容过期（保留可比较）
-    resp = await client.put(
-        "/api/resume/current/source", json={"raw_text": RAW_BASE + "\n追加的原文行"}
-    )
+    resp = await client.put("/api/resume/current/source", json={"raw_text": RAW_BASE + "\n追加的原文行"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["resume"]["isStale"] is True
 
     resp = await client.post(f"/api/resume-versions/{other['id']}/select")
     assert resp.status_code == 200, resp.text
-    resp = await client.put(
-        "/api/resume/current/source", json={"raw_text": RAW_OTHER + "\n对照追加行"}
-    )
+    resp = await client.put("/api/resume/current/source", json={"raw_text": RAW_OTHER + "\n对照追加行"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["resume"]["isStale"] is True
     resp = await client.post(f"/api/resume-versions/{base['id']}/select")
@@ -258,9 +254,7 @@ async def seed_record(client: AsyncClient, base_url: str) -> None:
     assert resp.status_code == 200, resp.text
     config_id = resp.json()["config"]["id"]
     assert (await client.post(f"/api/model-configs/{config_id}/select")).status_code == 200
-    assert (
-        await client.post(f"/api/model-configs/{config_id}/confirm-resume-outbound")
-    ).status_code == 200
+    assert (await client.post(f"/api/model-configs/{config_id}/confirm-resume-outbound")).status_code == 200
 
     resume = (await client.get("/api/resume/current")).json()["resume"]
     resp = await client.post(

@@ -230,9 +230,7 @@ def optimization_report_blocks(
     if diagnosis_created_at:
         blocks.append(("body", f"诊断时间：{diagnosis_created_at}"))
     overall = diagnosis.get("overall_score")
-    blocks.append(
-        ("body", f"综合分：{overall}" if overall is not None else "综合分：信息不足，不计算")
-    )
+    blocks.append(("body", f"综合分：{overall}" if overall is not None else "综合分：信息不足，不计算"))
     for dimension in diagnosis.get("dimensions") or []:
         score = dimension.get("score")
         score_text = "信息不足" if score is None else str(score)
@@ -285,8 +283,7 @@ def ats_document_blocks(
     blocks.append(
         (
             "meta",
-            f"总分：{score if score is not None else '无法计算'}"
-            "（可检测维度算术平均，不设通过线或等级）",
+            f"总分：{score if score is not None else '无法计算'}（可检测维度算术平均，不设通过线或等级）",
         )
     )
     blocks.append(

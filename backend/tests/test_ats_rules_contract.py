@@ -264,7 +264,10 @@ def test_core_sections_missing_is_detectable_but_guidance_only():
     assert core["score"] == 0
     assert core["evidence"] == ["缺少〈教育经历〉章节"]
     # 缺章节不能通过整改写回补建，只给修正说明
-    assert all(entry["kinds"] != ["section_naming"] or entry["target"]["entry_index"] is None for entry in result["remediations"])
+    assert all(
+        entry["kinds"] != ["section_naming"] or entry["target"]["entry_index"] is None
+        for entry in result["remediations"]
+    )
     assert not any(entry["target"]["section_type"] == "education" for entry in result["remediations"])
 
     headings = dimension(result, "section_headings")

@@ -195,7 +195,7 @@ def _table_docx() -> bytes:
         '<w:p><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="22"/></w:rPr>'
         '<w:t xml:space="preserve">张三｜13800000000｜zhangsan@example.com</w:t></w:r></w:p>'
     )
-    sect = "<w:sectPr><w:cols w:num=\"1\"/></w:sectPr>"
+    sect = '<w:sectPr><w:cols w:num="1"/></w:sectPr>'
     return _docx_package(paragraph + table + sect)
 
 
@@ -210,7 +210,7 @@ def _creative_docx() -> bytes:
         "<v:textbox><w:txbxContent><w:p><w:r><w:t>时间线旁注</w:t></w:r></w:p></w:txbxContent>"
         "</v:textbox></v:shape></w:pict></w:r></w:p>"
     )
-    drawing = '<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>'
+    drawing = "<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>"
     sect = '<w:sectPr><w:cols w:num="2" w:space="720"/></w:sectPr>'
     return _docx_package(artistic + picture + drawing + sect)
 
@@ -233,7 +233,9 @@ def main() -> None:
     # 旧式 .doc：OLE 复合文档魔数 + 填充（仅用于扩展名拒绝路径）
     (HERE / "resume_old.doc").write_bytes(bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64)
     # 工单 12 版式检测夹具
-    (HERE / "layout_image.pdf").write_bytes(_build_image_pdf(["John Doe - Software Engineer", "Email: john.doe@example.com"]))
+    (HERE / "layout_image.pdf").write_bytes(
+        _build_image_pdf(["John Doe - Software Engineer", "Email: john.doe@example.com"])
+    )
     (HERE / "layout_table.docx").write_bytes(_table_docx())
     (HERE / "layout_creative.docx").write_bytes(_creative_docx())
     print("fixtures written to", HERE)

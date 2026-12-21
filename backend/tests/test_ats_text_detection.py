@@ -84,9 +84,7 @@ async def test_detection_is_explicit_local_and_never_sends_anything(client, monk
     monkeypatch.setattr(
         urllib.request,
         "urlopen",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("ATS 检测期间不允许任何外发 HTTP 请求")
-        ),
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("ATS 检测期间不允许任何外发 HTTP 请求")),
     )
 
     await seed_resume(client, version_name="本地检测")
@@ -171,9 +169,7 @@ async def test_detection_analysis_contract_via_api(client):
     by_id = {r["id"]: r for r in analysis["remediations"]}
     assert by_id["rm:personal_info:entry:0"]["proposed_text"] == "联系电话：13800000000"
     assert by_id["rm:education:entry:0"]["proposed_text"] == "星河大学｜2018.09-2022.06"
-    assert by_id["rm:work_experience:entry:0"]["proposed_text"] == (
-        "星河科技｜资深工程师\n• 于2020.03-2021.05带队"
-    )
+    assert by_id["rm:work_experience:entry:0"]["proposed_text"] == ("星河科技｜资深工程师\n• 于2020.03-2021.05带队")
     assert by_id["rm:skills:entry:0"]["proposed_text"] == "Python、FastAPI"
 
     # 与纯规则模块逐字一致（HTTP 层没有另起一套逻辑）
@@ -262,9 +258,7 @@ async def test_record_marked_stale_when_content_changes(client):
     assert listed.json()["records"][0]["input_stale"] is True
 
     # 原文变化（未重新解析）同样标记旧内容；再次检测需先重新解析
-    source = await client.put(
-        "/api/resume/current/source", json={"raw_text": RAW_EDITED_SOURCE}
-    )
+    source = await client.put("/api/resume/current/source", json={"raw_text": RAW_EDITED_SOURCE})
     assert source.status_code == 200, source.text
     detail = await client.get(f"/api/ats/records/{record['id']}")
     assert detail.json()["record"]["input_stale"] is True
@@ -536,18 +530,14 @@ async def test_record_pdf_export(client):
     await seed_resume(client, version_name="PDF 导出")
     record = await run_check(client)
 
-    resp = await client.post(
-        "/api/exports/ats-record", json={"record_id": record["id"], "format": "pdf"}
-    )
+    resp = await client.post("/api/exports/ats-record", json={"record_id": record["id"], "format": "pdf"})
     assert resp.status_code == 200, resp.text
     assert resp.headers["content-type"] == "application/pdf"
     assert "offresume-ats-check.pdf" in resp.headers.get("content-disposition", "")
     assert resp.content.startswith(b"%PDF")
 
     # 不存在的记录
-    missing = await client.post(
-        "/api/exports/ats-record", json={"record_id": "missing", "format": "pdf"}
-    )
+    missing = await client.post("/api/exports/ats-record", json={"record_id": "missing", "format": "pdf"})
     assert missing.status_code == 404, missing.text
 
 
