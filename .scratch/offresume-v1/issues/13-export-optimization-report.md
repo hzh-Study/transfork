@@ -13,10 +13,14 @@
 - [x] 报告包含版本名称、岗位类别和优化强度；来源信息不附带完整模型发送输入快照。
 - [x] 报告不自动包含 ATS 检测记录、匹配记录、其他优化记录或该版本全部岗位目标；诊断记录仍不可单独复制/导出。
 - [x] 报告导出显示来源和所属版本，使用本地标准 PDF 输出；输出文件可打开且含所选内容。
-- [ ] Playwright 端到端验证选择优化/诊断记录、缺诊断与无修改两种状态、范围排除和下载内容；PDF 输出契约测试验证文件可打开及必需章节。
+- [x] Playwright 端到端验证选择优化/诊断记录、缺诊断与无修改两种状态、范围排除和下载内容；PDF 输出契约测试验证文件可打开及必需章节。
 
 **验证说明**
 
 - 后端契约由 `backend/tests/test_optimization_report_export.py`（8 项）在独立库 `offresume_v1_13` 验收：固定记录+诊断夹具 → `POST /api/exports/optimization-report` → pypdf 重开断言必需章节（来源标识/操作范围·时间·输入版本/目标岗位/岗位类别·优化强度/完整优化结果/建议处理状态/实际写入修改/诊断评分·问题·建议）与范围外内容缺席（输入快照标记、ATS、匹配、其他优化记录、岗位目标名称）；PDF magic `%PDF-` 可打开；缺诊断明确说明「没有相关诊断」；无写入修改显示「暂无已写入修改」；旧记录 operation_params 缺字段回退 通用/中度；单条经历优化 409、跨版本诊断 409、缺失记录 404；经 `/api/suggestions/apply` 编辑写入后报告含编辑后最终文本。
 - 第 8 条的 Playwright 部分为 e2e 依赖项：`frontend/e2e/optimization-report.spec.ts` 已写 5 条旅程（附带/不附带诊断、无写入修改、未选来源禁用、范围排除与下载内容断言），**pending e2e**（按并行规则由 merger 运行）；PDF 输出契约测试部分已由上述 pytest 覆盖。
 - 报告内容不因导出而新增诊断独立复制/导出能力：诊断仅经用户在报告面板显式选择后纳入，诊断详情仍无复制/导出按钮。
+
+## Comments
+
+- 2026-12-21 验收：pytest 8 contract 绿（全量 264）；e2e frontend/e2e/optimization-report.spec.ts 5 旅程在终验四轮全绿中实跑通过（isolated 84/0×2、mock 31/0×2 @ f38866a，评审整改后复跑仍全绿 @ f2babaa）；门禁 ruff/build/lock-sync 全过。集成分支 integration/offresume-v1，验收完成，待人工复核。

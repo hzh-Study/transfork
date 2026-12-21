@@ -14,3 +14,7 @@
 - [x] 轻度润色措辞并保留段落/要点顺序；中度允许调整句式及要点顺序；深度允许重组段落和改写表达，三档都不得增加输入无依据的事实。
 - [x] 优化强度不用于诊断、岗位匹配或 ATS；岗位类别也不改变这些检查的评分标准。
 - [x] 通过浏览器端到端旅程及可控模型服务验证实际任务参数、输出建议处理流程、重试参数一致性和事实边界。证据：`backend/tests/test_role_rules_strength.py` 11 项（可控模型服务实收提示断言，含诊断/匹配提示不变）；`frontend/e2e/role-rules-strength.spec.ts` 3 条浏览器旅程在隔离环境连跑 2 次均 3 passed（`E2E_DATABASE_URL=offresume_v1_09_e2e`），mock 模式 3 skipped / 0 failed。
+
+## Comments
+
+- 2026-12-21 验收：pytest 11 绿（全量 264）；e2e frontend/e2e/role-rules-strength.spec.ts 3 旅程在终验四轮全绿中实跑通过（isolated 84/0×2、mock 31/0×2 @ f38866a，评审整改后复跑仍全绿 @ f2babaa）；门禁 ruff/build/lock-sync 全过。集成分支 integration/offresume-v1，验收完成，待人工复核。
