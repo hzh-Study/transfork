@@ -148,7 +148,7 @@ test('保留源文件默认来源：导入保留后默认检测并显示来源�
   await page.getByTestId('start-ats-check').click()
   await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
 
-  // 记录显示来源类型与名称（与本用例 145/152 及产品 label 的「：」格式一致）
+  // 记录显示来源类型与名称
   await expect(page.getByTestId('ats-record-source')).toContainText('保留源文件：layout_table.docx')
   await expect(page.getByTestId('ats-record-source-label')).toContainText('保留源文件：layout_table.docx')
 
@@ -202,10 +202,10 @@ test('记录列表、单条删除与源文件删除后的旧内容标记', async
   await runDetection(page)
   await runDetection(page)
 
-  // 记录列表：多条、时间倒序、显示来源类型与名称
+  // 记录列表：多条、时间倒序、显示来源类型与名称（规范标签为「类型：文件名」）
   const items = page.getByTestId('ats-record-item')
   await expect(items).toHaveCount(2)
-  await expect(items.first()).toContainText('保留源文件（layout_table.docx）')
+  await expect(items.first()).toContainText('保留源文件：layout_table.docx')
   await expect(page.getByTestId('ats-record-stale')).toHaveCount(0)
 
   // 单条删除：确认后不可恢复，其余保留
