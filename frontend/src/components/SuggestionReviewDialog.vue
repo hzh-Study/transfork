@@ -186,7 +186,7 @@ async function confirmAcceptAll() {
     @update:model-value="emit('update:modelValue', $event)"
   >
     <p class="mb-2 text-sm text-slate-600">
-      逐条查看原文、建议文本与差异后接受、拒绝或编辑；同一条目的多条建议可合并为一次最终编辑。
+      逐条查看原始文本、建议文本与差异后接受、拒绝或编辑；同一条目的多条建议可合并为一次最终编辑。
       只有接受或编辑后确认的内容才会写入当前简历版本并生成一条修改历史；拒绝只记录处理状态。
       当前选中版本：<strong data-testid="suggestion-version-name">{{ suggestionsStore.versionName || '无' }}</strong>
     </p>
@@ -264,7 +264,7 @@ async function confirmAcceptAll() {
 
           <div class="grid gap-2 sm:grid-cols-2">
             <div>
-              <p class="mb-1 text-xs font-semibold text-slate-500">原文</p>
+              <p class="mb-1 text-xs font-semibold text-slate-500">原始文本</p>
               <pre class="max-h-32 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2 text-xs text-slate-700">{{ s.original_text }}</pre>
             </div>
             <div>

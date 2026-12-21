@@ -186,7 +186,7 @@ def optimization_report_blocks(
         ("body", f"优化操作：{operation_title}"),
         ("body", f"操作范围：{scope}"),
         ("body", f"操作时间：{created_at}"),
-        ("body", f"输入版本：原文版本 {raw_revision} · 结构版本 {structure_revision}"),
+        ("body", f"输入版本：原始文本版本 {raw_revision} · 结构版本 {structure_revision}"),
     ]
     if target_position:
         blocks.append(("body", f"目标岗位：{target_position}"))

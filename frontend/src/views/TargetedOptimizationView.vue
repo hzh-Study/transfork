@@ -339,7 +339,7 @@ function staleLabel(record: TargetedRecord): string {
               </p>
               <h3 class="mt-1 font-semibold text-slate-900">{{ record.target_snapshot.position_name }}</h3>
               <p class="mt-1 text-sm text-slate-600">
-                原文版本 {{ record.raw_revision }} · 缺失关键词 {{ record.output.missing_keywords.length }} 个
+                原始文本版本 {{ record.raw_revision }} · 缺失关键词 {{ record.output.missing_keywords.length }} 个
                 · 待确认建议 {{ record.suggestions.filter((item) => item.state === 'pending').length }} 条
               </p>
             </div>

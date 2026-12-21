@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal, NamedTuple
 from urllib.parse import quote
 
 import httpx
@@ -1846,7 +1846,8 @@ async def diagnosis_request_context(
     return config, resume, full_resume_snapshot(parsed, payload.allow_identity_info)
 
 
-def extract_json_diagnosis(content: str) -> dict[str, Any]:
+def parse_fenced_json(content: str) -> Any:
+    """剥去模型输出外层的 Markdown 代码围栏后解析 JSON；格式不符抛 JSONDecodeError。"""
     value = content.strip()
     if value.startswith("```json"):
         value = value[7:].strip()
@@ -1854,7 +1855,11 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
         value = value[3:].strip()
     if value.endswith("```"):
         value = value[:-3].strip()
-    parsed = json.loads(value)
+    return json.loads(value)
+
+
+def extract_json_diagnosis(content: str) -> dict[str, Any]:
+    parsed = parse_fenced_json(content)
     dimensions = parsed.get("dimensions")
     if not isinstance(dimensions, list) or len(dimensions) != 3:
         raise ValueError("诊断结果必须包含三个维度。")
@@ -2462,13 +2467,13 @@ async def cancel_diagnosis_task(task_id: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def matching_snapshot(
-    parsed: dict[str, Any], target: JobTargetRow, allow_identity_info: bool
+def target_scope_snapshot(
+    parsed: dict[str, Any], target: JobTargetRow, allow_identity_info: bool, *, scope: str
 ) -> dict[str, Any]:
-    """匹配外发最终内容：当前结构化简历 + 未识别内容 + 所选岗位目标（身份信息按次过滤）。"""
+    """岗位目标类外发最终内容：当前结构化简历 + 未识别内容 + 所选岗位目标（身份信息按次过滤）。"""
     base = full_resume_snapshot(parsed, allow_identity_info)
     return {
-        "scope": "job_matching",
+        "scope": scope,
         "sections": base["sections"],
         "unrecognized_segments": base["unrecognized_segments"],
         "allow_identity_info": base["allow_identity_info"],
@@ -2481,10 +2486,31 @@ def matching_snapshot(
     }
 
 
-async def matching_request_context(
-    session: AsyncSession, payload: MatchingInput, *, require_outbound_confirmation: bool = True
-) -> tuple[ModelConfigRow, ResumeVersionRow, JobTargetRow, dict[str, Any]]:
-    """匹配预览/创建共享校验：选定配置、可用简历版本、显式岗位目标与结构版本一致。"""
+def matching_snapshot(
+    parsed: dict[str, Any], target: JobTargetRow, allow_identity_info: bool
+) -> dict[str, Any]:
+    """匹配外发最终内容：当前结构化简历 + 未识别内容 + 所选岗位目标（身份信息按次过滤）。"""
+    return target_scope_snapshot(parsed, target, allow_identity_info, scope="job_matching")
+
+
+class TargetRequestContext(NamedTuple):
+    """岗位目标类操作（匹配、定向优化）预览与创建共享的请求上下文。"""
+
+    config: ModelConfigRow
+    resume: ResumeVersionRow
+    target: JobTargetRow
+    snapshot: dict[str, Any]
+
+
+async def _target_request_context(
+    session: AsyncSession,
+    payload: MatchingInput,
+    *,
+    operation: str,
+    require_outbound_confirmation: bool,
+    build_snapshot: Callable[[dict[str, Any], JobTargetRow, bool], dict[str, Any]],
+) -> TargetRequestContext:
+    """岗位目标类操作共享校验：选定配置、可用简历版本、显式岗位目标与结构版本一致。"""
     config = await find_model_config(session, payload.config_id)
     if payload.resume_id is None:
         resume = await selected_version_row(session)
@@ -2493,36 +2519,47 @@ async def matching_request_context(
     if config is None or not config.api_key_ciphertext:
         raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
     if not config.is_selected:
-        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起匹配分析。")
+        raise HTTPException(status_code=409, detail=f"请先选择当前模型配置后再预览或发起{operation}。")
     if resume_unusable(resume, payload.raw_revision):
-        raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起匹配分析。")
+        raise HTTPException(status_code=409, detail=f"当前简历版本已过期或未保存，请重新加载后再预览或发起{operation}。")
     target = await session.get(JobTargetRow, payload.job_target_id)
     if target is None:
         raise HTTPException(status_code=404, detail="岗位目标不存在。")
     if target.resume_id != resume.id:
         raise HTTPException(status_code=409, detail="岗位目标不属于当前简历版本，请重新选择。")
     if resume.structure_revision != payload.structure_revision:
-        raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起匹配分析。")
+        raise HTTPException(status_code=409, detail=f"结构化简历已变化，请重新加载后再预览或发起{operation}。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
     parsed = json.loads(resume.parsed_json or "{}")
-    return config, resume, target, matching_snapshot(parsed, target, payload.allow_identity_info)
+    return TargetRequestContext(config, resume, target, build_snapshot(parsed, target, payload.allow_identity_info))
+
+
+async def matching_request_context(
+    session: AsyncSession, payload: MatchingInput, *, require_outbound_confirmation: bool = True
+) -> TargetRequestContext:
+    """匹配预览/创建共享校验：选定配置、可用简历版本、显式岗位目标与结构版本一致。"""
+    return await _target_request_context(
+        session,
+        payload,
+        operation="匹配分析",
+        require_outbound_confirmation=require_outbound_confirmation,
+        build_snapshot=matching_snapshot,
+    )
 
 
 @app.post("/api/matching-preview")
 async def preview_matching(payload: MatchingPreviewInput) -> dict[str, Any]:
     """匹配发送前预览：最终外发内容、接收服务与发送范围；预览不要求外发确认（按次放行在创建任务时强制）。"""
     async with SessionFactory() as session:
-        config, resume, target, snapshot = await matching_request_context(
-            session, payload, require_outbound_confirmation=False
-        )
+        context = await matching_request_context(session, payload, require_outbound_confirmation=False)
         return {
-            "input_snapshot": snapshot,
-            "service": config.base_url,
-            "config_id": config.id,
-            "config_revision": config.config_revision,
-            "raw_revision": resume.raw_revision,
-            "structure_revision": resume.structure_revision,
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_id": context.config.id,
+            "config_revision": context.config.config_revision,
+            "raw_revision": context.resume.raw_revision,
+            "structure_revision": context.resume.structure_revision,
             "scope": "job_matching",
         }
 
@@ -2550,14 +2587,7 @@ def matching_system_prompt() -> str:
 
 def extract_json_matching(content: str) -> dict[str, Any]:
     """校验并归一化模型返回的匹配 JSON；不满足契约抛 ValueError（任务判失败，不保存记录）。"""
-    value = content.strip()
-    if value.startswith("```json"):
-        value = value[7:].strip()
-    elif value.startswith("```"):
-        value = value[3:].strip()
-    if value.endswith("```"):
-        value = value[:-3].strip()
-    parsed = json.loads(value)
+    parsed = parse_fenced_json(content)
     dimensions = parsed.get("dimensions")
     if not isinstance(dimensions, list) or len(dimensions) != 3:
         raise ValueError("匹配结果必须包含三个维度。")
@@ -2834,23 +2864,23 @@ async def run_matching_task(task_id: str) -> None:
 async def create_matching_task(payload: MatchingInput) -> dict[str, Any]:
     """创建匹配任务（需外发确认）：固定输入快照与所选岗位目标，返回 task_id。"""
     async with SessionFactory() as session:
-        config, resume, target, snapshot = await matching_request_context(session, payload)
+        context = await matching_request_context(session, payload)
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
             task_type="job_matching",
-            resume_id=resume.id,
-            job_target_id=target.id,
-            raw_revision=resume.raw_revision,
-            config_id=config.id,
-            config_revision=config.config_revision,
-            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            resume_id=context.resume.id,
+            job_target_id=context.target.id,
+            raw_revision=context.resume.raw_revision,
+            config_id=context.config.id,
+            config_revision=context.config.config_revision,
+            input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
             operation_params=json.dumps(
                 {
                     "section_type": "job_matching",
-                    "job_target_id": target.id,
+                    "job_target_id": context.target.id,
                     "allow_identity_info": payload.allow_identity_info,
-                    "structure_revision": resume.structure_revision,
+                    "structure_revision": context.resume.structure_revision,
                 },
                 ensure_ascii=False,
             ),
@@ -2859,9 +2889,9 @@ async def create_matching_task(payload: MatchingInput) -> dict[str, Any]:
         await session.commit()
         return {
             "task_id": task_id,
-            "input_snapshot": snapshot,
-            "service": config.base_url,
-            "config_revision": config.config_revision,
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_revision": context.config.config_revision,
             "status": "created",
         }
 
@@ -3063,63 +3093,36 @@ def targeted_optimization_snapshot(
     parsed: dict[str, Any], target: JobTargetRow, allow_identity_info: bool
 ) -> dict[str, Any]:
     """定向优化外发最终内容：当前结构化简历 + 未识别内容 + 所选岗位目标（身份信息按次过滤）。"""
-    base = full_resume_snapshot(parsed, allow_identity_info)
-    return {
-        "scope": "targeted_optimization",
-        "sections": base["sections"],
-        "unrecognized_segments": base["unrecognized_segments"],
-        "allow_identity_info": base["allow_identity_info"],
-        "job_target": {
-            "id": target.id,
-            "position_name": target.position_name,
-            "jd": target.jd,
-            "company": target.company,
-        },
-    }
+    return target_scope_snapshot(parsed, target, allow_identity_info, scope="targeted_optimization")
 
 
 async def targeted_optimization_request_context(
     session: AsyncSession, payload: TargetedOptimizationInput, *, require_outbound_confirmation: bool = True
-) -> tuple[ModelConfigRow, ResumeVersionRow, JobTargetRow, dict[str, Any]]:
+) -> TargetRequestContext:
     """定向优化预览/创建共享校验：选定配置、可用简历版本、显式岗位目标与结构版本一致。"""
-    config = await find_model_config(session, payload.config_id)
-    if payload.resume_id is None:
-        resume = await selected_version_row(session)
-    else:
-        resume = await session.get(ResumeVersionRow, payload.resume_id)
-    if config is None or not config.api_key_ciphertext:
-        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
-    if not config.is_selected:
-        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起定向优化。")
-    if resume_unusable(resume, payload.raw_revision):
-        raise HTTPException(status_code=409, detail="当前简历版本已过期或未保存，请重新加载后再预览或发起定向优化。")
-    target = await session.get(JobTargetRow, payload.job_target_id)
-    if target is None:
-        raise HTTPException(status_code=404, detail="岗位目标不存在。")
-    if target.resume_id != resume.id:
-        raise HTTPException(status_code=409, detail="岗位目标不属于当前简历版本，请重新选择。")
-    if resume.structure_revision != payload.structure_revision:
-        raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起定向优化。")
-    if require_outbound_confirmation and config.consented_base_url != config.base_url:
-        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
-    parsed = json.loads(resume.parsed_json or "{}")
-    return config, resume, target, targeted_optimization_snapshot(parsed, target, payload.allow_identity_info)
+    return await _target_request_context(
+        session,
+        payload,
+        operation="定向优化",
+        require_outbound_confirmation=require_outbound_confirmation,
+        build_snapshot=targeted_optimization_snapshot,
+    )
 
 
 @app.post("/api/targeted-optimization-preview")
 async def preview_targeted_optimization(payload: TargetedOptimizationPreviewInput) -> dict[str, Any]:
     """定向优化发送前预览：最终外发内容、接收服务与发送范围；预览不要求外发确认（按次放行在创建任务时强制）。"""
     async with SessionFactory() as session:
-        config, resume, target, snapshot = await targeted_optimization_request_context(
+        context = await targeted_optimization_request_context(
             session, payload, require_outbound_confirmation=False
         )
         return {
-            "input_snapshot": snapshot,
-            "service": config.base_url,
-            "config_id": config.id,
-            "config_revision": config.config_revision,
-            "raw_revision": resume.raw_revision,
-            "structure_revision": resume.structure_revision,
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_id": context.config.id,
+            "config_revision": context.config.config_revision,
+            "raw_revision": context.resume.raw_revision,
+            "structure_revision": context.resume.structure_revision,
             "scope": "targeted_optimization",
         }
 
@@ -3143,14 +3146,7 @@ def targeted_optimization_system_instruction(job_category: str, strength: str) -
 
 def extract_json_targeted_optimization(content: str) -> dict[str, Any]:
     """校验并归一化模型返回的定向优化 JSON；不满足契约抛 ValueError（任务判失败，不保存记录）。"""
-    value = content.strip()
-    if value.startswith("```json"):
-        value = value[7:].strip()
-    elif value.startswith("```"):
-        value = value[3:].strip()
-    if value.endswith("```"):
-        value = value[:-3].strip()
-    parsed = json.loads(value)
+    parsed = parse_fenced_json(content)
     resume_text = parsed.get("resume_text")
     if not isinstance(resume_text, str) or not resume_text.strip():
         raise ValueError("定向优化结果缺少 resume_text。")
@@ -3355,26 +3351,26 @@ async def run_targeted_optimization_task(task_id: str) -> None:
 async def create_targeted_optimization_task(payload: TargetedOptimizationInput) -> dict[str, Any]:
     """创建定向优化任务（需外发确认）：固定输入快照、所选目标与本次类别/强度参数，返回 task_id。"""
     async with SessionFactory() as session:
-        config, resume, target, snapshot = await targeted_optimization_request_context(session, payload)
+        context = await targeted_optimization_request_context(session, payload)
         # 实际类别/强度在创建时定格进任务参数；覆盖不写回版本默认类别（工单 09）
-        job_category = resolve_task_job_category(resume.job_category, payload.job_category)
+        job_category = resolve_task_job_category(context.resume.job_category, payload.job_category)
         strength = validate_strength(payload.strength)
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
             task_type="targeted_optimization",
-            resume_id=resume.id,
-            job_target_id=target.id,
-            raw_revision=resume.raw_revision,
-            config_id=config.id,
-            config_revision=config.config_revision,
-            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            resume_id=context.resume.id,
+            job_target_id=context.target.id,
+            raw_revision=context.resume.raw_revision,
+            config_id=context.config.id,
+            config_revision=context.config.config_revision,
+            input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
             operation_params=json.dumps(
                 {
                     "section_type": "targeted_optimization",
-                    "job_target_id": target.id,
+                    "job_target_id": context.target.id,
                     "allow_identity_info": payload.allow_identity_info,
-                    "structure_revision": resume.structure_revision,
+                    "structure_revision": context.resume.structure_revision,
                     # 工单 09 接缝：实际使用的岗位类别与优化强度（重试沿用）
                     "job_category": job_category,
                     "strength": strength,
@@ -3386,9 +3382,9 @@ async def create_targeted_optimization_task(payload: TargetedOptimizationInput) 
         await session.commit()
         return {
             "task_id": task_id,
-            "input_snapshot": snapshot,
-            "service": config.base_url,
-            "config_revision": config.config_revision,
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_revision": context.config.config_revision,
             "status": "created",
             "job_category": job_category,
             "strength": strength,
@@ -4473,7 +4469,7 @@ async def save_current_resume(payload: RawResumeInput) -> dict[str, Any]:
                 await record_edit_history(
                     session,
                     row,
-                    summary="保存原文并重新解析结构化内容",
+                    summary="保存原始简历文本并重新解析结构化内容",
                     state=structured_state(parsed),
                 )
             touch_version(row)
@@ -5417,7 +5413,7 @@ async def _ats_check_snapshot(session: AsyncSession) -> tuple[ResumeVersionRow, 
     if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
         raise HTTPException(
             status_code=409,
-            detail="尚未完成简历解析或原文已修改（结构过期），请先重新解析再进行 ATS 检测。",
+            detail="尚未完成简历解析或原始简历文本已修改（结构过期），请先重新解析再进行 ATS 检测。",
         )
     try:
         parsed = json.loads(selected.parsed_json or "{}")

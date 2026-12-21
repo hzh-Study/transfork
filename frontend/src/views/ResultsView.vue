@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { getCurrentResumeForExport, getDiagnosisRecord, getOptimizationRecord, listResults, deleteOptimizationRecord, deleteDiagnosisRecord } from '../domain/results-api'
-import type { CurrentResumeSource, OptimizationResult, ResultRecord } from '../domain/results-api'
+import type { CurrentResumeSource, DiagnosisResult, OptimizationResult, ResultRecord } from '../domain/results-api'
 import { fetchResumeDocument, fetchOptimizationReport } from '../domain/export-api'
 import { listRunningTasks } from '../domain/resume-versions-api'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
@@ -11,6 +11,11 @@ import SuggestionReviewDialog from '../components/SuggestionReviewDialog.vue'
 const versionsStore = useResumeVersionsStore()
 const suggestionsStore = useSuggestionsStore()
 const showSuggestionReview = ref(false)
+
+/** 全文诊断记录只读：详情走诊断接口，且不作为复制、导出或报告来源。 */
+function isDiagnosisRecord(record: ResultRecord | null | undefined): record is DiagnosisResult {
+  return record?.type === 'resume_diagnosis'
+}
 
 const records = ref<ResultRecord[]>([])
 const loading = ref(false)
@@ -48,12 +53,12 @@ const currentSourceUnavailable = computed(() => !currentResume.value || currentR
 const sourceContent = computed(() => {
   if (sourceKind.value === 'current') return currentSourceUnavailable.value || !currentResume.value ? '' : renderFullResume(currentResume.value.sections, currentResume.value.unrecognizedSegments)
   const record = records.value.find((item) => item.id === sourceId.value)
-  if (!record || record.type === 'resume_diagnosis') return ''
+  if (!record || isDiagnosisRecord(record)) return ''
   return record.output
 })
 const eligibleFullSources = computed(() => records.value.filter((record): record is OptimizationResult => record.type === 'full_resume_polish'))
 // 工单 13：完整优化报告的可选诊断仅限当前版本的诊断记录（列表已按选中版本过滤）
-const diagnosisRecords = computed(() => records.value.filter((record): record is Extract<ResultRecord, { type: 'resume_diagnosis' }> => record.type === 'resume_diagnosis'))
+const diagnosisRecords = computed(() => records.value.filter(isDiagnosisRecord))
 // 报告选择状态：来源必选全文优化记录，诊断可选（空 = 不附带）
 const reportSourceId = ref('')
 const reportDiagnosisId = ref('')
@@ -81,7 +86,7 @@ function displayTime(value: string) {
 }
 
 function typeLabel(record: ResultRecord) {
-  return record.type === 'resume_diagnosis' ? '全文诊断' : record.type === 'full_resume_polish' ? '全文润色' : '单条经历优化'
+  return isDiagnosisRecord(record) ? '全文诊断' : record.type === 'full_resume_polish' ? '全文润色' : '单条经历优化'
 }
 
 async function load() {
@@ -103,7 +108,7 @@ onMounted(load)
 async function openRecord(record: ResultRecord) {
   error.value = ''
   try {
-    selected.value = record.type === 'resume_diagnosis' ? await getDiagnosisRecord(record.id) : await getOptimizationRecord(record.id)
+    selected.value = isDiagnosisRecord(record) ? await getDiagnosisRecord(record.id) : await getOptimizationRecord(record.id)
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '读取结果详情失败。' }
 }
 
@@ -117,7 +122,7 @@ async function confirmDelete() {
   if (!pendingDelete.value) return
   const record = pendingDelete.value
   try {
-    if (record.type === 'resume_diagnosis') await deleteDiagnosisRecord(record.id)
+    if (isDiagnosisRecord(record)) await deleteDiagnosisRecord(record.id)
     else await deleteOptimizationRecord(record.id)
     records.value = records.value.filter((r) => r.id !== record.id)
     if (selected.value?.id === record.id) selected.value = null
@@ -177,13 +182,13 @@ async function exportSource() {
 }
 
 async function copySelectedOptimization() {
-  if (!selected.value || selected.value.type === 'resume_diagnosis') return
+  if (!selected.value || isDiagnosisRecord(selected.value)) return
   try { await navigator.clipboard.writeText(selected.value.output); error.value = `已复制来源：${selected.value.title}` }
   catch { error.value = '复制失败，请检查浏览器剪贴板权限。' }
 }
 
 function exportSelectedOptimization() {
-  if (!selected.value || selected.value.type === 'resume_diagnosis') return
+  if (!selected.value || isDiagnosisRecord(selected.value)) return
   // 单条与详情导出仅纯文本/Markdown；PDF/Word 只经全文来源面板生成
   const markdown = singleExportFormat.value === 'markdown'
   const suffix = selected.value.type === 'entry_optimization' ? 'single-entry' : 'full-optimization'
@@ -234,7 +239,7 @@ async function exportReport() {
         <p v-if="loading" class="py-10 text-center text-slate-500">正在读取结果记录…</p>
         <p v-else-if="!records.length" class="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-slate-500">暂无结果记录。</p>
         <article v-for="record in records" :key="record.id" class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-xs font-medium text-slate-500">{{ typeLabel(record) }} · {{ displayTime(record.created_at) }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></p><h2 class="mt-1 font-semibold text-slate-900">{{ record.title }}</h2><p class="mt-1 text-sm text-slate-600">{{ record.scope }} · 原文版本 {{ record.raw_revision }}</p></div><div class="flex gap-2"><el-button size="small" @click="openRecord(record)">查看</el-button><el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button></div></div>
+          <div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-xs font-medium text-slate-500">{{ typeLabel(record) }} · {{ displayTime(record.created_at) }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></p><h2 class="mt-1 font-semibold text-slate-900">{{ record.title }}</h2><p class="mt-1 text-sm text-slate-600">{{ record.scope }} · 原始文本版本 {{ record.raw_revision }}</p></div><div class="flex gap-2"><el-button size="small" @click="openRecord(record)">查看</el-button><el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button></div></div>
         </article>
       </section>
 
@@ -288,8 +293,8 @@ async function exportReport() {
         </section>
 
         <section v-if="selected" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="结果详情">
-          <template v-if="selected.type === 'resume_diagnosis'"><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-sm text-slate-500">诊断记录只查看，不提供复制或导出。</p><p v-if="selected.diagnosis.overall_score !== null" class="mt-4 text-lg font-semibold">综合分：{{ selected.diagnosis.overall_score }}</p><p v-else class="mt-4 font-semibold">综合分：信息不足，不计算</p><article v-for="dimension in selected.diagnosis.dimensions" :key="dimension.key" class="mt-3 rounded-xl bg-slate-50 p-3"><h3 class="font-semibold">{{ dimension.name }}：{{ dimension.score === null ? '信息不足' : dimension.score }}</h3><p class="mt-1 text-xs text-slate-600">{{ dimension.basis }}</p><ul class="mt-1 list-disc pl-5 text-sm"><li v-for="evidence in dimension.evidence" :key="evidence">{{ evidence }}</li></ul></article><article v-for="issue in selected.diagnosis.issues" :key="`${issue.location}-${issue.problem}`" class="mt-3 border-t pt-3"><p class="text-sm font-semibold">{{ issue.location }} · {{ priorityLabels[issue.priority] }}优先级</p><p class="mt-1 text-sm">{{ issue.problem }}</p><p class="mt-1 text-xs text-slate-600">{{ issue.reason }} {{ issue.suggestion }}</p></article><p class="mt-3 text-xs text-slate-500">{{ selected.diagnosis.disclaimer }}</p></template>
-          <template v-else><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-xs text-slate-500">对比基准：该记录自身输入快照 · 原文版本 {{ selected.raw_revision }}</p><p class="mt-1 text-xs text-slate-500">简历版本：{{ selected.resume_name || currentVersionName || '未命名版本' }}</p><h3 class="mt-4 text-sm font-semibold">输入快照</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ renderOptimizationInput(selected) }}</pre><h3 class="mt-4 text-sm font-semibold">优化结果</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ selected.output }}</pre><div class="mt-3 flex flex-wrap gap-2"><el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button><select v-model="singleExportFormat" aria-label="详情导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button></div></template>
+          <template v-if="isDiagnosisRecord(selected)"><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-sm text-slate-500">诊断记录只查看，不提供复制或导出。</p><p v-if="selected.diagnosis.overall_score !== null" class="mt-4 text-lg font-semibold">综合分：{{ selected.diagnosis.overall_score }}</p><p v-else class="mt-4 font-semibold">综合分：信息不足，不计算</p><article v-for="dimension in selected.diagnosis.dimensions" :key="dimension.key" class="mt-3 rounded-xl bg-slate-50 p-3"><h3 class="font-semibold">{{ dimension.name }}：{{ dimension.score === null ? '信息不足' : dimension.score }}</h3><p class="mt-1 text-xs text-slate-600">{{ dimension.basis }}</p><ul class="mt-1 list-disc pl-5 text-sm"><li v-for="evidence in dimension.evidence" :key="evidence">{{ evidence }}</li></ul></article><article v-for="issue in selected.diagnosis.issues" :key="`${issue.location}-${issue.problem}`" class="mt-3 border-t pt-3"><p class="text-sm font-semibold">{{ issue.location }} · {{ priorityLabels[issue.priority] }}优先级</p><p class="mt-1 text-sm">{{ issue.problem }}</p><p class="mt-1 text-xs text-slate-600">{{ issue.reason }} {{ issue.suggestion }}</p></article><p class="mt-3 text-xs text-slate-500">{{ selected.diagnosis.disclaimer }}</p></template>
+          <template v-else><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-xs text-slate-500">对比基准：该记录自身输入快照 · 原始文本版本 {{ selected.raw_revision }}</p><p class="mt-1 text-xs text-slate-500">简历版本：{{ selected.resume_name || currentVersionName || '未命名版本' }}</p><h3 class="mt-4 text-sm font-semibold">输入快照</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ renderOptimizationInput(selected) }}</pre><h3 class="mt-4 text-sm font-semibold">优化结果</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ selected.output }}</pre><div class="mt-3 flex flex-wrap gap-2"><el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button><select v-model="singleExportFormat" aria-label="详情导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button></div></template>
         </section>
       </aside>
     </div>

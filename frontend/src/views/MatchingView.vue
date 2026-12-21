@@ -367,7 +367,7 @@ function staleLabel(record: MatchingRecord): string {
               <h3 class="mt-1 font-semibold text-slate-900">{{ record.target_snapshot.position_name }}</h3>
               <p class="mt-1 text-sm text-slate-600">
                 综合分：{{ record.matching.overall_score === null ? '信息不足，不计算' : Math.round(record.matching.overall_score) }}
-                · 原文版本 {{ record.raw_revision }}
+                · 原始文本版本 {{ record.raw_revision }}
               </p>
             </div>
             <span
