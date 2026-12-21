@@ -1,8 +1,15 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
+import { acquireLock, releaseLock } from './e2e-lock.mjs'
 
 process.env.API_PROXY_TARGET = 'http://127.0.0.1:18080'
 process.env.MOCK_API = '1'
+
+// E2E 互斥锁（docs/e2e.md）：与 isolated 套件共用一把锁，串行化端口 8002/5173/18080
+if (!(await acquireLock('mock-e2e', { waitSec: Number(process.env.E2E_LOCK_WAIT_SEC || 900) }))) {
+  process.exit(1)
+}
+process.on('exit', () => releaseLock())
 
 // 清理占用 18080 的残留 mock：历史孤儿（Windows 下进程组 kill 失效）或他树
 // 的 mock。node 二次 bind 会 EADDRINUSE 顶掉本次 spawn，测试随后驱动的是
