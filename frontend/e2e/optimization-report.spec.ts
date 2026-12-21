@@ -182,7 +182,8 @@ test('选择全文优化记录并附带诊断导出报告：请求只带所选�
 
   await sourceSelect.selectOption(FULL_RECORD.id)
   const diagnosisSelect = page.getByTestId('report-diagnosis-select')
-  await expect(diagnosisSelect.locator('option', { hasText: '不附带诊断' })).toBeVisible()
+  // <option> 永不参与可见性判定（Playwright 视为 hidden），改断言存在性
+  await expect(diagnosisSelect.locator('option', { hasText: '不附带诊断' })).toHaveCount(1)
   await diagnosisSelect.selectOption(DIAGNOSIS_RECORD.id)
 
   const { name, body } = await readDownload(page, () => page.getByTestId('export-report').click())

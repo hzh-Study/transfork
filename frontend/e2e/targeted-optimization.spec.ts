@@ -185,9 +185,10 @@ targetedFixture('用户可预览并完成岗位定向优化，缺失关键词只
   await expect(preview.getByTestId('targeted-category')).toBeVisible()
   await expect(preview.getByTestId('targeted-strength')).toBeVisible()
   await preview.getByTestId('targeted-category').click()
-  await preview.getByRole('option', { name: '前端开发' }).click()
+  // el-select 选项层 teleport 到 body，不能在对话框作用域内定位
+  await page.getByRole('option', { name: '前端开发' }).click()
   await preview.getByTestId('targeted-strength').click()
-  await preview.getByRole('option', { name: '深度' }).click()
+  await page.getByRole('option', { name: '深度' }).click()
   await preview.getByRole('button', { name: '确认并发送' }).click()
 
   await expect(page.getByText('岗位定向优化记录已保存', { exact: true })).toBeVisible()
@@ -195,8 +196,8 @@ targetedFixture('用户可预览并完成岗位定向优化，缺失关键词只
   await expect(page.getByTestId('targeted-missing-keyword')).toHaveText(['页面开发'])
   await expect(page.getByText('仅作建议，需核实后经确认流程写入')).toBeVisible()
   await expect(page.getByText('只有接受或编辑后的内容才会写入当前简历版本')).toBeVisible()
-  // 成功对话框明确不提供一键套用
-  await expect(page.getByRole('dialog', { name: '确认岗位定向优化' })).toContainText('不会自动写回当前简历')
+  // 成功对话框明确不提供一键套用（成功态文案为「不会被自动覆盖」）
+  await expect(page.getByRole('dialog', { name: '确认岗位定向优化' })).toContainText('不会被自动覆盖')
 
   // 断言可控服务实际收到的请求内容与范围
   expect(targetedService.requests).toHaveLength(1)
@@ -266,9 +267,10 @@ targetedFixture('定向优化建议经逐条确认后才写入并生成修改历
 
   // 打开建议确认面（04 流程），逐条接受
   await page.getByTestId('open-suggestion-review').click()
-  const review = page.getByRole('dialog', { name: /确认 AI 建议|建议确认/ })
+  const review = page.getByRole('dialog', { name: /确认 AI 优化建议|建议确认/ })
   await expect(review).toBeVisible()
-  const item = page.locator('[data-testid^="suggestion-item-work_experience-0-"]').first()
+  // 派生建议的条目索引取决于快照拆条（表头行独立成条时为1），按模块前缀定位
+  const item = page.locator('[data-testid^="suggestion-item-work_experience-"]').first()
   await expect(item).toBeVisible()
   await item.getByRole('button', { name: '接受' }).click()
   await expect(review.getByText('已写入当前简历版本，并生成一条修改历史。')).toBeVisible()

@@ -27,10 +27,15 @@ export async function getCurrentResumeForExport(): Promise<CurrentResumeSource |
 export async function deleteOptimizationRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/optimization-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
 export async function deleteDiagnosisRecord(id: string): Promise<void> { await read<{deleted: boolean}>(await fetch(`${apiBase}/diagnosis-records/${encodeURIComponent(id)}`, { method: 'DELETE' })) }
 export async function deleteCurrentResume(): Promise<void> {
-  const { withStallRetry } = await import('./stall-retry')
-  await withStallRetry(async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' })))
+  // 单次尝试、不重发：该 DELETE 非幂等——响应慢被 stall-retry 超时误判后
+  // 重发，第二次会命中「至少保留一份简历版本」409（首轮其实已删除成功），
+  // 走错误分支吞掉成功 toast（round-6 T4 快照实证）。慢响应由 toast 15s 兜底。
+  await read<{ deleted: boolean }>(await fetch(`${apiBase}/resume/current`, { method: 'DELETE' }))
 }
 export async function clearAllLocalData(): Promise<void> {
-  const { withStallRetry } = await import('./stall-retry')
-  await withStallRetry(async () => read<{ deleted: boolean }>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' })))
+  // 单次尝试、不重发：重发时首请求可能仍在途——race 以第二次响应返回后，
+  // 首次的 clear-all 会晚到并擦掉测试随后新建的数据（final round 级联红实证：
+  // 下游多 spec 状态被清、版本404）。幂等≠可乱序；破坏性请求一律单发，
+  // 慢响应由 toast 15s 兜底。
+  await read<{ deleted: boolean }>(await fetch(`${apiBase}/clear-all`, { method: 'DELETE' }))
 }
