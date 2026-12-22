@@ -160,11 +160,11 @@ test('处理状态：已核实与忽略可标记并附备注，状态是用户�
   await expect(page.getByTestId('risk-status')).toContainText('不代表系统确认问题真实性')
   await expect(page.getByTestId(`risk-state-${exaggId}`)).toHaveText('已核实')
 
-  // 附备注
+  // 附备注（input 的值不在 innerText 里，断言控件值——来自服务端持久化后的响应）
   await page.getByTestId(`risk-note-${exaggId}`).fill('已对照社保记录核对')
   await page.getByTestId(`risk-note-save-${exaggId}`).click()
   await expect(page.getByTestId('risk-status')).toContainText('备注已保存', { timeout: NETWORK_ASSERT_TIMEOUT })
-  await expect(exagg).toContainText('已对照社保记录核对')
+  await expect(page.getByTestId(`risk-note-${exaggId}`)).toHaveValue('已对照社保记录核对')
 
   // 手机号 → 忽略（低风险披露提示由用户自行决定）
   const sensitive = page.locator('[data-testid^="risk-finding-"]').filter({ hasText: '13800000000' })

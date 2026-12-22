@@ -38,13 +38,13 @@ from app.export_documents import (
     optimization_report_blocks,
 )
 from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
-from app.risk_rules import analyze_risks
 from app.identity import (
     IDENTITY_FIELD_KINDS,
     IdentityField,
     kind_label,
     release_identity_fields,
 )
+from app.risk_rules import analyze_risks
 from app.template_rules import (
     TemplateRuleError,
     build_export_definition,
