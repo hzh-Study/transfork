@@ -38,6 +38,7 @@ MVP_DDL = (
 )
 
 ALL_TABLES = (
+    "instance_lock",
     "generation_tasks",
     "optimization_records",
     "diagnosis_records",

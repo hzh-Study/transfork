@@ -6,6 +6,7 @@ import ResultsView from './views/ResultsView.vue'
 import MatchingView from './views/MatchingView.vue'
 import AtsCheckView from './views/AtsCheckView.vue'
 import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
+import InstanceSettingsView from './views/InstanceSettingsView.vue'
 
 export default createRouter({
   history: createWebHistory(),
@@ -16,6 +17,7 @@ export default createRouter({
     { path: '/targeted-optimization', name: 'targeted-optimization', component: TargetedOptimizationView },
     { path: '/ats', name: 'ats-check', component: AtsCheckView },
     { path: '/settings/models', name: 'model-configs', component: ModelConfigsView },
+    { path: '/settings/instance', name: 'instance-settings', component: InstanceSettingsView },
     { path: '/results', name: 'results', component: ResultsView },
   ],
 })

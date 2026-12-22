@@ -48,6 +48,7 @@ async def client():
 
     async with engine.begin() as conn:
         for table in (
+            "instance_lock",
             "generation_tasks",
             "optimization_records",
             "diagnosis_records",
