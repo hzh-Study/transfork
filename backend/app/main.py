@@ -33,8 +33,11 @@ from app.data_crypto import EncryptedBytes, EncryptedText
 from app.export_documents import (
     ats_document_blocks,
     blocks_from_text,
+    blocks_to_markdown,
+    blocks_to_text,
     build_document,
     document_blocks,
+    interview_handbook_blocks,
     meta_blocks,
     optimization_report_blocks,
 )
@@ -4797,6 +4800,38 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         task.output_text = None
         task.record_json = None
         task.error_category = "简历版本已删除"
+    # 面试准备（工单 08 AC10）：随来源简历版本级联删除——记录、题目版本、
+    # 编辑历史、输入快照与档案引用行一并清理
+    interview_ids = (
+        (await session.execute(select(InterviewRecordRow.id).where(InterviewRecordRow.resume_id == version_id)))
+        .scalars()
+        .all()
+    )
+    if interview_ids:
+        slot_ids = (
+            (
+                await session.execute(
+                    select(InterviewQuestionRow.id).where(InterviewQuestionRow.record_id.in_(interview_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if slot_ids:
+            await session.execute(
+                delete(InterviewQuestionVersionRow).where(InterviewQuestionVersionRow.question_id.in_(slot_ids))
+            )
+            await session.execute(delete(InterviewQuestionRow).where(InterviewQuestionRow.id.in_(slot_ids)))
+        await session.execute(
+            delete(InterviewEditHistoryRow).where(InterviewEditHistoryRow.record_id.in_(interview_ids))
+        )
+        await session.execute(
+            delete(CareerEntryReferenceRow).where(
+                CareerEntryReferenceRow.ref_kind == "generation_record",
+                CareerEntryReferenceRow.ref_id.in_([str(item) for item in interview_ids]),
+            )
+        )
+        await session.execute(delete(InterviewRecordRow).where(InterviewRecordRow.id.in_(interview_ids)))
     for model in (
         OptimizationRecordRow,
         DiagnosisRecordRow,
@@ -4899,6 +4934,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             "matching_records": await count_of(MatchingRecordRow),
             "ats_records": await count_of(AtsRecordRow),
             "risk_records": await count_of(RiskRecordRow),
+            "interview_records": await count_of(InterviewRecordRow),
             "tasks": task_count,
             "running_tasks": len(running),
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
@@ -4970,6 +5006,15 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(source_file)
         for identity_field in (await session.execute(select(IdentityFieldRow))).scalars().all():
             await session.delete(identity_field)
+        # 面试准备（工单 08）：清空全部数据一并清理记录、题目、版本与历史
+        for table in (
+            InterviewEditHistoryRow,
+            InterviewQuestionVersionRow,
+            InterviewQuestionRow,
+            InterviewRecordRow,
+        ):
+            for row in (await session.execute(select(table))).scalars().all():
+                await session.delete(row)
         legacy = await current_row(session)
         if legacy is not None:
             await session.delete(legacy)
@@ -8735,5 +8780,1555 @@ async def delete_risk_record(record_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         row, _version = await _load_risk_record(session, record_id)
         await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# 面试准备（V2 工单 08）：基于选定简历/已核实档案/可选岗位目标的 AI 面试手册
+# ---------------------------------------------------------------------------
+
+# 问题类别（spec US89：简历经历追问、行为面试、岗位专业问题、通用问题）
+INTERVIEW_QUESTION_CATEGORIES = ("resume_followup", "behavioral", "professional", "general")
+INTERVIEW_CATEGORY_LABELS: dict[str, str] = {
+    "resume_followup": "简历经历追问",
+    "behavioral": "行为面试",
+    "professional": "岗位专业问题",
+    "general": "通用问题",
+}
+# 面试记录准备进度状态（spec US105：生成中/待整理/已准备；由用户管理）
+INTERVIEW_RECORD_STATUSES = ("generating", "organizing", "ready")
+INTERVIEW_STATUS_LABELS: dict[str, str] = {
+    "generating": "生成中",
+    "organizing": "待整理",
+    "ready": "已准备",
+}
+# 题目版本来源：模型生成 vs 用户编辑（原始模型结果永不被用户编辑改写）
+INTERVIEW_VERSION_SOURCES = ("model", "user_edit")
+
+
+class InterviewInput(BaseModel):
+    """面试准备任务输入（AC1/AC2）：选定简历版本、可选岗位目标、显式已核实档案条目、
+    问题类别与数量上限、用户补充上下文、按次身份放行与未识别内容勾选。"""
+
+    resume_id: int | None = None
+    raw_revision: int
+    structure_revision: int = 1
+    config_id: int
+    job_target_id: int | None = None
+    career_entry_ids: list[int] = Field(default_factory=list)
+    include_unrecognized: bool = False
+    allowed_identity_ids: list[int] = Field(default_factory=list)
+    categories: list[str] = Field(min_length=1)
+    question_count: int = Field(ge=1, le=50)
+    supplementary_context: str = Field(default="", max_length=5_000)
+
+
+class InterviewPreviewInput(InterviewInput):
+    pass
+
+
+class InterviewRequestContext(NamedTuple):
+    """面试预览与创建共享的请求上下文：接收服务 + 固定输入快照 + 实际发送文本。"""
+
+    config: ModelConfigRow
+    resume: ResumeVersionRow
+    snapshot: dict[str, Any]
+    final_text: str
+    identity: dict[str, Any]
+
+
+def render_interview_final_text(snapshot: dict[str, Any]) -> str:
+    """由（已按次过滤身份信息的）输入快照渲染实际发送给模型服务的最终文本。
+
+    预览与任务创建走同一渲染器：预览看到的最终文本与真正外发的内容逐字节一致。
+    """
+    lines: list[str] = []
+    for section in snapshot.get("sections") or []:
+        title = section.get("title") or section.get("type") or ""
+        lines.append(f"## {title}")
+        lines.append("\n".join(entry for entry in section.get("entries") or [] if entry))
+        lines.append("")
+    career_entries = snapshot.get("career_entries") or []
+    if career_entries:
+        lines.append("## 职业档案条目（已核实）")
+        for entry in career_entries:
+            head = str(entry.get("title") or "").strip()
+            org = str(entry.get("org") or "").strip()
+            time_range = "～".join(
+                p for p in (str(entry.get("time_start") or ""), str(entry.get("time_end") or "")) if p
+            )
+            meta = "｜".join(p for p in (org, time_range) if p)
+            lines.append(f"### {head}" + (f"（{meta}）" if meta else ""))
+            body = str(entry.get("body") or "").strip()
+            if body:
+                lines.append(body)
+            evidence = str(entry.get("evidence") or "").strip()
+            if evidence:
+                lines.append(f"证据：{evidence}")
+            lines.append("")
+    target = snapshot.get("job_target")
+    if target:
+        lines.append("## 岗位目标")
+        position = str(target.get("position_name") or "").strip()
+        company = str(target.get("company") or "").strip()
+        if position:
+            lines.append(f"职位：{position}")
+        if company:
+            lines.append(f"公司：{company}")
+        jd = str(target.get("jd") or "").strip()
+        if jd:
+            lines.append("JD：")
+            lines.append(jd)
+        lines.append("")
+    for segment in snapshot.get("unrecognized_segments") or []:
+        lines.append("## 未识别内容")
+        lines.append(segment)
+        lines.append("")
+    supplementary = str(snapshot.get("supplementary_context") or "").strip()
+    if supplementary:
+        lines.append("## 用户补充上下文")
+        lines.append(supplementary)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+async def interview_request_context(
+    session: AsyncSession, payload: InterviewInput, *, require_outbound_confirmation: bool = True
+) -> InterviewRequestContext:
+    """面试预览/创建共享校验与快照构建（AC1/AC2/AC4）。
+
+    输入范围（spec「面试准备只允许使用…」）：当前有效结构化简历 + 显式选择的
+    已核实档案条目 + 可选岗位目标 + 用户补充上下文 + 用户按次放行的身份字段；
+    未识别内容仅在主动勾选后进入。身份信息默认过滤，逐字段放行的结果随
+    快照与预览一并返回。
+    """
+    if not set(payload.categories) <= set(INTERVIEW_QUESTION_CATEGORIES):
+        raise HTTPException(
+            status_code=422,
+            detail=f"问题类别无效：仅支持 {'、'.join(INTERVIEW_CATEGORY_LABELS[c] for c in INTERVIEW_QUESTION_CATEGORIES)}。",
+        )
+    config = await find_model_config(session, payload.config_id)
+    if payload.resume_id is None:
+        resume = await selected_version_row(session)
+    else:
+        resume = await session.get(ResumeVersionRow, payload.resume_id)
+    if config is None or not config.api_key_ciphertext:
+        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+    if not config.is_selected:
+        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起面试准备。")
+    if resume_unusable(resume, payload.raw_revision):
+        raise HTTPException(
+            status_code=409, detail="当前简历版本已过期、未保存或未解析，请重新加载后再预览或发起面试准备。"
+        )
+    if resume.structure_revision != payload.structure_revision:
+        raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起面试准备。")
+    if require_outbound_confirmation and config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+
+    # 已核实档案条目：仅显式选择的条目进入输入；缺失 404、未核实 422（AC1 闸门）
+    career_entries: list[dict[str, Any]] = []
+    if payload.career_entry_ids:
+        rows = (
+            (await session.execute(select(CareerEntryRow).where(CareerEntryRow.id.in_(set(payload.career_entry_ids)))))
+            .scalars()
+            .all()
+        )
+        by_id = {row.id: row for row in rows}
+        for entry_id in payload.career_entry_ids:
+            row = by_id.get(entry_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="档案条目不存在。")
+            if row.status != "verified":
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"档案条目「{row.title or row.id}」未核实，只有已核实条目可进入面试输入。",
+                )
+            career_entries.append(
+                {
+                    "id": row.id,
+                    "entry_type": row.entry_type,
+                    "title": row.title,
+                    "body": row.body,
+                    "time_start": row.time_start,
+                    "time_end": row.time_end,
+                    "org": row.org,
+                    "tags": json.loads(row.tags) if row.tags else [],
+                    "evidence": row.evidence,
+                }
+            )
+
+    job_target: dict[str, Any] | None = None
+    if payload.job_target_id is not None:
+        target = await session.get(JobTargetRow, payload.job_target_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="岗位目标不存在。")
+        if target.resume_id != resume.id:
+            raise HTTPException(status_code=409, detail="岗位目标不属于当前简历版本，请重新选择。")
+        job_target = {
+            "id": target.id,
+            "position_name": target.position_name,
+            "jd": target.jd,
+            "company": target.company,
+        }
+
+    identity_rows = (await session.execute(select(IdentityFieldRow).order_by(IdentityFieldRow.id))).scalars().all()
+    identity_fields = [
+        IdentityField(id=row.id, kind=row.kind, value=row.value, label=row.label) for row in identity_rows
+    ]
+    allowed_ids = set(payload.allowed_identity_ids)
+
+    parsed = json.loads(resume.parsed_json or "{}")
+    raw_sections = []
+    for section in parsed.get("sections") or []:
+        entries = section.get("entries") or []
+        raw_sections.append(
+            {
+                "type": section.get("type"),
+                "title": section.get("title"),
+                "order": section.get("order"),
+                "entries": [str(entry) for entry in entries],
+            }
+        )
+    unrecognized: list[str] = []
+    if payload.include_unrecognized:
+        unrecognized = [str(segment) for segment in parsed.get("unrecognizedSegments") or []]
+
+    # 按次逐字段放行：每个文本片段独立过滤，放行/过滤结果取并集；
+    # 过滤后的片段同时进入结构化快照与最终文本，快照即实际发送内容。
+    released: set[int] = set()
+    filtered: set[int] = set()
+
+    def filter_piece(text: str) -> str:
+        result = release_identity_fields(text, identity_fields, allowed_ids=allowed_ids)
+        released.update(result.released)
+        filtered.update(result.filtered)
+        return result.text
+
+    sections = [
+        {**section, "entries": [filter_piece(entry) for entry in section["entries"]]} for section in raw_sections
+    ]
+    career_snapshot = [
+        {
+            **entry,
+            **{
+                key: (
+                    filter_piece(str(entry[key]))
+                    if isinstance(entry.get(key), str) and entry.get(key)
+                    else entry.get(key)
+                )
+                for key in ("title", "body", "org", "evidence")
+            },
+        }
+        for entry in career_entries
+    ]
+    target_snapshot = None
+    if job_target is not None:
+        target_snapshot = {
+            **job_target,
+            **{
+                key: (filter_piece(str(job_target[key])) if job_target.get(key) else job_target.get(key))
+                for key in ("position_name", "jd", "company")
+            },
+        }
+    unrecognized_filtered = [filter_piece(segment) for segment in unrecognized]
+    supplementary_filtered = filter_piece(payload.supplementary_context) if payload.supplementary_context else ""
+
+    identity_report_fields = [
+        {
+            "id": field.id,
+            "kind": field.kind,
+            "label": field.display_label,
+            "released": field.id in released,
+            "filtered": field.id in filtered,
+        }
+        for field in identity_fields
+    ]
+
+    snapshot: dict[str, Any] = {
+        "scope": "interview_preparation",
+        "sections": sections,
+        "career_entries": career_snapshot,
+        "job_target": target_snapshot,
+        "unrecognized_segments": unrecognized_filtered,
+        "supplementary_context": supplementary_filtered,
+        "categories": list(payload.categories),
+        "question_count": payload.question_count,
+        "include_unrecognized": payload.include_unrecognized,
+        "identity": {
+            "released": sorted(released),
+            "filtered": sorted(filtered),
+            "selected": build_identity_snapshot(identity_fields, allowed_ids),
+        },
+    }
+    final_text = render_interview_final_text(snapshot)
+    snapshot["final_text"] = final_text
+    identity_report = {
+        "released": sorted(released),
+        "filtered": sorted(filtered),
+        "fields": identity_report_fields,
+    }
+    return InterviewRequestContext(config, resume, snapshot, final_text, identity_report)
+
+
+def interview_service_view(config: ModelConfigRow) -> dict[str, Any]:
+    """预览/创建响应中的接收服务视图（AC4：配置名称 + Base URL + 模型名称）。"""
+    return {
+        "config_id": config.id,
+        "name": config.name,
+        "base_url": config.base_url,
+        "model_name": config.model_name,
+        "config_revision": config.config_revision,
+    }
+
+
+@app.post("/api/interview-preview")
+async def preview_interview(payload: InterviewPreviewInput) -> dict[str, Any]:
+    """生成前预览（AC4）：实际资料、身份字段过滤结果、接收服务与最终文本。"""
+    async with SessionFactory() as session:
+        context = await interview_request_context(session, payload, require_outbound_confirmation=False)
+        return {
+            "input_snapshot": context.snapshot,
+            "final_text": context.final_text,
+            "identity": context.identity,
+            "service": interview_service_view(context.config),
+            "raw_revision": context.resume.raw_revision,
+            "structure_revision": context.resume.structure_revision,
+        }
+
+
+@app.post("/api/interview-tasks")
+async def create_interview_task(payload: InterviewInput) -> dict[str, Any]:
+    """创建面试准备任务（整份生成，mode=full）：POST 建行，start 后才外发（V1 任务契约）。"""
+    async with SessionFactory() as session:
+        context = await interview_request_context(session, payload)
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="interview_preparation",
+            resume_id=context.resume.id,
+            raw_revision=context.resume.raw_revision,
+            config_id=context.config.id,
+            config_revision=context.config.config_revision,
+            input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
+            operation_params=json.dumps(
+                {
+                    # mode=full：成功创建新面试记录；单题重生成走 mode=single_question
+                    "mode": "full",
+                    "structure_revision": context.resume.structure_revision,
+                    "categories": list(payload.categories),
+                    "question_count": payload.question_count,
+                    "supplementary_context": payload.supplementary_context,
+                    "include_unrecognized": payload.include_unrecognized,
+                    "allowed_identity_ids": sorted(set(payload.allowed_identity_ids)),
+                    "career_entry_ids": list(payload.career_entry_ids),
+                    "job_target_id": payload.job_target_id,
+                    # 工单 11 模板快照挂点：默认无模板，后续在本参数附加 template_snapshot
+                    "template_snapshot": None,
+                },
+                ensure_ascii=False,
+            ),
+            # 绑定岗位目标：目标删除时取消/清理在途任务（工单 07 动态级联按列发现）；
+            # 已完成面试记录存于 interview_records（无绑定列），按规格保留并标记基于旧目标
+            job_target_id=payload.job_target_id,
+        )
+        session.add(task)
+        await session.commit()
+        return {
+            "task_id": task_id,
+            "input_snapshot": context.snapshot,
+            "final_text": context.final_text,
+            "identity": context.identity,
+            "service": interview_service_view(context.config),
+            "config_revision": context.config.config_revision,
+            "status": "created",
+        }
+
+
+class InterviewRecordRow(Base):
+    """面试准备记录（GLOSSARY「面试准备记录」）：一次完整成功的面试手册生成结果。
+
+    保存创建时的简历版本（resume_id + raw/structure revision）、输入快照、岗位
+    目标快照、生成参数与来源状态。题目、题目版本与编辑历史存独立表，随本记录
+    删除级联清理。用户编辑只新增版本/历史，不改写原始模型结果与输入快照；
+    来源简历/岗位目标变化只在读取时标记基于旧内容（AC8）。
+    """
+
+    __tablename__ = "interview_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    # 输入快照：实际发送内容（含 final_text）+ 所选资料 + 身份字段选择与过滤结果
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 岗位目标快照（可空 = 通用面试准备）；目标删除/修改不删本记录，只标记基于旧目标
+    target_snapshot: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    generation_params: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 原始模型建议不可变；用户编辑只改 advice_current，历史可恢复
+    advice_original: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    advice_current: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 准备进度（生成中/待整理/已准备），由用户管理，不由系统评估质量
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="organizing")
+    config_id: Mapped[int] = mapped_column(nullable=False)
+    config_revision: Mapped[int] = mapped_column(nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class InterviewQuestionRow(Base):
+    """题目槽位：同一道题的全部版本挂在本行下；删除为软删除（历史可恢复）。"""
+
+    __tablename__ = "interview_questions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    record_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    order_index: Mapped[int] = mapped_column(nullable=False)
+    deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    current_version_id: Mapped[int | None] = mapped_column(nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class InterviewQuestionVersionRow(Base):
+    """题目版本：source=model 为原始模型输出（不可变），source=user_edit 为用户编辑。
+
+    单题重生成产生新的 model 版本但不改 current_version_id（候选不覆盖用户编辑，
+    AC6）；用户显式选择版本才切换当前版本（AC7）。
+    """
+
+    __tablename__ = "interview_question_versions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    question_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(nullable=False)
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    # JSON：{question, star_points, reference_answer, needs_more_info}
+    content: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class InterviewEditHistoryRow(Base):
+    """面试记录编辑历史：编辑/删除/恢复/选择版本逐条留痕，restore_state 可整体回放。"""
+
+    __tablename__ = "interview_edit_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    record_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    question_id: Mapped[int | None] = mapped_column(nullable=True)
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    summary: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 回放目标状态（JSON）：{question_id, deleted, current_version_id} 或 {advice}
+    restore_state: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+def interview_system_prompt() -> str:
+    """面试准备系统提示词：事实边界 + 四类问题 + 固定 JSON 输出形状。"""
+    return (
+        "你是面试准备教练。只根据用户提供的输入资料（结构化简历、已核实职业档案条目、"
+        "岗位目标、用户补充上下文）生成面试准备内容。"
+        "严禁编造输入中没有依据的事实、数字、时间、职责、技能或成果；"
+        "资料不足时把对应 STAR 要点或参考回答写为“待补充”，并把 needs_more_info 设为 true，绝不补造事实。"
+        "问题类别只能是 resume_followup（简历经历追问）、behavioral（行为面试）、"
+        "professional（岗位专业问题）、general（通用问题）。"
+        '严格返回 JSON：{"questions": [{"category": "...", "question": "...", '
+        '"star_points": ["..."], "reference_answer": "...", "needs_more_info": false}], '
+        '"advice": "面试准备建议"}。'
+        "star_points 按 STAR（情境、任务、行动、结果）给出可在输入资料中核对的要点；"
+        "只生成用户所选类别与数量上限内的问题。"
+    )
+
+
+def extract_json_interview(content: str) -> dict[str, Any]:
+    """解析并校验面试准备 JSON 输出；格式不符抛 ValueError（固定文案，可安全入 error_category）。"""
+    parsed = parse_fenced_json(content)
+    questions = parsed.get("questions")
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("面试结果必须包含问题清单。")
+    normalized: list[dict[str, Any]] = []
+    for item in questions:
+        if not isinstance(item, dict):
+            raise ValueError("问题清单的每一项都必须是对象。")
+        category = item.get("category")
+        if category not in INTERVIEW_QUESTION_CATEGORIES:
+            raise ValueError("问题类别无效。")
+        question = item.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("每道问题都必须有题干。")
+        star_points = item.get("star_points")
+        if not isinstance(star_points, list) or not all(isinstance(point, str) for point in star_points):
+            raise ValueError("每道问题的 STAR 要点必须是文本列表。")
+        answer = item.get("reference_answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("每道问题都必须有参考回答。")
+        normalized.append(
+            {
+                "category": category,
+                "question": question.strip(),
+                "star_points": star_points,
+                "reference_answer": answer,
+                "needs_more_info": bool(item.get("needs_more_info", False)),
+            }
+        )
+    advice = parsed.get("advice")
+    if not isinstance(advice, str) or not advice.strip():
+        advice = "待补充：模型未提供准备建议。"
+    return {"questions": normalized, "advice": advice}
+
+
+def interview_question_content(version: InterviewQuestionVersionRow) -> dict[str, Any]:
+    try:
+        return json.loads(version.content)
+    except (TypeError, ValueError):
+        return {}
+
+
+def serialize_interview_version(
+    version: InterviewQuestionVersionRow, *, current_version_id: int | None
+) -> dict[str, Any]:
+    return {
+        "id": version.id,
+        "seq": version.seq,
+        "source": version.source,
+        "content": interview_question_content(version),
+        "is_current": version.id == current_version_id,
+        "created_at": version.created_at,
+    }
+
+
+async def interview_questions_of(session: AsyncSession, record_id: str) -> list[dict[str, Any]]:
+    """记录下的题目（含删除项）与全部版本；current_version 指向用户选定版本。"""
+    slots = (
+        (
+            await session.execute(
+                select(InterviewQuestionRow)
+                .where(InterviewQuestionRow.record_id == record_id)
+                .order_by(InterviewQuestionRow.order_index.asc(), InterviewQuestionRow.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    questions: list[dict[str, Any]] = []
+    for slot in slots:
+        versions = (
+            (
+                await session.execute(
+                    select(InterviewQuestionVersionRow)
+                    .where(InterviewQuestionVersionRow.question_id == slot.id)
+                    .order_by(InterviewQuestionVersionRow.seq.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        version_payloads = [
+            serialize_interview_version(version, current_version_id=slot.current_version_id) for version in versions
+        ]
+        current = next((v for v in version_payloads if v["is_current"]), None)
+        questions.append(
+            {
+                "id": slot.id,
+                "category": slot.category,
+                "category_label": INTERVIEW_CATEGORY_LABELS.get(slot.category, slot.category),
+                "order_index": slot.order_index,
+                "deleted": slot.deleted,
+                "current_version": current,
+                "versions": version_payloads,
+            }
+        )
+    return questions
+
+
+def serialize_interview_record(
+    row: InterviewRecordRow,
+    *,
+    resume_name: str | None,
+    current_raw_revision: int | None,
+    current_structure_revision: int | None,
+    current_target: JobTargetRow | None,
+) -> dict[str, Any]:
+    """序列化面试记录：快照原样保留，来源变化只在读取时标记基于旧内容/旧目标（AC8）。"""
+    try:
+        target_snapshot = json.loads(row.target_snapshot) if row.target_snapshot else None
+    except (TypeError, ValueError):
+        target_snapshot = None
+    input_stale = (
+        current_raw_revision is None
+        or row.raw_revision != current_raw_revision
+        or (current_structure_revision is not None and row.structure_revision != current_structure_revision)
+    )
+    target_stale = False
+    if target_snapshot:
+        target_stale = current_target is None or any(
+            getattr(current_target, field) != target_snapshot.get(field) for field in ("position_name", "jd", "company")
+        )
+    try:
+        params = json.loads(row.generation_params)
+    except (TypeError, ValueError):
+        params = {}
+    try:
+        snapshot = json.loads(row.input_snapshot)
+    except (TypeError, ValueError):
+        snapshot = {}
+    return {
+        "id": row.id,
+        "task_id": row.task_id,
+        "type": "interview_preparation",
+        "created_at": row.created_at,
+        "resume_id": row.resume_id,
+        "resume_name": resume_name,
+        "raw_revision": row.raw_revision,
+        "structure_revision": row.structure_revision,
+        "config_revision": row.config_revision,
+        "status": row.status,
+        "status_label": INTERVIEW_STATUS_LABELS.get(row.status, row.status),
+        "input_snapshot": snapshot,
+        "target_snapshot": target_snapshot,
+        "generation_params": params,
+        "advice_original": row.advice_original,
+        "advice_current": row.advice_current,
+        "input_stale": input_stale,
+        "target_stale": target_stale,
+    }
+
+
+async def _interview_context_for_stale(
+    session: AsyncSession, row: InterviewRecordRow
+) -> tuple[ResumeVersionRow | None, JobTargetRow | None]:
+    version = await session.get(ResumeVersionRow, row.resume_id)
+    target: JobTargetRow | None = None
+    if row.target_snapshot:
+        try:
+            snapshot_id = json.loads(row.target_snapshot).get("id")
+        except (TypeError, ValueError):
+            snapshot_id = None
+        if snapshot_id is not None:
+            target = await session.get(JobTargetRow, snapshot_id)
+    return version, target
+
+
+@app.get("/api/interview-records")
+async def list_interview_records(resume_id: int | None = None) -> dict[str, Any]:
+    """面试准备记录列表（默认当前选中简历版本），按创建时间倒序；读取时标记旧内容。"""
+    async with SessionFactory() as session:
+        if resume_id is None:
+            selected = await selected_version_row(session)
+            if selected is None:
+                return {"records": [], "resume_id": None, "resume_name": None}
+            version = selected
+        else:
+            version = await session.get(ResumeVersionRow, resume_id)
+            if version is None:
+                return {"records": [], "resume_id": resume_id, "resume_name": None}
+        rows = (
+            (
+                await session.execute(
+                    select(InterviewRecordRow)
+                    .where(InterviewRecordRow.resume_id == version.id)
+                    .order_by(InterviewRecordRow.created_at.desc(), InterviewRecordRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        records = []
+        for row in rows:
+            _, target = await _interview_context_for_stale(session, row)
+            records.append(
+                serialize_interview_record(
+                    row,
+                    resume_name=version.name,
+                    current_raw_revision=version.raw_revision,
+                    current_structure_revision=version.structure_revision,
+                    current_target=target,
+                )
+            )
+        return {"records": records, "resume_id": version.id, "resume_name": version.name}
+
+
+@app.get("/api/interview-records/{record_id}")
+async def get_interview_record(record_id: str) -> dict[str, Any]:
+    """单条面试记录：题目（含版本）、建议、生成参数与来源状态。"""
+    async with SessionFactory() as session:
+        row = await session.get(InterviewRecordRow, record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="面试准备记录不存在。")
+        version, target = await _interview_context_for_stale(session, row)
+        payload = serialize_interview_record(
+            row,
+            resume_name=version.name if version else None,
+            current_raw_revision=version.raw_revision if version else None,
+            current_structure_revision=version.structure_revision if version else None,
+            current_target=target,
+        )
+        payload["questions"] = await interview_questions_of(session, record_id)
+        return {"record": payload}
+
+
+@app.get("/api/interview-tasks/{task_id}")
+async def get_interview_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        config = await session.get(ModelConfigRow, task.config_id)
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "record": json.loads(task.record_json) if task.record_json else None,
+            "error_category": task.error_category,
+            "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "service": config.base_url if config else None,
+            "config_revision": task.config_revision,
+        }
+
+
+@app.get("/api/interview-tasks/{task_id}/events")
+async def stream_interview_task(task_id: str) -> StreamingResponse:
+    async def events():
+        for _ in range(sse_poll_iterations()):
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task is None:
+                    yield 'event: error\ndata: {"category":"任务不存在"}\n\n'
+                    return
+                payload = {
+                    "task_id": task.id,
+                    "status": task.status,
+                    "output": task.output_text if task.status == "running" else None,
+                    "record": json.loads(task.record_json) if task.record_json else None,
+                    "error_category": task.error_category,
+                }
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
+                    return
+            await asyncio.sleep(0.25)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status == "running":
+                set_task_status(task, "timeout")
+                task.output_text = None
+                task.record_json = None
+                task.error_category = "生成任务超时"
+                await session.commit()
+        yield 'event: status\ndata: {"status":"timeout","error_category":"生成任务超时"}\n\n'
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
+@app.post("/api/interview-tasks/{task_id}/start")
+async def start_interview_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
+    asyncio.create_task(run_interview_task(task_id))
+    return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/interview-tasks/{task_id}/cancel")
+async def cancel_interview_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "用户已取消"
+            await session.commit()
+        return {"task_id": task.id, "status": task.status}
+
+
+@app.post("/api/interview-tasks/{task_id}/retry")
+async def retry_interview_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        previous = await session.get(GenerationTaskRow, task_id)
+        return await _retry_failed_task(
+            session,
+            previous,
+            task_types=frozenset({"interview_preparation"}),
+            not_found_detail="找不到可重试的面试准备任务。",
+            not_retryable_detail="只有失败的面试准备任务可以重试。",
+            no_selected_config_detail="请先选择模型配置后再重试面试准备。",
+        )
+
+
+async def _persist_interview_success(
+    session: AsyncSession,
+    task: GenerationTaskRow,
+    snapshot: dict[str, Any],
+    operation_params: dict[str, Any],
+    interview: dict[str, Any],
+) -> str:
+    """完整成功才落库：独立面试记录 + 题目槽位 + 模型版本 + 建议 + 档案引用。
+
+    只在任务仍处 running（未被取消/超时）且来源简历仍存在时写入；简历已删除
+    抛 ValueError 走失败分支，避免孤儿记录（删除级联已先取消在途任务，这里兜竞态）。
+    """
+    resume = await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
+    if resume is None:
+        raise ValueError("简历版本已删除，无法关联面试记录")
+    requested = set(operation_params.get("categories") or INTERVIEW_QUESTION_CATEGORIES)
+    question_count = int(operation_params.get("question_count") or 50)
+    questions = [item for item in interview["questions"] if item["category"] in requested][:question_count]
+    if not questions:
+        raise ValueError("生成结果中没有符合所选类别的问题")
+
+    record_id = uuid.uuid4().hex
+    target = snapshot.get("job_target")
+    record = InterviewRecordRow(
+        id=record_id,
+        task_id=task.id,
+        resume_id=task.resume_id,
+        raw_revision=task.raw_revision,
+        structure_revision=int(operation_params.get("structure_revision") or task.raw_revision),
+        input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+        target_snapshot=json.dumps(target, ensure_ascii=False) if target else None,
+        generation_params=json.dumps(operation_params, ensure_ascii=False),
+        advice_original=interview["advice"],
+        advice_current=interview["advice"],
+        status="organizing",
+        config_id=task.config_id,
+        config_revision=task.config_revision,
+    )
+    session.add(record)
+    for index, item in enumerate(questions):
+        slot = InterviewQuestionRow(
+            record_id=record_id,
+            category=item["category"],
+            order_index=index,
+            deleted=False,
+        )
+        session.add(slot)
+        await session.flush()
+        version = InterviewQuestionVersionRow(
+            question_id=slot.id,
+            seq=1,
+            source="model",
+            content=json.dumps(
+                {
+                    "question": item["question"],
+                    "star_points": item["star_points"],
+                    "reference_answer": item["reference_answer"],
+                    "needs_more_info": item.get("needs_more_info", False),
+                },
+                ensure_ascii=False,
+            ),
+        )
+        session.add(version)
+        await session.flush()
+        slot.current_version_id = version.id
+    # 档案条目引用：删除档案前的引用展示（条目缺失则跳过——快照仍钉住内容）
+    for entry_id in operation_params.get("career_entry_ids") or []:
+        entry = await session.get(CareerEntryRow, entry_id)
+        if entry is not None:
+            session.add(
+                CareerEntryReferenceRow(
+                    entry_id=entry.id,
+                    ref_kind="generation_record",
+                    ref_id=record_id,
+                    ref_label="面试准备记录",
+                    ref_status="active",
+                )
+            )
+    set_task_status(task, "succeeded")
+    task.output_text = None
+    task.record_json = json.dumps(
+        {
+            "id": record_id,
+            "type": "interview_preparation",
+            "raw_revision": task.raw_revision,
+            "structure_revision": record.structure_revision,
+            "question_count": len(questions),
+        },
+        ensure_ascii=False,
+    )
+    return record_id
+
+
+async def run_interview_task(task_id: str) -> None:
+    """面试准备任务 worker（V1 任务生命周期）：完整成功才保存记录，失败/取消丢弃部分输出。"""
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None or task.status != "created":
+            return
+        set_task_status(task, "running")
+        await session.commit()
+        config = await session.get(ModelConfigRow, task.config_id)
+        if config is None:
+            set_task_status(task, "failed")
+            task.error_category = "模型配置已删除"
+            await session.commit()
+            return
+        if config.config_revision != task.config_revision:
+            set_task_status(task, "cancelled")
+            task.error_category = "模型配置在请求发出前已变更，请重新确认并发起面试准备。"
+            await session.commit()
+            return
+        base_url = config.base_url
+        model_name = config.model_name
+        try:
+            api_key = decrypt_api_key(config.api_key_ciphertext)
+        except RuntimeError:
+            set_task_status(task, "failed")
+            task.error_category = "模型凭据不可用"
+            await session.commit()
+            return
+        snapshot = json.loads(task.input_snapshot)
+        operation_params = json.loads(task.operation_params or "{}")
+        final_text = str(snapshot.get("final_text") or render_interview_final_text(snapshot))
+        request_body = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": interview_system_prompt()},
+                {"role": "user", "content": final_text},
+            ],
+            "stream": True,
+        }
+    try:
+        content_parts: list[str] = []
+        completed = False
+        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            ) as response:
+                if response.is_error:
+                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
+                    raise ValueError(category)
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        completed = True
+                        break
+                    chunk = json.loads(data)
+                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                    if isinstance(delta, str):
+                        content_parts.append(delta)
+                        async with SessionFactory() as session:
+                            task = await session.get(GenerationTaskRow, task_id)
+                            if task is None or task.status in {"cancelled", "timeout"}:
+                                return
+                            if task.status == "running":
+                                task.output_text = "".join(content_parts)
+                                await session.commit()
+        if not completed:
+            raise ValueError("模型未发送完成信号")
+        interview = extract_json_interview("".join(content_parts))
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            config = await session.get(ModelConfigRow, task.config_id) if task else None
+            if task is None or task.status in {"cancelled", "succeeded", "timeout"}:
+                return
+            if config is None or config.config_revision != task.config_revision:
+                set_task_status(task, "failed")
+                task.error_category = "模型配置已变更，请重新发起任务"
+                task.output_text = None
+                task.record_json = None
+            else:
+                snapshot = json.loads(task.input_snapshot)
+                operation_params = json.loads(task.operation_params or "{}")
+                if operation_params.get("mode") == "single_question":
+                    await _persist_interview_single_success(session, task, operation_params, interview)
+                else:
+                    await _persist_interview_success(session, task, snapshot, operation_params, interview)
+            await session.commit()
+    except httpx.TimeoutException:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+    except ValueError as error:
+        # ValueError 全部为固定文案（校验规则/完成信号/HTTP 类别），不含简历正文与密钥
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = str(error) or "模型返回的面试结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+    except httpx.HTTPError:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型返回的面试结果不完整或格式不可用"
+                task.record_json = None
+                task.output_text = None
+                await session.commit()
+
+
+class InterviewQuestionEditInput(BaseModel):
+    """编辑题目：只提交需要修改的字段；未提交字段沿用当前版本（部分编辑）。"""
+
+    question: str | None = Field(default=None, max_length=2_000)
+    star_points: list[str] | None = Field(default=None, max_length=50)
+    reference_answer: str | None = Field(default=None, max_length=20_000)
+
+
+class InterviewRecordStatusInput(BaseModel):
+    status: str = Field(max_length=20)
+
+
+class InterviewAdviceInput(BaseModel):
+    advice: str = Field(max_length=20_000)
+
+
+async def _load_interview_record(session: AsyncSession, record_id: str) -> InterviewRecordRow:
+    row = await session.get(InterviewRecordRow, record_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="面试准备记录不存在。")
+    return row
+
+
+async def _load_interview_question(session: AsyncSession, record_id: str, question_id: int) -> InterviewQuestionRow:
+    slot = await session.get(InterviewQuestionRow, question_id)
+    if slot is None or slot.record_id != record_id:
+        raise HTTPException(status_code=404, detail="题目不存在。")
+    return slot
+
+
+async def serialize_interview_question(session: AsyncSession, slot: InterviewQuestionRow) -> dict[str, Any]:
+    """单个题目槽位的序列化（列表与单题操作响应共用）。"""
+    versions = (
+        (
+            await session.execute(
+                select(InterviewQuestionVersionRow)
+                .where(InterviewQuestionVersionRow.question_id == slot.id)
+                .order_by(InterviewQuestionVersionRow.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    version_payloads = [
+        serialize_interview_version(version, current_version_id=slot.current_version_id) for version in versions
+    ]
+    current = next((v for v in version_payloads if v["is_current"]), None)
+    return {
+        "id": slot.id,
+        "category": slot.category,
+        "category_label": INTERVIEW_CATEGORY_LABELS.get(slot.category, slot.category),
+        "order_index": slot.order_index,
+        "deleted": slot.deleted,
+        "current_version": current,
+        "versions": version_payloads,
+    }
+
+
+def add_interview_history(
+    session: AsyncSession,
+    record_id: str,
+    *,
+    question_id: int | None,
+    action: str,
+    summary: str,
+    restore_state: dict[str, Any],
+) -> InterviewEditHistoryRow:
+    """追加一条编辑历史（编辑/删除/选择/恢复/改建议逐条留痕，可整体回放）。"""
+    entry = InterviewEditHistoryRow(
+        record_id=record_id,
+        question_id=question_id,
+        action=action,
+        summary=summary,
+        restore_state=json.dumps(restore_state, ensure_ascii=False),
+    )
+    session.add(entry)
+    return entry
+
+
+async def next_interview_version_seq(session: AsyncSession, question_id: int) -> int:
+    result = await session.execute(
+        select(InterviewQuestionVersionRow.seq)
+        .where(InterviewQuestionVersionRow.question_id == question_id)
+        .order_by(InterviewQuestionVersionRow.seq.desc())
+        .limit(1)
+    )
+    current = result.scalar_one_or_none()
+    return (current or 0) + 1
+
+
+async def _selected_model_config(session: AsyncSession, *, operation: str) -> ModelConfigRow:
+    """当前选定模型配置（含 API Key 与外发确认）；面试任务族共享校验。"""
+    selected = (
+        await session.execute(select(ModelConfigRow).where(ModelConfigRow.is_selected.is_(True)))
+    ).scalar_one_or_none()
+    if selected is None:
+        raise HTTPException(status_code=409, detail=f"请先选择当前模型配置后再{operation}。")
+    if not selected.api_key_ciphertext:
+        raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再操作。")
+    if selected.consented_base_url != selected.base_url:
+        raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再操作。")
+    return selected
+
+
+@app.post("/api/interview-records/{record_id}/questions/{question_id}/regenerate")
+async def regenerate_interview_question(record_id: str, question_id: int) -> dict[str, Any]:
+    """单题重生成（AC6）：以记录固定的输入快照创建新任务；成功后产生新候选版本，
+    不改写用户编辑、不切换当前版本。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        slot = await _load_interview_question(session, record_id, question_id)
+        if slot.deleted:
+            raise HTTPException(status_code=409, detail="题目已删除，请先恢复后再重新生成。")
+        config = await _selected_model_config(session, operation="重新生成题目")
+        params = json.loads(record.generation_params or "{}")
+        params["mode"] = "single_question"
+        params["record_id"] = record.id
+        params["question_id"] = slot.id
+        job_target_id: int | None = None
+        if record.target_snapshot:
+            try:
+                job_target_id = json.loads(record.target_snapshot).get("id")
+            except (TypeError, ValueError):
+                job_target_id = None
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="interview_preparation",
+            resume_id=record.resume_id,
+            raw_revision=record.raw_revision,
+            config_id=config.id,
+            config_revision=config.config_revision,
+            # 固定输入快照：单题重生成重放记录创建时的外发内容（V1 语义）
+            input_snapshot=record.input_snapshot,
+            operation_params=json.dumps(params, ensure_ascii=False),
+            job_target_id=job_target_id,
+        )
+        session.add(task)
+        await session.commit()
+        snapshot = json.loads(record.input_snapshot or "{}")
+        return {
+            "task_id": task_id,
+            "status": "created",
+            "question_id": slot.id,
+            "input_snapshot": snapshot,
+            "final_text": snapshot.get("final_text"),
+            "service": config.base_url,
+            "config_revision": config.config_revision,
+        }
+
+
+@app.post("/api/interview-records/{record_id}/questions/{question_id}/edit")
+async def edit_interview_question(
+    record_id: str, question_id: int, payload: InterviewQuestionEditInput
+) -> dict[str, Any]:
+    """编辑题目（AC7/AC8）：生成 user_edit 版本并设为当前；原始模型版本与输入快照不变。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        slot = await _load_interview_question(session, record_id, question_id)
+        if slot.deleted:
+            raise HTTPException(status_code=409, detail="题目已删除，请先恢复后再编辑。")
+        if slot.current_version_id is None:
+            raise HTTPException(status_code=409, detail="当前没有可编辑的题目版本。")
+        provided = payload.model_fields_set
+        if not provided:
+            raise HTTPException(status_code=422, detail="没有需要保存的修改。")
+        base_version = await session.get(InterviewQuestionVersionRow, slot.current_version_id)
+        if base_version is None:
+            raise HTTPException(status_code=409, detail="当前题目版本不存在，请刷新后重试。")
+        content = interview_question_content(base_version)
+        if "question" in provided:
+            question_text = (payload.question or "").strip()
+            if not question_text:
+                raise HTTPException(status_code=422, detail="题干不能为空。")
+            content["question"] = question_text
+        if "star_points" in provided:
+            points = payload.star_points
+            if points is None or not all(isinstance(point, str) for point in points):
+                raise HTTPException(status_code=422, detail="STAR 要点必须是文本列表。")
+            content["star_points"] = points
+        if "reference_answer" in provided:
+            answer = (payload.reference_answer or "").strip()
+            if not answer:
+                raise HTTPException(status_code=422, detail="参考回答不能为空。")
+            content["reference_answer"] = answer
+        restore_state = {
+            "question_id": slot.id,
+            "deleted": slot.deleted,
+            "current_version_id": slot.current_version_id,
+        }
+        version = InterviewQuestionVersionRow(
+            question_id=slot.id,
+            seq=await next_interview_version_seq(session, slot.id),
+            source="user_edit",
+            content=json.dumps(content, ensure_ascii=False),
+        )
+        session.add(version)
+        await session.flush()
+        slot.current_version_id = version.id
+        add_interview_history(
+            session,
+            record.id,
+            question_id=slot.id,
+            action="edit_question",
+            summary=f"编辑题目：{str(content.get('question') or '')[:40]}",
+            restore_state=restore_state,
+        )
+        await session.commit()
+        await session.refresh(slot)
+        return {"question": await serialize_interview_question(session, slot)}
+
+
+@app.post("/api/interview-records/{record_id}/questions/{question_id}/delete")
+async def delete_interview_question(record_id: str, question_id: int) -> dict[str, Any]:
+    """删除题目（AC7）：软删除并留历史，可经历史恢复。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        slot = await _load_interview_question(session, record_id, question_id)
+        if slot.deleted:
+            raise HTTPException(status_code=409, detail="题目已删除。")
+        restore_state = {
+            "question_id": slot.id,
+            "deleted": False,
+            "current_version_id": slot.current_version_id,
+        }
+        slot.deleted = True
+        add_interview_history(
+            session,
+            record.id,
+            question_id=slot.id,
+            action="delete_question",
+            summary="删除题目",
+            restore_state=restore_state,
+        )
+        await session.commit()
+        await session.refresh(slot)
+        return {"question": await serialize_interview_question(session, slot)}
+
+
+@app.post("/api/interview-records/{record_id}/questions/{question_id}/versions/{version_id}/select")
+async def select_interview_question_version(record_id: str, question_id: int, version_id: int) -> dict[str, Any]:
+    """选择当前题目版本（AC7）：复制与导出以选定版本为准；切换留历史可回放。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        slot = await _load_interview_question(session, record_id, question_id)
+        version = await session.get(InterviewQuestionVersionRow, version_id)
+        if version is None or version.question_id != slot.id:
+            raise HTTPException(status_code=404, detail="题目版本不存在。")
+        if slot.current_version_id == version.id:
+            return {"question": await serialize_interview_question(session, slot)}
+        restore_state = {
+            "question_id": slot.id,
+            "deleted": slot.deleted,
+            "current_version_id": slot.current_version_id,
+        }
+        slot.current_version_id = version.id
+        add_interview_history(
+            session,
+            record.id,
+            question_id=slot.id,
+            action="select_version",
+            summary=f"选择题目版本 v{version.seq}",
+            restore_state=restore_state,
+        )
+        await session.commit()
+        await session.refresh(slot)
+        return {"question": await serialize_interview_question(session, slot)}
+
+
+@app.get("/api/interview-records/{record_id}/history")
+async def list_interview_record_history(record_id: str) -> dict[str, Any]:
+    """编辑历史列表（按时间正序）：编辑/删除/选择/恢复/改建议逐条可查。"""
+    async with SessionFactory() as session:
+        await _load_interview_record(session, record_id)
+        entries = (
+            (
+                await session.execute(
+                    select(InterviewEditHistoryRow)
+                    .where(InterviewEditHistoryRow.record_id == record_id)
+                    .order_by(InterviewEditHistoryRow.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            "history": [
+                {
+                    "id": entry.id,
+                    "question_id": entry.question_id,
+                    "action": entry.action,
+                    "summary": entry.summary,
+                    "created_at": entry.created_at,
+                }
+                for entry in entries
+            ]
+        }
+
+
+@app.post("/api/interview-records/{record_id}/history/{history_id}/restore")
+async def restore_interview_record_history(record_id: str, history_id: int) -> dict[str, Any]:
+    """恢复历史状态（AC7）：整体回放该条历史的 restore_state；恢复动作自身留痕可撤销。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        entry = await session.get(InterviewEditHistoryRow, history_id)
+        if entry is None or entry.record_id != record_id:
+            raise HTTPException(status_code=404, detail="编辑历史不存在。")
+        try:
+            state = json.loads(entry.restore_state)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=409, detail="该历史条目不可恢复。") from error
+
+        if "advice" in state:
+            undo_state: dict[str, Any] = {"advice": record.advice_current}
+            record.advice_current = state.get("advice")
+            summary = "恢复准备建议"
+            question_id: int | None = None
+        else:
+            slot = await session.get(InterviewQuestionRow, state.get("question_id"))
+            if slot is None or slot.record_id != record.id:
+                raise HTTPException(status_code=404, detail="历史关联的题目不存在。")
+            undo_state = {
+                "question_id": slot.id,
+                "deleted": slot.deleted,
+                "current_version_id": slot.current_version_id,
+            }
+            if "deleted" in state:
+                slot.deleted = bool(state["deleted"])
+            if state.get("current_version_id") is not None:
+                version = await session.get(InterviewQuestionVersionRow, state["current_version_id"])
+                if version is None or version.question_id != slot.id:
+                    raise HTTPException(status_code=409, detail="历史关联的题目版本不存在。")
+                slot.current_version_id = version.id
+            summary = f"恢复历史记录 #{entry.id}"
+            question_id = slot.id
+        add_interview_history(
+            session,
+            record.id,
+            question_id=question_id,
+            action="restore",
+            summary=summary,
+            restore_state=undo_state,
+        )
+        await session.commit()
+        return {"restored": True}
+
+
+@app.patch("/api/interview-records/{record_id}")
+async def update_interview_record_status(record_id: str, payload: InterviewRecordStatusInput) -> dict[str, Any]:
+    """设置准备进度状态（AC7）：生成中/待整理/已准备，由用户管理。"""
+    if payload.status not in INTERVIEW_RECORD_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail="状态无效：仅支持 生成中、待整理、已准备。",
+        )
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        record.status = payload.status
+        await session.commit()
+        await session.refresh(record)
+        version = await session.get(ResumeVersionRow, record.resume_id)
+        _, target = await _interview_context_for_stale(session, record)
+        return {
+            "record": serialize_interview_record(
+                record,
+                resume_name=version.name if version else None,
+                current_raw_revision=version.raw_revision if version else None,
+                current_structure_revision=version.structure_revision if version else None,
+                current_target=target,
+            )
+        }
+
+
+@app.post("/api/interview-records/{record_id}/advice")
+async def edit_interview_advice(record_id: str, payload: InterviewAdviceInput) -> dict[str, Any]:
+    """编辑准备建议（AC7/AC8）：只改 advice_current；原始模型建议不可变，历史可恢复。"""
+    advice = payload.advice.strip()
+    if not advice:
+        raise HTTPException(status_code=422, detail="准备建议不能为空。")
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        undo_state = {"advice": record.advice_current}
+        record.advice_current = advice
+        add_interview_history(
+            session,
+            record.id,
+            question_id=None,
+            action="edit_advice",
+            summary="编辑准备建议",
+            restore_state=undo_state,
+        )
+        await session.commit()
+        return {"advice_original": record.advice_original, "advice_current": record.advice_current}
+
+
+async def _persist_interview_single_success(
+    session: AsyncSession,
+    task: GenerationTaskRow,
+    operation_params: dict[str, Any],
+    interview: dict[str, Any],
+) -> None:
+    """单题重生成成功：在原题槽位追加 model 候选版本，不切换当前版本（AC6）。"""
+    record = await session.get(InterviewRecordRow, operation_params.get("record_id") or "")
+    if record is None:
+        raise ValueError("面试记录已删除，无法关联面试结果")
+    slot = await session.get(InterviewQuestionRow, operation_params.get("question_id") or 0)
+    if slot is None or slot.record_id != record.id:
+        raise ValueError("题目不存在，无法关联面试结果")
+    if slot.deleted:
+        raise ValueError("题目已删除，无法写入新版本")
+    item = interview["questions"][0]
+    version = InterviewQuestionVersionRow(
+        question_id=slot.id,
+        seq=await next_interview_version_seq(session, slot.id),
+        source="model",
+        content=json.dumps(
+            {
+                "question": item["question"],
+                "star_points": item["star_points"],
+                "reference_answer": item["reference_answer"],
+                "needs_more_info": item.get("needs_more_info", False),
+            },
+            ensure_ascii=False,
+        ),
+    )
+    session.add(version)
+    await session.flush()
+    # 刻意不改 slot.current_version_id：候选须由用户显式选择，不覆盖用户编辑
+    set_task_status(task, "succeeded")
+    task.output_text = None
+    task.record_json = json.dumps(
+        {
+            "type": "interview_question",
+            "record_id": record.id,
+            "question_id": slot.id,
+            "version_id": version.id,
+        },
+        ensure_ascii=False,
+    )
+
+
+class InterviewHandbookExportPayload(BaseModel):
+    """导出面试手册（AC9）：选定题目 + 必要标识；txt/md/pdf/word 四格式。"""
+
+    record_id: str
+    format: Literal["txt", "md", "pdf", "docx"]
+    question_ids: list[int] | None = None
+    # 用户可取消来源管理字段（spec「导出前显示来源…可取消」）；正文占位不隐藏
+    include_source_meta: bool = True
+
+
+@app.post("/api/exports/interview-handbook")
+async def export_interview_handbook(payload: InterviewHandbookExportPayload) -> Response:
+    """导出选定面试内容为纯文本 / Markdown / PDF / Word。
+
+    只包含选定（未删除）题目的当前版本内容与必要标识；删除的题目、未选中的
+    题目与输入快照都不进入导出文件。
+    """
+    async with SessionFactory() as session:
+        record = await session.get(InterviewRecordRow, payload.record_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="面试准备记录不存在。")
+        questions = await interview_questions_of(session, record.id)
+        selected = [question for question in questions if not question["deleted"]]
+        if payload.question_ids is not None:
+            wanted = set(payload.question_ids)
+            selected = [question for question in selected if question["id"] in wanted]
+        version = await session.get(ResumeVersionRow, record.resume_id)
+        target_label: str | None = None
+        if record.target_snapshot:
+            try:
+                target = json.loads(record.target_snapshot)
+            except (TypeError, ValueError):
+                target = {}
+            position = str(target.get("position_name") or "").strip()
+            company = str(target.get("company") or "").strip()
+            if position and company:
+                target_label = f"{position}（{company}）"
+            elif position or company:
+                target_label = position or company
+        export_questions = []
+        for question in selected:
+            content = question["current_version"]["content"] if question.get("current_version") else {}
+            export_questions.append(
+                {
+                    "category_label": question["category_label"],
+                    "question": content.get("question") or "",
+                    "star_points": content.get("star_points") or [],
+                    "reference_answer": content.get("reference_answer") or "",
+                    "needs_more_info": content.get("needs_more_info", False),
+                }
+            )
+        blocks = interview_handbook_blocks(
+            source_label="面试准备记录",
+            resume_name=version.name if version else "（已删除的简历版本）",
+            status_label=INTERVIEW_STATUS_LABELS.get(record.status, record.status),
+            target_label=target_label,
+            created_at=record.created_at,
+            questions=export_questions,
+            advice=record.advice_current,
+            include_source_meta=payload.include_source_meta,
+        )
+    filename = f"offresume-interview-{record.id[:8]}"
+    if payload.format in {"txt", "md"}:
+        text = blocks_to_text(blocks) if payload.format == "txt" else blocks_to_markdown(blocks)
+        media_type = "text/plain" if payload.format == "txt" else "text/markdown"
+        return Response(
+            content=text.encode("utf-8"),
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
+        )
+    data = build_document(payload.format, blocks)
+    media_type = (
+        "application/pdf"
+        if payload.format == "pdf"
+        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
+    )
+
+
+@app.delete("/api/interview-records/{record_id}")
+async def delete_interview_record(record_id: str) -> dict[str, Any]:
+    """删除面试记录（AC10）：题目版本、编辑历史、输入快照与档案引用一并删除。"""
+    async with SessionFactory() as session:
+        record = await _load_interview_record(session, record_id)
+        slot_ids = (
+            (await session.execute(select(InterviewQuestionRow.id).where(InterviewQuestionRow.record_id == record_id)))
+            .scalars()
+            .all()
+        )
+        if slot_ids:
+            await session.execute(
+                delete(InterviewQuestionVersionRow).where(InterviewQuestionVersionRow.question_id.in_(slot_ids))
+            )
+            await session.execute(delete(InterviewQuestionRow).where(InterviewQuestionRow.id.in_(slot_ids)))
+        await session.execute(delete(InterviewEditHistoryRow).where(InterviewEditHistoryRow.record_id == record_id))
+        await session.execute(
+            delete(CareerEntryReferenceRow).where(
+                CareerEntryReferenceRow.ref_kind == "generation_record",
+                CareerEntryReferenceRow.ref_id == record_id,
+            )
+        )
+        await session.delete(record)
         await session.commit()
         return {"deleted": True}

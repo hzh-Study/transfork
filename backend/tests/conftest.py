@@ -71,6 +71,10 @@ TABLES = (
     "career_entry_references",
     "career_extract_candidates",
     "identity_fields",
+    "interview_records",
+    "interview_questions",
+    "interview_question_versions",
+    "interview_edit_history",
 )
 
 
