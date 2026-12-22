@@ -21,12 +21,14 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, LargeBinary, String, Text, delete, select, text, update
+from sqlalchemy import Boolean, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app import data_crypto, log_scrub
 from app.ats_layout import analyze_with_layout, source_mismatch_hint
 from app.ats_rules import analyze_text_ats
+from app.data_crypto import EncryptedBytes, EncryptedText
 from app.export_documents import (
     ats_document_blocks,
     blocks_from_text,
@@ -36,6 +38,8 @@ from app.export_documents import (
     optimization_report_blocks,
 )
 from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
+
+log_scrub.install()  # 工单 02：日志脱敏工厂，进程内先于任何日志记录安装
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -96,13 +100,16 @@ class ModelConfigRow(Base):
     __tablename__ = "model_configs"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
-    base_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    # 名称/地址/模型名属业务配置内容（工单 02）：库内密文，明文唯一性由应用层
+    # 解密后比对（密文带随机 IV，库内唯一约束对明文不再等价）。
+    name: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    base_url: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # API Key 继续走部署密钥 Fernet（ADR-0003：与字段密文不同层，见工单 12 备份语义）
     api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    model_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    model_name: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     config_revision: Mapped[int] = mapped_column(nullable=False, default=1)
-    consented_base_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    consented_base_url: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
 
 
 class ModelConfigInput(BaseModel):
@@ -153,8 +160,8 @@ class DiagnosisRecordRow(Base):
     resume_id: Mapped[int | None] = mapped_column(nullable=True)
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False)
-    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    diagnosis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    diagnosis_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
@@ -190,9 +197,9 @@ class MatchingRecordRow(Base):
     job_target_id: Mapped[int] = mapped_column(nullable=False)
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False)
-    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    target_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    matching_json: Mapped[str] = mapped_column(Text, nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    target_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    matching_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
@@ -237,13 +244,13 @@ class OptimizationRecordRow(Base):
     resume_id: Mapped[int | None] = mapped_column(nullable=True)
     operation_type: Mapped[str] = mapped_column(String(64), nullable=False)
     raw_revision: Mapped[int] = mapped_column(nullable=False)
-    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    output_text: Mapped[str] = mapped_column(Text, nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    output_text: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False, default=1)
     # 工单 04：建议处理状态独立保存在记录上（JSON：suggestion_id → {state, decided_at}）；
     # input_snapshot / output_text 等原始内容保持不可变。
-    suggestion_states: Mapped[str | None] = mapped_column(Text, nullable=True)
+    suggestion_states: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     # 本记录最近一次写入后的结构版本（ADR-0002 structure_revision）；
     # 用于区分“结构变化仅来自本记录的接受写入”与“外部编辑/重解析/回退”。
     applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
@@ -251,7 +258,7 @@ class OptimizationRecordRow(Base):
     # 与创建时目标快照；job_target_id 绑定列供 07 的动态级联（删除影响计数、
     # 取消在途任务、级联删除）自动发现，无需改其端点。其余优化记录两列为 NULL。
     job_target_id: Mapped[int | None] = mapped_column(nullable=True)
-    target_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_snapshot: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -267,11 +274,11 @@ class GenerationTaskRow(Base):
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     config_id: Mapped[int] = mapped_column(nullable=False)
     config_revision: Mapped[int] = mapped_column(nullable=False)
-    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    operation_params: Mapped[str] = mapped_column(Text, nullable=False)
-    output_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    operation_params: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    output_text: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     error_category: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    record_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    record_json: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     result_deleted_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     terminal_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     # 匹配任务绑定岗位目标（工单 08）：07 的动态级联按此列发现并取消/删除在途任务
@@ -304,10 +311,10 @@ class ResumeRow(Base):
     __tablename__ = "current_resume"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
-    parsed_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_text: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    parsed_json: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_parsed")
-    parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_error: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     raw_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     structure_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
@@ -379,16 +386,16 @@ class ResumeVersionRow(Base):
     __tablename__ = "resume_versions"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    name: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     job_category: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    target_role: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    industry: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    target_role: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    industry: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    company: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    raw_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    parsed_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_text: Mapped[str] = mapped_column(EncryptedText, nullable=False, default="")
+    parsed_json: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_parsed")
-    parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_error: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     raw_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     structure_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
@@ -412,9 +419,9 @@ class ResumeHistoryRow(Base):
     resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
     # 写入后的结构版本（ADR-0002 structure_revision），用于对照与展示
     structure_revision: Mapped[int] = mapped_column(nullable=False)
-    summary: Mapped[str] = mapped_column(String(400), nullable=False)
+    summary: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     # 完整结构化状态：{"sections": [...], "unrecognizedSegments": [...]}（不含原文）
-    state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    state_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -427,11 +434,11 @@ class ResumeSourceFileRow(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     resume_id: Mapped[int] = mapped_column(nullable=False, unique=True)
-    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    filename: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     content_type: Mapped[str] = mapped_column(String(100), nullable=False, default="application/octet-stream")
     size: Mapped[int] = mapped_column(nullable=False)
-    # 20 MB 上限 → LONGBLOB（LargeBinary 长度超过 MEDIUMBLOB 上限时 MySQL 落 LONGBLOB）
-    content: Mapped[bytes] = mapped_column(LargeBinary(MAX_IMPORT_BYTES), nullable=False)
+    # 20 MB 上限 → LONGBLOB（EncryptedBytes 的 impl 长度超过 MEDIUMBLOB 上限时 MySQL 落 LONGBLOB）
+    content: Mapped[bytes] = mapped_column(EncryptedBytes, nullable=False)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -464,9 +471,9 @@ class JobTargetRow(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     resume_id: Mapped[int] = mapped_column(nullable=False)
-    position_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    jd: Mapped[str] = mapped_column(Text, nullable=False)
-    company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    position_name: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    jd: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    company: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -520,14 +527,14 @@ class AtsRecordRow(Base):
     raw_revision: Mapped[int] = mapped_column(nullable=False)
     structure_revision: Mapped[int] = mapped_column(nullable=False)
     # 检测输入快照：{"sections": [...], "unrecognizedSegments": [...]}（无原文）
-    input_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
-    analysis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    analysis_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
     # 版式来源（工单 12）：text_only | retained | temp；名称与指纹用于读取时的旧内容标记
     source_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="text_only")
-    source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_name: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     source_fingerprint: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # 整改处理状态（JSON：remediation_id → {state, decided_at}）
-    remediation_states: Mapped[str | None] = mapped_column(Text, nullable=True)
+    remediation_states: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     # 本记录最近一次整改写入后的结构版本（同工单 04 applied_structure_revision）
     applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[str] = mapped_column(
@@ -772,6 +779,13 @@ async def migrate_mvp_single_resume() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # 进程启动语义：先回到“未初始化、无密钥、明文模式”再跑启动迁移——
+    # 同进程复用（测试夹具多次进出 lifespan）不得残留上一轮的解锁材料。
+    global _instance_initialized, _idle_timeout_minutes, _data_migration_done
+    _instance_initialized = False
+    _data_migration_done = False
+    data_crypto.set_plaintext_mode(True)
+    reset_instance_runtime_state()
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
         await connection.exec_driver_sql(
@@ -899,18 +913,28 @@ async def lifespan(_: FastAPI):
                 "UPDATE current_resume SET structure_revision = 0, parsed_from_raw_revision = 0 "
                 "WHERE parse_status != 'parsed' AND parsed_json IS NULL"
             )
+        # 工单 02：instance_lock 增补列（封装数据密钥 + 迁移状态）、密文目标列放宽、
+        # 删 model_configs.name 旧唯一索引（明文唯一性改由应用层解密后比对）。
+        for lock_column, lock_ddl in (
+            ("data_key_wrapped", "TEXT NULL"),
+            ("data_migration_status", "VARCHAR(16) NOT NULL DEFAULT 'migrating'"),
+        ):
+            lock_col = await connection.exec_driver_sql(f"SHOW COLUMNS FROM instance_lock LIKE '{lock_column}'")
+            if lock_col.first() is None:
+                await connection.exec_driver_sql(f"ALTER TABLE instance_lock ADD COLUMN {lock_column} {lock_ddl}")
+        await data_crypto.widen_encrypted_columns(connection)
     # schema 就绪后：执行 MVP→简历版本幂等迁移，再启动即清理一次过期终态任务
     await migrate_mvp_single_resume()
     await purge_expired_tasks()
-    # 工单 01：密码持久在库、解锁材料只在内存——重启后必须重新解锁
-    global _instance_initialized, _idle_timeout_minutes
+    # 工单 01/02：密码与迁移状态持久在库，解锁材料只在内存——重启后必须重新解锁
     async with SessionFactory() as session:
         instance_row = await session.execute(select(InstanceLockRow).where(InstanceLockRow.id == 1))
         instance_row_value = instance_row.scalar_one_or_none()
         _instance_initialized = instance_row_value is not None
         if instance_row_value is not None:
             _idle_timeout_minutes = instance_row_value.idle_timeout_minutes
-    reset_instance_runtime_state()
+            _data_migration_done = instance_row_value.data_migration_status == "done"
+    data_crypto.set_plaintext_mode(not _instance_initialized)
     purge_task = asyncio.create_task(purge_loop())
     yield
     purge_task.cancel()
@@ -918,6 +942,8 @@ async def lifespan(_: FastAPI):
         await purge_task
     except asyncio.CancelledError:
         pass
+    # 关停即清密钥材料：无论同进程复用还是新进程重启，都必须重新解锁
+    reset_instance_runtime_state()
     await engine.dispose()
 
 
@@ -946,6 +972,9 @@ _last_activity_at: datetime | None = None
 _failed_attempts = 0
 _restricted_until: datetime | None = None
 _idle_timeout_minutes = DEFAULT_IDLE_TIMEOUT_MINUTES
+# 存量加密迁移的进程内镜像（真值在 instance_lock.data_migration_status）：
+# False 时闸门只放行状态/解锁等少数端点，拒绝新写入与敏感读取（工单 02 验收 2/3）。
+_data_migration_done = False
 
 # 锁定/未初始化时仍可访问的端点（按 方法+路径 白名单：POST 是设置密码的
 # 初始化入口，PUT 同路径的更换密码必须仍被闸门拦截）。状态与健康检查供
@@ -964,7 +993,12 @@ INSTANCE_PUBLIC_ENDPOINTS = frozenset(
 
 
 class InstanceLockRow(Base):
-    """实例密码校验材料与实例设置的单行表（id 固定为 1）。"""
+    """实例密码校验材料与实例设置的单行表（id 固定为 1）。
+
+    工单 02 增补：data_key_wrapped 是由实例密码派生 KEK 封装的字段数据密钥
+    （信封加密，ADR-0003）；data_migration_status 记录存量业务列加密迁移进度，
+    'migrating' 表示未完成（可能中断待重试），'done' 后才开放读写。
+    """
 
     __tablename__ = "instance_lock"
 
@@ -972,6 +1006,8 @@ class InstanceLockRow(Base):
     password_salt: Mapped[str] = mapped_column(String(64), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     idle_timeout_minutes: Mapped[int] = mapped_column(nullable=False, default=DEFAULT_IDLE_TIMEOUT_MINUTES)
+    data_key_wrapped: Mapped[str | None] = mapped_column(Text, nullable=True)
+    data_migration_status: Mapped[str] = mapped_column(String(16), nullable=False, default="migrating")
 
 
 class InstancePasswordInput(BaseModel):
@@ -1003,12 +1039,16 @@ def _now() -> datetime:
 
 
 def reset_instance_runtime_state() -> None:
-    """进程启动时清空解锁材料与失败计数：重启后所有会话要求重新解锁。"""
+    """进程启动/锁定/销毁时清空解锁材料与失败计数：派生密钥一并清除。
+
+    字段数据密钥（DEK）只在内存，这里 clear 后重新解锁前读不到受保护正文。
+    """
     global _instance_unlocked, _last_activity_at, _failed_attempts, _restricted_until
     _instance_unlocked = False
     _last_activity_at = None
     _failed_attempts = 0
     _restricted_until = None
+    data_crypto.clear_data_key()
 
 
 def _hash_instance_password(password: str, salt: str) -> str:
@@ -1037,6 +1077,17 @@ def _instance_locked_response() -> JSONResponse:
     )
 
 
+def _migration_in_progress_response() -> JSONResponse:
+    """迁移窗口响应：不开放混合/不确定状态的数据继续读写（工单 02 验收 2/3）。"""
+    return JSONResponse(
+        status_code=423,
+        content={
+            "error": "encryption_migration_in_progress",
+            "message": "数据加密迁移进行中，已暂停读写；请稍后重试或重新解锁以继续迁移。",
+        },
+    )
+
+
 def _touch_activity() -> None:
     """受保护端点的成功调用即视为一次可信使用者活动，重置共享闲置计时。"""
     global _last_activity_at
@@ -1054,6 +1105,7 @@ async def _maybe_auto_lock() -> None:
         return
     if _now() - _last_activity_at > timedelta(minutes=_idle_timeout_minutes):
         _instance_unlocked = False
+        data_crypto.clear_data_key()  # 自动锁定同样清除派生密钥材料（工单 02 验收 4）
         await _cancel_inflight_tasks("实例已锁定")
 
 
@@ -1087,25 +1139,94 @@ async def _save_instance_password(password: str) -> None:
                 password_salt=salt,
                 password_hash=_hash_instance_password(password, salt),
                 idle_timeout_minutes=DEFAULT_IDLE_TIMEOUT_MINUTES,
+                # 新行默认 migrating：设置密码必须完成加密迁移才开放读写
+                data_migration_status="migrating",
             )
         )
         await session.commit()
+
+
+encryption_logger = logging.getLogger("offresume.encryption")
+
+
+async def _perform_data_migration() -> None:
+    """把存量业务列加密迁入字段密文（数据单事务），成功后状态置 done。
+
+    中断/失败语义（工单 02 验收 3）：数据事务整体回滚或保持原样，状态停留
+    migrating，闸门拒绝读写；下次解锁携带正确密码即从头重试，已加密行按
+    前缀跳过，原数据永不丢失。
+    """
+    global _data_migration_done
+    async with engine.begin() as conn:
+        await data_crypto.encrypt_rows(conn)
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+        if row is None:
+            raise RuntimeError("instance lock row missing during migration")
+        row.data_migration_status = "done"
+        await session.commit()
+    _data_migration_done = True
+
+
+async def _initialize_encryption(password: str) -> None:
+    """设置密码后建立信封加密（生成 DEK、用密码派生 KEK 封装落库）并完成迁移。"""
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+        if row is None:
+            raise RuntimeError("instance lock row missing after save")
+        kek = Fernet(data_crypto.derive_kek(password, row.password_salt))
+        dek = Fernet.generate_key()
+        row.data_key_wrapped = kek.encrypt(dek).decode("ascii")
+        row.data_migration_status = "migrating"
+        await session.commit()
+    data_crypto.set_data_key(dek)
+    await _perform_data_migration()
+
+
+async def _unlock_data_key(row: InstanceLockRow, password: str) -> None:
+    """解锁即恢复字段密钥；迁移未完成时先完成迁移再放行（重试点）。"""
+    global _data_migration_done
+    kek = Fernet(data_crypto.derive_kek(password, row.password_salt))
+    if row.data_key_wrapped:
+        dek = kek.decrypt(row.data_key_wrapped.encode("ascii"))
+    elif row.data_migration_status == "done":
+        # 状态 done 却没有封装密钥：库内材料被破坏，不猜测、不降级
+        raise RuntimeError("data key material missing")
+    else:
+        dek = Fernet.generate_key()
+        async with SessionFactory() as session:
+            fresh = await _load_instance_lock(session)
+            if fresh is None:
+                raise RuntimeError("instance lock row missing during unlock")
+            fresh.data_key_wrapped = kek.encrypt(dek).decode("ascii")
+            await session.commit()
+    data_crypto.set_data_key(dek)
+    if row.data_migration_status != "done":
+        await _perform_data_migration()
+    else:
+        _data_migration_done = True
 
 
 @app.middleware("http")
 async def instance_access_guard(request: Request, call_next):
     """锁定后拒绝新的敏感读取、编辑、导出、模型请求、导入、备份和恢复。
 
-    未设置实例密码的实例（V1 升级前）不启用闸门；受保护端点的成功调用
-    即可信使用者活动，重置共享闲置计时（公开端点如状态轮询不计活动）。
+    未设置实例密码的实例（V1 升级前）不启用闸门；存量加密迁移未完成时，
+    除状态/解锁等少数端点外一律 423，不开放混合状态数据的读写；
+    受保护端点的成功调用即可信使用者活动，重置共享闲置计时
+    （公开端点如状态轮询不计活动）。
     """
     path = request.url.path
     if not path.startswith("/api/"):
         return await call_next(request)
-    if not _instance_initialized or (request.method, path) in INSTANCE_PUBLIC_ENDPOINTS:
-        if path == "/api/instance/status" and _instance_initialized:
+    if not _instance_initialized:
+        return await call_next(request)
+    if (request.method, path) in INSTANCE_PUBLIC_ENDPOINTS:
+        if path == "/api/instance/status":
             await _maybe_auto_lock()
         return await call_next(request)
+    if not _data_migration_done:
+        return _migration_in_progress_response()
     await _maybe_auto_lock()
     if not _instance_unlocked:
         return _instance_locked_response()
@@ -1136,6 +1257,7 @@ async def destroy_instance(payload: InstanceDestroyInput) -> dict[str, Any]:
             await session.delete(row)
             await session.commit()
     _instance_initialized = False
+    data_crypto.set_plaintext_mode(True)  # 销毁后回到 V1 明文语义，重建密码时再加密
     reset_instance_runtime_state()
     return {"destroyed": True, "initialized": False}
 
@@ -1151,6 +1273,8 @@ async def instance_status() -> dict[str, Any]:
         "initialized": initialized,
         "locked": initialized and not _instance_unlocked,
         "idle_timeout_minutes": row.idle_timeout_minutes if row is not None else None,
+        # 工单 02：存量加密迁移进度（界面/验收用；migrating 时闸门拒绝读写）
+        "data_migration": ("done" if _data_migration_done else "migrating") if initialized else None,
     }
 
 
@@ -1216,8 +1340,16 @@ async def change_instance_password(payload: InstancePasswordChangeInput) -> dict
                 status_code=401,
                 content={"error": "invalid_password", "message": "当前密码错误。"},
             )
-        row.password_salt = secrets.token_hex(16)
-        row.password_hash = _hash_instance_password(payload.new_password, row.password_salt)
+        if not data_crypto.has_data_key():
+            # 防御：解锁状态必有字段密钥；缺失时不改密码材料，避免状态不确定
+            return _instance_locked_response()
+        new_salt = secrets.token_hex(16)
+        new_kek = Fernet(data_crypto.derive_kek(payload.new_password, new_salt))
+        row.password_salt = new_salt
+        row.password_hash = _hash_instance_password(payload.new_password, new_salt)
+        # 信封加密（ADR-0003）：只用新 KEK 重封装字段密钥，业务列密文不动；
+        # 单行同事务更新，中断只会留下“旧密码+旧封装”或“新密码+新封装”之一。
+        row.data_key_wrapped = new_kek.encrypt(data_crypto.get_data_key()).decode("ascii")
         await session.commit()
     global _failed_attempts, _restricted_until
     _failed_attempts = 0
@@ -1244,9 +1376,35 @@ async def setup_instance_password(payload: InstancePasswordInput) -> dict[str, A
             status_code=400,
             content={"error": "password_too_weak", "message": f"密码至少 {INSTANCE_PASSWORD_MIN_LENGTH} 个字符。"},
         )
-    await _save_instance_password(payload.password)
-    global _instance_initialized, _instance_unlocked, _last_activity_at, _failed_attempts, _restricted_until
+    global _instance_initialized, _data_migration_done, _instance_unlocked, _last_activity_at
+    global _failed_attempts, _restricted_until
+    # 先关门再落密码行：设置密码即进入迁移窗口，并发请求一律 423，
+    # 杜绝与存量加密迁移赛跑的明文写入（工单 02 验收 2）。
     _instance_initialized = True
+    _data_migration_done = False
+    data_crypto.set_plaintext_mode(False)
+    try:
+        await _save_instance_password(payload.password)
+        await _initialize_encryption(payload.password)
+    except Exception:
+        # 迁移失败：原数据保持原样（数据事务回滚/未触碰），状态停留 migrating，
+        # 不开放混合状态；重新解锁即从头重试。
+        encryption_logger.exception("实例加密初始化失败")
+        data_crypto.clear_data_key()
+        async with SessionFactory() as session:
+            row_exists = await _load_instance_lock(session) is not None
+        if not row_exists:
+            # 密码行未落成：回滚到未初始化的 V1 语义，避免卡在无密码的迁移门
+            _instance_initialized = False
+            data_crypto.set_plaintext_mode(True)
+        _instance_unlocked = False
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "encryption_migration_failed",
+                "message": "加密迁移失败，原数据保持不变；请重新解锁以重试迁移。",
+            },
+        )
     _instance_unlocked = True
     _last_activity_at = _now()
     _failed_attempts = 0
@@ -1282,6 +1440,20 @@ async def unlock_instance(payload: InstanceUnlockInput) -> dict[str, Any]:
             status_code=401,
             content={"error": "invalid_password", "message": "密码错误。"},
         )
+    try:
+        # 恢复字段密钥；迁移未完成时本次解锁先完成迁移（中断后的重试点）
+        await _unlock_data_key(row, payload.password)
+    except Exception:
+        encryption_logger.exception("解锁时恢复加密密钥失败")
+        data_crypto.clear_data_key()
+        _instance_unlocked = False
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "encryption_migration_failed",
+                "message": "加密迁移失败，原数据保持不变；请稍后重试解锁。",
+            },
+        )
     _instance_unlocked = True
     _last_activity_at = _now()
     _failed_attempts = 0
@@ -1300,6 +1472,7 @@ async def lock_instance() -> dict[str, Any]:
             )
     global _instance_unlocked
     _instance_unlocked = False
+    data_crypto.clear_data_key()  # 手动锁定立即清除派生密钥材料（工单 02 验收 4）
     cancelled = await _cancel_inflight_tasks("实例已锁定")
     return {"locked": True, "cancelled_running_tasks": cancelled}
 
@@ -1702,8 +1875,9 @@ async def create_model_config(payload: ModelConfigInput) -> dict[str, Any]:
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     async with SessionFactory() as session:
-        existing = await session.execute(select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip()))
-        if existing.scalar_one_or_none():
+        # 名称列已加密（工单 02）：库内等值查询不再命中，改为全表解密后比对（配置表极小）
+        all_rows = (await session.execute(select(ModelConfigRow))).scalars().all()
+        if any(item.name.strip() == payload.name.strip() for item in all_rows):
             raise HTTPException(status_code=409, detail="该配置名称已存在。")
         row = ModelConfigRow(
             name=payload.name.strip(),
@@ -1724,10 +1898,8 @@ async def update_model_config(config_id: int, payload: ModelConfigInput) -> dict
         row = await find_model_config(session, config_id)
         if row is None:
             raise HTTPException(status_code=404, detail="找不到该模型配置。")
-        duplicate = await session.execute(
-            select(ModelConfigRow).where(ModelConfigRow.name == payload.name.strip(), ModelConfigRow.id != config_id)
-        )
-        if duplicate.scalar_one_or_none():
+        all_rows = (await session.execute(select(ModelConfigRow))).scalars().all()
+        if any(item.id != config_id and item.name.strip() == payload.name.strip() for item in all_rows):
             raise HTTPException(status_code=409, detail="该配置名称已存在。")
         row.name = payload.name.strip()
         new_base_url = payload.base_url.strip().rstrip("/")
