@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,7 @@ from sqlalchemy import Boolean, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app import backup as backup_module
 from app import data_crypto, log_scrub
 from app.ats_layout import analyze_with_layout, source_mismatch_hint
 from app.ats_rules import analyze_text_ats
@@ -110,6 +112,8 @@ class ModelConfigRow(Base):
     is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     config_revision: Mapped[int] = mapped_column(nullable=False, default=1)
     consented_base_url: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 工单 12：恢复时 API Key 不可恢复 → 标为需重新配置（US199：保留非敏感配置但禁发任务）
+    api_key_reconfigure_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class ModelConfigInput(BaseModel):
@@ -873,13 +877,19 @@ async def lifespan(_: FastAPI):
             "model_name VARCHAR(256) NOT NULL, "
             "is_selected BOOLEAN NOT NULL DEFAULT FALSE, "
             "config_revision INT NOT NULL DEFAULT 1, "
-            "consented_base_url VARCHAR(2048) NULL)"
+            "consented_base_url VARCHAR(2048) NULL, "
+            "api_key_reconfigure_required BOOLEAN NOT NULL DEFAULT FALSE)"
         )
         model_config_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM model_configs")
         model_config_column_names = {row[0] for row in model_config_columns.fetchall()}
         if "consented_base_url" not in model_config_column_names:
             await connection.exec_driver_sql(
                 "ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL"
+            )
+        # 工单 12：恢复时 API Key 不可恢复 → 标为需重新配置（旧库补列）
+        if "api_key_reconfigure_required" not in model_config_column_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE model_configs ADD COLUMN api_key_reconfigure_required BOOLEAN NOT NULL DEFAULT FALSE"
             )
         # 工单 12：ATS 检测记录的版式来源列（旧库行补列，默认纯文本来源）
         ats_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM ats_records")
@@ -935,6 +945,8 @@ async def lifespan(_: FastAPI):
             _idle_timeout_minutes = instance_row_value.idle_timeout_minutes
             _data_migration_done = instance_row_value.data_migration_status == "done"
     data_crypto.set_plaintext_mode(not _instance_initialized)
+    # 工单 12 AC12：上次恢复清理失败的临时材料在启动时重试清理
+    backup_module.retry_leftover_cleanup()
     purge_task = asyncio.create_task(purge_loop())
     yield
     purge_task.cancel()
@@ -1850,6 +1862,10 @@ def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
         "model_name": row.model_name,
         "api_key_masked": "••••••••" if row.api_key_ciphertext else "",
         "has_api_key": bool(row.api_key_ciphertext),
+        # 工单 12：恢复后 API Key 不可恢复的配置标为需重新配置（US199 禁发任务）
+        "needs_api_key_reconfigure": bool(row.api_key_reconfigure_required),
+        # 外发确认（US200/201）：恢复不继承确认状态，需重新确认后才可外发
+        "outbound_confirmed": bool(row.consented_base_url) and row.consented_base_url == row.base_url,
         "is_selected": row.is_selected,
         "config_revision": row.config_revision,
     }
@@ -1885,6 +1901,7 @@ async def create_model_config(payload: ModelConfigInput) -> dict[str, Any]:
             model_name=payload.model_name.strip(),
             api_key_ciphertext=ciphertext,
             is_selected=False,
+            api_key_reconfigure_required=False,
         )
         session.add(row)
         await session.commit()
@@ -1916,6 +1933,8 @@ async def update_model_config(config_id: int, payload: ModelConfigInput) -> dict
                 row.api_key_ciphertext = encrypt_api_key(payload.api_key)
             except RuntimeError as error:
                 raise HTTPException(status_code=503, detail=str(error)) from error
+            # 用户重新录入 API Key → 清除恢复遗留的“需重新配置”标记
+            row.api_key_reconfigure_required = False
         if changed_request_config:
             row.config_revision += 1
         await session.commit()
@@ -1931,6 +1950,7 @@ async def clear_model_config_api_key(config_id: int) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="找不到该模型配置。")
         row.api_key_ciphertext = ""
         row.consented_base_url = None
+        row.api_key_reconfigure_required = False
         row.config_revision += 1
         await session.commit()
         return {"config": model_config_response(row)}
@@ -4673,6 +4693,343 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(legacy)
         await session.commit()
         return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
+
+
+# ---------------------------------------------------------------------------
+# 加密全量备份与原子恢复（V2 工单 12）
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(backup_module.BackupError)
+async def backup_error_handler(_: Request, exc: backup_module.BackupError) -> JSONResponse:
+    """备份/恢复管线错误统一出口：固定 error 码 + 中文文案，不携带业务内容。"""
+    return JSONResponse(status_code=exc.status_code, content={"error": exc.error, "message": exc.message})
+
+
+@app.get("/api/backup/inventory")
+async def backup_inventory() -> dict[str, Any]:
+    """备份前全量内容清单：每表与分类的数量，不含业务正文（工单 12 AC1）。
+
+    由实例锁闸门保护（非公开端点）：锁定/迁移中一律 423。
+    """
+    async with SessionFactory() as session:
+        return await backup_module.build_inventory(session)
+
+
+class BackupCreateInput(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    passphrase: str = Field(min_length=1, max_length=1024)
+    confirmation: str = Field(min_length=1, max_length=1024)
+
+
+class BackupPathPassphraseInput(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    passphrase: str = Field(min_length=1, max_length=1024)
+
+
+class BackupRestoreInput(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    passphrase: str = Field(min_length=1, max_length=1024)
+    # 可选：源实例密码（恢复 API Key 分层封装用）；不提供则配置标为需重新配置
+    source_instance_password: str | None = Field(default=None, max_length=1024)
+    # 可选：替换前备份写入的用户路径（与本次恢复同一备份口令加密）
+    pre_replace_backup_path: str | None = Field(default=None, max_length=4096)
+
+
+async def _build_backup_bytes(passphrase: str) -> tuple[bytes, dict[str, Any]]:
+    """导出当前实例全量数据并构造备份文件字节（创建端点与替换前备份共用）。
+
+    API Key 密文额外由源实例 password_hash 派生的封装密钥保护（AC4）：
+    备份口令单独不能恢复模型密钥。
+    """
+    async with SessionFactory() as session:
+        lock_row = await _load_instance_lock(session)
+        if lock_row is None:
+            raise backup_module.BackupError("instance_not_initialized", "实例尚未设置密码。", status_code=409)
+        inventory = await backup_module.build_inventory(session)
+        rows = await backup_module.export_rows(session)
+        api_keys: dict[str, str] = {}
+        wrap_key = backup_module.derive_api_key_wrap_key(lock_row.password_hash)
+        for config in (await session.execute(select(ModelConfigRow))).scalars().all():
+            if not config.api_key_ciphertext:
+                continue
+            api_keys[str(config.id)] = (
+                Fernet(wrap_key).encrypt(config.api_key_ciphertext.encode("utf-8")).decode("ascii")
+            )
+        instance_material = {"password_salt": lock_row.password_salt}
+    file_bytes = backup_module.build_backup_file(
+        passphrase=passphrase,
+        rows=rows,
+        api_keys=api_keys,
+        inventory=inventory,
+        instance_material=instance_material,
+    )
+    return file_bytes, inventory
+
+
+def _write_backup_atomic(target: Path, file_bytes: bytes) -> None:
+    """临时文件 + 原子改名落盘；失败清理半截文件并抛 BackupError。"""
+    backup_module.check_free_space(str(target.parent), len(file_bytes))
+    tmp = target.with_name(target.name + ".part")
+    try:
+        tmp.write_bytes(file_bytes)
+        os.replace(tmp, target)
+    except OSError as error:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise backup_module.BackupError("backup_write_failed", "备份文件写入失败，未生成完整备份。") from error
+
+
+@app.post("/api/backup/preview")
+async def preview_backup(payload: BackupPathPassphraseInput) -> dict[str, Any]:
+    """恢复前验证与预览（工单 12 AC5/AC6）。
+
+    管线：读信封 → 格式兼容 → 完整性(SHA-256) → 口令解密 → 关联完整性
+    → 空间预检；只返回数量级元数据，不暴露业务正文，不改动任何数据。
+    """
+    target = Path(payload.path)
+    try:
+        data = target.read_bytes()
+    except OSError:
+        raise backup_module.BackupError("backup_file_invalid", "备份文件不存在或不可读。")
+    envelope = backup_module.read_envelope(data)
+    backup_module.check_format_compatibility(envelope)
+    backup_payload = backup_module.decrypt_payload(envelope, payload.passphrase)
+    migrated = backup_module.migrate_payload(backup_payload, envelope)
+    backup_module.validate_relational_integrity(migrated)
+    # 空间预检：恢复要在临时空间落迁移载荷
+    backup_module.check_free_space(tempfile.gettempdir(), backup_module.estimate_required_bytes(migrated))
+
+    async with SessionFactory() as session:
+        replacement = await backup_module.build_replacement_scope(session)
+    return {
+        "created_at": migrated.get("created_at", envelope.get("created_at")),
+        "format_version": int(envelope["format_version"]),
+        "migrated_from": (
+            int(envelope["format_version"])
+            if int(envelope["format_version"]) < backup_module.CURRENT_FORMAT_VERSION
+            else None
+        ),
+        "backup_scope": migrated.get("scope", envelope.get("scope", [])),
+        "backup_categories": migrated.get("categories", envelope.get("categories", [])),
+        "backup_total_rows": migrated.get("total_rows", envelope.get("total_rows", 0)),
+        "replacement_scope": replacement["scope"],
+        "replacement_total_rows": replacement["total_rows"],
+    }
+
+
+@app.post("/api/backup/create")
+async def create_backup(payload: BackupCreateInput) -> dict[str, Any]:
+    """创建加密全量备份到用户选择的路径（工单 12 AC1-AC4）。
+
+    - 口令两次输入 + 最低强度，校验失败不落盘；口令不入库、不入文件。
+    - 普通业务数据由备份口令整体加密；API Key 密文额外由源实例密码派生的
+      封装密钥保护（备份口令单独不能恢复模型密钥）。
+    - 不覆盖既有文件（用户另存的备份不被应用覆盖）。
+    """
+    backup_module.validate_backup_passphrase(payload.passphrase, payload.confirmation)
+    target = Path(payload.path)
+    if target.exists():
+        return JSONResponse(
+            status_code=409,
+            content={"error": "backup_file_exists", "message": "目标路径已存在文件，不覆盖既有备份。"},
+        )
+    if not target.parent.is_dir():
+        return JSONResponse(
+            status_code=400,
+            content={"error": "backup_path_invalid", "message": "备份目录不存在或不可写。"},
+        )
+
+    file_bytes, inventory = await _build_backup_bytes(payload.passphrase)
+    _write_backup_atomic(target, file_bytes)
+
+    envelope = json.loads(file_bytes.decode("utf-8"))
+    logging.getLogger("offresume.backup").info(
+        "备份已创建：%s（格式 v%s，%s 行）",
+        target.name,
+        envelope["format_version"],
+        inventory["total_rows"],
+    )
+    return {
+        "path": str(target),
+        "created_at": envelope["created_at"],
+        "format_version": envelope["format_version"],
+        "total_rows": inventory["total_rows"],
+        "scope": inventory["scope"],
+        "categories": inventory["categories"],
+    }
+
+
+def _recover_model_config_row(
+    row: dict[str, Any],
+    api_keys: dict[str, str],
+    source_wrap_key: bytes | None,
+) -> tuple[str, bool, bool]:
+    """恢复一条模型配置的 API Key 层（AC10）。
+
+    返回 (api_key_ciphertext, needs_reconfigure, recovered)：
+    - 有源密码且封装可解、且部署密钥层本机可用 → 恢复密文，计 recovered；
+    - 有备份密钥但无源密码 / 部署密钥层不可用 → 空密文 + 需重新配置；
+    - 备份时本就无密钥 → 空密文，无需重新配置。
+    """
+    wrapped = api_keys.get(str(row.get("id")))
+    if wrapped is None:
+        # 备份时该配置就没有 API Key：恢复空密文，无需重新配置
+        return "", False, False
+    if source_wrap_key is None:
+        return "", True, False
+    try:
+        ciphertext = Fernet(source_wrap_key).decrypt(wrapped.encode("ascii")).decode("utf-8")
+        # 部署密钥层校验：目标部署密钥与源不同则密文不可用 → 标为需重新配置
+        decrypt_api_key(ciphertext)
+    except (InvalidToken, UnicodeError, RuntimeError):
+        return "", True, False
+    return ciphertext, False, True
+
+
+@app.post("/api/backup/restore")
+async def restore_backup(payload: BackupRestoreInput) -> Any:
+    """恢复备份到当前实例（工单 12 AC5-AC13）。
+
+    管线：验证（口令/完整性/格式/空间/关联 + 源密码封装可解）→ 可选替换前
+    备份 → 受保护临时空间迁移 → 单事务原子替换 → 临时材料清理 → 会话失效。
+    任何失败回滚事务，目标实例数据保持不变且不锁定实例。
+    """
+    temp_dir: str | None = None
+    try:
+        # ---------- 恢复前验证（AC5：全部先于任何改动） ----------
+        target = Path(payload.path)
+        try:
+            data = target.read_bytes()
+        except OSError:
+            raise backup_module.BackupError("backup_file_invalid", "备份文件不存在或不可读。")
+        envelope = backup_module.read_envelope(data)
+        backup_module.check_format_compatibility(envelope)
+        backup_payload = backup_module.decrypt_payload(envelope, payload.passphrase)
+        migrated = backup_module.migrate_payload(backup_payload, envelope)
+        backup_module.validate_relational_integrity(migrated)
+        backup_module.check_free_space(tempfile.gettempdir(), backup_module.estimate_required_bytes(migrated))
+
+        api_keys: dict[str, str] = dict(migrated.get("api_keys") or {})
+        source_wrap_key: bytes | None = None
+        if payload.source_instance_password and api_keys:
+            salt = (migrated.get("instance_material") or {}).get("password_salt")
+            if not salt:
+                raise backup_module.BackupError("backup_payload_invalid", "备份内容不完整，恢复已中止。")
+            source_wrap_key = backup_module.derive_api_key_wrap_key_from_password(
+                payload.source_instance_password, salt
+            )
+            # 源密码校验：任一封装解不开即拒绝（先于任何改动）
+            try:
+                Fernet(source_wrap_key).decrypt(next(iter(api_keys.values())).encode("ascii"))
+            except InvalidToken as error:
+                raise backup_module.BackupError("backup_source_password_invalid", "源实例密码不正确。") from error
+
+        async with SessionFactory() as session:
+            if await _load_instance_lock(session) is None:
+                raise backup_module.BackupError("instance_not_initialized", "实例尚未设置密码。", status_code=409)
+
+        # ---------- AC6：可选的加密替换前备份（用户路径） ----------
+        pre_replace_path: str | None = None
+        if payload.pre_replace_backup_path:
+            pre_replace_path = payload.pre_replace_backup_path
+            pre_target = Path(pre_replace_path)
+            if pre_target.exists():
+                raise backup_module.BackupError(
+                    "backup_file_exists", "目标路径已存在文件，不覆盖既有备份。", status_code=409
+                )
+            if not pre_target.parent.is_dir():
+                raise backup_module.BackupError("backup_path_invalid", "备份目录不存在或不可写。")
+            pre_bytes, _ = await _build_backup_bytes(payload.passphrase)
+            _write_backup_atomic(pre_target, pre_bytes)
+
+        # ---------- 受保护临时空间迁移（AC7） ----------
+        temp_dir = backup_module.make_protected_temp_dir()
+        backup_module.write_migrated_payload(temp_dir, migrated)
+        with open(os.path.join(temp_dir, "migrated-payload.json"), encoding="utf-8") as handle:
+            staged = json.load(handle)
+        rows = backup_module.restore_rows_json(staged["rows"])
+
+        # API Key 分层恢复（AC10）：先补齐/覆写 model_configs 的密钥列，再做结构校验
+        recovered = 0
+        reconfigure = 0
+        config_rows = rows.get("model_configs", [])
+        for row in config_rows:
+            ciphertext, needs_reconfig, got = _recover_model_config_row(row, api_keys, source_wrap_key)
+            row["api_key_ciphertext"] = ciphertext
+            row["api_key_reconfigure_required"] = needs_reconfig
+            # US201：外发确认状态不继承为目标实例授权，恢复后需重新确认
+            row["consented_base_url"] = None
+            if got:
+                recovered += 1
+            elif needs_reconfig:
+                reconfigure += 1
+        backup_module.check_insertable(rows)
+
+        # ---------- 单事务原子替换：失败整体回滚，目标数据不变（AC7） ----------
+        # 在途任务先安全取消（与清空同模式），随后同事务删除运行时任务并替换业务数据
+        await _cancel_inflight_tasks("实例数据恢复中")
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM generation_tasks"))
+            for table_name, _ in reversed(backup_module.SCOPE_TABLES):
+                await conn.execute(delete(Base.metadata.tables[table_name]))
+            for table_name, _ in backup_module.SCOPE_TABLES:
+                table_rows = rows.get(table_name) or []
+                if table_rows:
+                    await conn.execute(Base.metadata.tables[table_name].insert(), table_rows)
+
+        # ---------- 临时材料清理（AC12：失败显示状态与位置，下次启动重试） ----------
+        failed_location = backup_module.cleanup_temp_dir(temp_dir)
+        temp_dir = None
+        cleanup: dict[str, Any] = (
+            {"status": "ok"} if failed_location is None else {"status": "failed", "location": failed_location}
+        )
+
+        # ---------- AC12：恢复后所有会话失效，需用目标实例密码重新解锁 ----------
+        reset_instance_runtime_state()
+
+        logging.getLogger("offresume.backup").info(
+            "恢复完成：%s（格式 v%s，恢复 %s 行，API Key 恢复 %s / 需重配 %s）",
+            target.name,
+            envelope["format_version"],
+            sum(len(v) for v in rows.values()),
+            recovered,
+            reconfigure,
+        )
+        return {
+            "restored": True,
+            "sessions_invalidated": True,
+            "cleanup": cleanup,
+            "api_keys_recovered": recovered,
+            "api_keys_reconfigure_required": reconfigure,
+            "pre_replace_backup_path": pre_replace_path,
+            "format_version": int(envelope["format_version"]),
+            "migrated_from": (
+                int(envelope["format_version"])
+                if int(envelope["format_version"]) < backup_module.CURRENT_FORMAT_VERSION
+                else None
+            ),
+        }
+    except backup_module.BackupError as error:
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"error": error.error, "message": error.message, "restored": False},
+        )
+    except Exception:
+        logging.getLogger("offresume.backup").warning("恢复失败（内部错误），目标实例数据保持不变")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "backup_restore_failed",
+                "message": "恢复失败，目标实例数据保持不变。",
+                "restored": False,
+            },
+        )
+    finally:
+        if temp_dir is not None:
+            backup_module.cleanup_temp_dir(temp_dir)
 
 
 @app.get("/api/health")
