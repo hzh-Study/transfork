@@ -167,11 +167,15 @@ async def _run_restart_check(log_path) -> None:
         )
     # 本用例验收「无实例密码（V1 兼容）实例」的重启持久化；实例锁定生命周期
     # 由 test_instance_password_locking 覆盖。库中可能残留其他用例/轮次写入的
-    # instance_lock 行，先清掉，保证子进程以未初始化实例启动。
+    # instance_lock 行与业务数据（含工单 02 的密文行——未初始化实例无密钥读不了），
+    # 全表清掉，保证子进程以干净的未初始化实例启动。
+    from conftest import TABLES
+
     from app.main import engine
 
     async with engine.begin() as conn:
-        await conn.exec_driver_sql("DROP TABLE IF EXISTS instance_lock")
+        for table in TABLES:
+            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
     proc = _spawn_uvicorn(log_path)
     try:
         await _wait_healthy()
