@@ -51,6 +51,7 @@ import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
 TABLES = (
+    "instance_lock",
     "generation_tasks",
     "optimization_records",
     "diagnosis_records",

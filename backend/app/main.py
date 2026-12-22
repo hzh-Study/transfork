@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -15,8 +18,8 @@ from urllib.parse import quote
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, LargeBinary, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -899,6 +902,15 @@ async def lifespan(_: FastAPI):
     # schema 就绪后：执行 MVP→简历版本幂等迁移，再启动即清理一次过期终态任务
     await migrate_mvp_single_resume()
     await purge_expired_tasks()
+    # 工单 01：密码持久在库、解锁材料只在内存——重启后必须重新解锁
+    global _instance_initialized, _idle_timeout_minutes
+    async with SessionFactory() as session:
+        instance_row = await session.execute(select(InstanceLockRow).where(InstanceLockRow.id == 1))
+        instance_row_value = instance_row.scalar_one_or_none()
+        _instance_initialized = instance_row_value is not None
+        if instance_row_value is not None:
+            _idle_timeout_minutes = instance_row_value.idle_timeout_minutes
+    reset_instance_runtime_state()
     purge_task = asyncio.create_task(purge_loop())
     yield
     purge_task.cancel()
@@ -910,6 +922,386 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="OffResume API", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------------------
+# 实例访问密码与锁定生命周期（工单 01）
+#
+# 锁是整个共享实例的单一状态（ADR 0001：无个人身份、无会话级隔离）：
+# 解锁对所有可信使用者生效，手动/闲置/重启锁定后所有会话都必须重新解锁。
+# 进程内状态只在内存中，重启即清空——解锁密钥不因重启留在应用中。
+# ---------------------------------------------------------------------------
+
+INSTANCE_PASSWORD_MIN_LENGTH = 8
+DEFAULT_IDLE_TIMEOUT_MINUTES = 15
+IDLE_TIMEOUT_MIN_MINUTES = 1
+IDLE_TIMEOUT_MAX_MINUTES = 1440
+LOCK_MAX_FAILURES = 5
+LOCK_RESTRICT_SECONDS = 60
+DESTROY_CONFIRMATION_PHRASE = "销毁并重置"
+
+_instance_initialized = False
+_instance_unlocked = False
+_last_activity_at: datetime | None = None
+_failed_attempts = 0
+_restricted_until: datetime | None = None
+_idle_timeout_minutes = DEFAULT_IDLE_TIMEOUT_MINUTES
+
+# 锁定/未初始化时仍可访问的端点（按 方法+路径 白名单：POST 是设置密码的
+# 初始化入口，PUT 同路径的更换密码必须仍被闸门拦截）。状态与健康检查供
+# 界面展示，解锁是锁定后的入口，销毁并重置是忘记密码时的破坏性出口，
+# 锁定本身幂等。
+INSTANCE_PUBLIC_ENDPOINTS = frozenset(
+    {
+        ("GET", "/api/health"),
+        ("GET", "/api/instance/status"),
+        ("POST", "/api/instance/password"),
+        ("POST", "/api/instance/unlock"),
+        ("POST", "/api/instance/destroy"),
+        ("POST", "/api/instance/lock"),
+    }
+)
+
+
+class InstanceLockRow(Base):
+    """实例密码校验材料与实例设置的单行表（id 固定为 1）。"""
+
+    __tablename__ = "instance_lock"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    password_salt: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    idle_timeout_minutes: Mapped[int] = mapped_column(nullable=False, default=DEFAULT_IDLE_TIMEOUT_MINUTES)
+
+
+class InstancePasswordInput(BaseModel):
+    password: str = Field(min_length=1)
+    confirmation: str = Field(min_length=1)
+
+
+class InstancePasswordChangeInput(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=1)
+    confirmation: str = Field(min_length=1)
+
+
+class InstanceUnlockInput(BaseModel):
+    password: str = Field(min_length=1)
+
+
+class InstanceSettingsInput(BaseModel):
+    idle_timeout_minutes: int
+
+
+class InstanceDestroyInput(BaseModel):
+    confirmation: str = Field(min_length=1)
+
+
+def _now() -> datetime:
+    """实例时钟单一来源；测试可推进它来验证闲置锁定而不真实等待。"""
+    return datetime.now(timezone.utc)
+
+
+def reset_instance_runtime_state() -> None:
+    """进程启动时清空解锁材料与失败计数：重启后所有会话要求重新解锁。"""
+    global _instance_unlocked, _last_activity_at, _failed_attempts, _restricted_until
+    _instance_unlocked = False
+    _last_activity_at = None
+    _failed_attempts = 0
+    _restricted_until = None
+
+
+def _hash_instance_password(password: str, salt: str) -> str:
+    return hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt.encode("ascii"),
+        n=2**14,
+        r=8,
+        p=1,
+    ).hex()
+
+
+def _verify_instance_password(password: str, salt: str, expected_hash: str) -> bool:
+    return hmac.compare_digest(_hash_instance_password(password, salt), expected_hash)
+
+
+async def _load_instance_lock(session: AsyncSession) -> InstanceLockRow | None:
+    result = await session.execute(select(InstanceLockRow).where(InstanceLockRow.id == 1))
+    return result.scalar_one_or_none()
+
+
+def _instance_locked_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=423,
+        content={"error": "instance_locked", "message": "实例已锁定，请先解锁。"},
+    )
+
+
+def _touch_activity() -> None:
+    """受保护端点的成功调用即视为一次可信使用者活动，重置共享闲置计时。"""
+    global _last_activity_at
+    _last_activity_at = _now()
+
+
+async def _maybe_auto_lock() -> None:
+    """闲置达到实例设置时长则自动锁定；状态轮询等公开端点也调用它以反映真实状态。
+
+    只有受保护端点的调用会 _touch_activity，后台任务不产生 HTTP 活动，
+    因此不会延长解锁状态。锁定同样按安全取消规则结束进行中操作。
+    """
+    global _instance_unlocked
+    if not _instance_unlocked or _last_activity_at is None:
+        return
+    if _now() - _last_activity_at > timedelta(minutes=_idle_timeout_minutes):
+        _instance_unlocked = False
+        await _cancel_inflight_tasks("实例已锁定")
+
+
+async def _cancel_inflight_tasks(reason: str) -> int:
+    """锁定时结束进行中操作：按安全取消规则进入 cancelled 并丢弃部分输出。"""
+    async with SessionFactory() as session:
+        tasks = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(["created", "running"]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for task in tasks:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = reason
+        await session.commit()
+    return len(tasks)
+
+
+async def _save_instance_password(password: str) -> None:
+    salt = secrets.token_hex(16)
+    async with SessionFactory() as session:
+        session.add(
+            InstanceLockRow(
+                id=1,
+                password_salt=salt,
+                password_hash=_hash_instance_password(password, salt),
+                idle_timeout_minutes=DEFAULT_IDLE_TIMEOUT_MINUTES,
+            )
+        )
+        await session.commit()
+
+
+@app.middleware("http")
+async def instance_access_guard(request: Request, call_next):
+    """锁定后拒绝新的敏感读取、编辑、导出、模型请求、导入、备份和恢复。
+
+    未设置实例密码的实例（V1 升级前）不启用闸门；受保护端点的成功调用
+    即可信使用者活动，重置共享闲置计时（公开端点如状态轮询不计活动）。
+    """
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    if not _instance_initialized or (request.method, path) in INSTANCE_PUBLIC_ENDPOINTS:
+        if path == "/api/instance/status" and _instance_initialized:
+            await _maybe_auto_lock()
+        return await call_next(request)
+    await _maybe_auto_lock()
+    if not _instance_unlocked:
+        return _instance_locked_response()
+    _touch_activity()
+    return await call_next(request)
+
+
+@app.post("/api/instance/destroy")
+async def destroy_instance(payload: InstanceDestroyInput) -> dict[str, Any]:
+    """忘记密码时唯一的出路：明确破坏性确认后销毁全部数据并重置密码。
+
+    没有任何重置或绕过读取的路径；本端点不校验旧密码，但要求逐字输入
+    破坏性确认短语，避免与普通清空或密码重置混淆。
+    """
+    global _instance_initialized
+    if payload.confirmation != DESTROY_CONFIRMATION_PHRASE:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "destroy_confirmation_mismatch",
+                "message": f"请逐字输入“{DESTROY_CONFIRMATION_PHRASE}”以确认销毁。旧数据将不可恢复。",
+            },
+        )
+    await clear_all_local_data()
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+        if row is not None:
+            await session.delete(row)
+            await session.commit()
+    _instance_initialized = False
+    reset_instance_runtime_state()
+    return {"destroyed": True, "initialized": False}
+
+
+@app.get("/api/instance/status")
+async def instance_status() -> dict[str, Any]:
+    """锁定/初始化状态与实例设置；锁定时仍可读，供界面展示解锁入口。"""
+    await _maybe_auto_lock()
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+    initialized = row is not None
+    return {
+        "initialized": initialized,
+        "locked": initialized and not _instance_unlocked,
+        "idle_timeout_minutes": row.idle_timeout_minutes if row is not None else None,
+    }
+
+
+@app.get("/api/instance/settings")
+async def get_instance_settings() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+    if row is None:
+        return JSONResponse(
+            status_code=409,
+            content={"error": "instance_not_initialized", "message": "实例尚未设置密码。"},
+        )
+    return {"idle_timeout_minutes": row.idle_timeout_minutes}
+
+
+@app.put("/api/instance/settings")
+async def update_instance_settings(payload: InstanceSettingsInput) -> dict[str, Any]:
+    """闲置时长由实例设置决定；锁定时由闸门拒绝（423）。"""
+    if not IDLE_TIMEOUT_MIN_MINUTES <= payload.idle_timeout_minutes <= IDLE_TIMEOUT_MAX_MINUTES:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "idle_timeout_out_of_range",
+                "message": f"闲置时长须在 {IDLE_TIMEOUT_MIN_MINUTES}–{IDLE_TIMEOUT_MAX_MINUTES} 分钟之间。",
+            },
+        )
+    global _idle_timeout_minutes
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+        if row is None:
+            return JSONResponse(
+                status_code=409,
+                content={"error": "instance_not_initialized", "message": "实例尚未设置密码。"},
+            )
+        row.idle_timeout_minutes = payload.idle_timeout_minutes
+        await session.commit()
+    _idle_timeout_minutes = payload.idle_timeout_minutes
+    return {"idle_timeout_minutes": payload.idle_timeout_minutes}
+
+
+@app.put("/api/instance/password")
+async def change_instance_password(payload: InstancePasswordChangeInput) -> dict[str, Any]:
+    """更换实例密码：闸门要求先解锁（未解锁时 423），并校验当前密码、二次确认与强度。"""
+    if payload.new_password != payload.confirmation:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "password_confirmation_mismatch", "message": "两次输入的新密码不一致。"},
+        )
+    if len(payload.new_password) < INSTANCE_PASSWORD_MIN_LENGTH:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "password_too_weak", "message": f"密码至少 {INSTANCE_PASSWORD_MIN_LENGTH} 个字符。"},
+        )
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+        if row is None:
+            return JSONResponse(
+                status_code=409,
+                content={"error": "instance_not_initialized", "message": "实例尚未设置密码。"},
+            )
+        if not _verify_instance_password(payload.current_password, row.password_salt, row.password_hash):
+            return JSONResponse(
+                status_code=401,
+                content={"error": "invalid_password", "message": "当前密码错误。"},
+            )
+        row.password_salt = secrets.token_hex(16)
+        row.password_hash = _hash_instance_password(payload.new_password, row.password_salt)
+        await session.commit()
+    global _failed_attempts, _restricted_until
+    _failed_attempts = 0
+    _restricted_until = None
+    return {"changed": True}
+
+
+@app.post("/api/instance/password")
+async def setup_instance_password(payload: InstancePasswordInput) -> dict[str, Any]:
+    """首次初始化：设置并确认实例密码；成功后实例处于解锁状态。"""
+    async with SessionFactory() as session:
+        if await _load_instance_lock(session) is not None:
+            return JSONResponse(
+                status_code=409,
+                content={"error": "password_already_set", "message": "实例密码已设置。"},
+            )
+    if payload.password != payload.confirmation:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "password_confirmation_mismatch", "message": "两次输入的密码不一致。"},
+        )
+    if len(payload.password) < INSTANCE_PASSWORD_MIN_LENGTH:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "password_too_weak", "message": f"密码至少 {INSTANCE_PASSWORD_MIN_LENGTH} 个字符。"},
+        )
+    await _save_instance_password(payload.password)
+    global _instance_initialized, _instance_unlocked, _last_activity_at, _failed_attempts, _restricted_until
+    _instance_initialized = True
+    _instance_unlocked = True
+    _last_activity_at = _now()
+    _failed_attempts = 0
+    _restricted_until = None
+    return {"initialized": True, "locked": False}
+
+
+@app.post("/api/instance/unlock")
+async def unlock_instance(payload: InstanceUnlockInput) -> dict[str, Any]:
+    """用实例密码解锁整个共享实例；错误密码不删除也不改写任何数据。"""
+    async with SessionFactory() as session:
+        row = await _load_instance_lock(session)
+    if row is None:
+        return JSONResponse(
+            status_code=409,
+            content={"error": "instance_not_initialized", "message": "实例尚未设置密码。"},
+        )
+    global _instance_unlocked, _last_activity_at, _failed_attempts, _restricted_until
+    if _restricted_until is not None and _now() < _restricted_until:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "password_attempts_restricted",
+                "message": "错误次数过多，请稍后再试。",
+                "retry_after_seconds": max(1, int((_restricted_until - _now()).total_seconds()) + 1),
+            },
+        )
+    if not _verify_instance_password(payload.password, row.password_salt, row.password_hash):
+        _failed_attempts += 1
+        if _failed_attempts >= LOCK_MAX_FAILURES:
+            _restricted_until = _now() + timedelta(seconds=LOCK_RESTRICT_SECONDS)
+        return JSONResponse(
+            status_code=401,
+            content={"error": "invalid_password", "message": "密码错误。"},
+        )
+    _instance_unlocked = True
+    _last_activity_at = _now()
+    _failed_attempts = 0
+    _restricted_until = None
+    return {"locked": False}
+
+
+@app.post("/api/instance/lock")
+async def lock_instance() -> dict[str, Any]:
+    """手动锁定整个共享实例；所有会话立即要求重新解锁，进行中操作安全取消。"""
+    async with SessionFactory() as session:
+        if await _load_instance_lock(session) is None:
+            return JSONResponse(
+                status_code=409,
+                content={"error": "instance_not_initialized", "message": "实例尚未设置密码。"},
+            )
+    global _instance_unlocked
+    _instance_unlocked = False
+    cancelled = await _cancel_inflight_tasks("实例已锁定")
+    return {"locked": True, "cancelled_running_tasks": cancelled}
 
 
 async def current_row(session: AsyncSession) -> ResumeRow | None:

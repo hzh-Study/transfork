@@ -165,6 +165,13 @@ async def _run_restart_check(log_path) -> None:
             f"端口 {PORT} 在测试开始前已有服务在应答（Windows 双绑定会掩盖它）。占用者: {_port_owner(PORT)}。"
             "残留来源此前未定位——请结束该进程并记录其身份。"
         )
+    # 本用例验收「无实例密码（V1 兼容）实例」的重启持久化；实例锁定生命周期
+    # 由 test_instance_password_locking 覆盖。库中可能残留其他用例/轮次写入的
+    # instance_lock 行，先清掉，保证子进程以未初始化实例启动。
+    from app.main import engine
+
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("DROP TABLE IF EXISTS instance_lock")
     proc = _spawn_uvicorn(log_path)
     try:
         await _wait_healthy()
