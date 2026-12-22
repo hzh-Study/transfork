@@ -63,6 +63,20 @@ SCOPE_TABLES: tuple[tuple[str, str], ...] = (
     ("diagnosis_records", "记录"),
     ("matching_records", "记录"),
     ("ats_records", "记录"),
+    ("risk_records", "记录"),
+    ("career_entries", "职业档案"),
+    ("career_entry_history", "职业档案"),
+    ("career_entry_sources", "职业档案"),
+    ("career_entry_references", "职业档案"),
+    ("career_extract_candidates", "职业档案"),
+    ("identity_fields", "身份资料"),
+    ("custom_templates", "模板"),
+    ("interview_records", "面试准备"),
+    ("interview_questions", "面试准备"),
+    ("interview_question_versions", "面试准备"),
+    ("interview_edit_history", "面试准备"),
+    ("job_documents", "求职文档"),
+    ("job_document_history", "求职文档"),
 )
 
 # 载荷中 API Key 额外封装的域分离信息
@@ -362,6 +376,21 @@ _RELATIONS: tuple[tuple[str, str, str], ...] = (
     ("matching_records", "resume_id", "resume_versions"),
     ("matching_records", "job_target_id", "job_targets"),
     ("optimization_records", "job_target_id", "job_targets"),
+    # V2 兄弟工单表（03/04/05/07/08/09/10）的引用关系
+    ("risk_records", "resume_id", "resume_versions"),
+    ("career_extract_candidates", "resume_id", "resume_versions"),
+    ("career_entry_history", "entry_id", "career_entries"),
+    ("career_entry_sources", "entry_id", "career_entries"),
+    ("career_entry_sources", "resume_id", "resume_versions"),
+    ("career_entry_references", "entry_id", "career_entries"),
+    ("career_entry_references", "ref_id", "career_entries"),
+    ("interview_records", "resume_id", "resume_versions"),
+    ("interview_questions", "record_id", "interview_records"),
+    ("interview_question_versions", "question_id", "interview_questions"),
+    ("interview_edit_history", "record_id", "interview_records"),
+    ("interview_edit_history", "question_id", "interview_questions"),
+    ("job_documents", "resume_id", "resume_versions"),
+    ("job_document_history", "document_id", "job_documents"),
 )
 
 

@@ -382,12 +382,36 @@ function targetJdPreview(target: JobTarget) {
   <nav aria-label="主要导航" class="border-b border-slate-200 bg-white">
     <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-5 py-3 sm:px-8">
       <RouterLink to="/" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">简历</RouterLink>
+      <RouterLink
+        to="/career-profile"
+        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+        data-testid="nav-career-profile"
+      >
+        职业档案
+      </RouterLink>
       <RouterLink to="/diagnosis" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">全文诊断</RouterLink>
       <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
       <RouterLink to="/targeted-optimization" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位定向优化</RouterLink>
+      <RouterLink
+        to="/job-documents"
+        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+        data-testid="nav-job-documents"
+      >
+        求职文档
+      </RouterLink>
       <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
+      <RouterLink to="/risk" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-risk-check">风险检测</RouterLink>
+      <RouterLink to="/interview" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-interview">面试准备</RouterLink>
       <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
+      <RouterLink
+        to="/identity"
+        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+        data-testid="nav-identity"
+      >
+        身份资料
+      </RouterLink>
       <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
+      <RouterLink to="/settings/templates" data-testid="templates-nav" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模板</RouterLink>
       <RouterLink to="/settings/instance" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">实例设置</RouterLink>
       <RouterLink to="/settings/backup" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">备份与恢复</RouterLink>
       <div class="ml-auto flex items-center gap-2">
