@@ -255,3 +255,86 @@ export async function batchCareerEntries(payload: {
     }),
   )
 }
+
+// ---- 简历提取候选（工单 05） ----
+
+export type CareerCandidateOrigin = 'structured' | 'unrecognized'
+
+export type CareerCandidateState = 'active' | 'confirmed' | 'discarded'
+
+export type CareerCandidate = {
+  id: number
+  resume_id: number
+  origin: CareerCandidateOrigin
+  entry_type: CareerEntryType | null
+  state: CareerCandidateState
+  title: string | null
+  body: string | null
+  time_start: string | null
+  time_end: string | null
+  org: string | null
+  tags: string[]
+  source_note: string | null
+  source_text: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type CareerExtractResult = {
+  resume_id: number
+  resume_name: string
+  raw_revision: number
+  structure_revision: number
+  candidates: CareerCandidate[]
+}
+
+export type CareerCandidatePatch = {
+  entry_type?: CareerEntryType
+  title?: string | null
+  body?: string | null
+  time_start?: string | null
+  time_end?: string | null
+  org?: string | null
+  tags?: string[]
+  source_note?: string | null
+}
+
+export async function extractCareerCandidates(): Promise<CareerExtractResult> {
+  return json(await fetch(`${apiBase}/career-profile/extract`, { method: 'POST' }))
+}
+
+export async function listCareerCandidates(): Promise<CareerCandidate[]> {
+  const value = await json<{ candidates: CareerCandidate[] }>(await fetch(`${apiBase}/career-profile/candidates`))
+  return value.candidates
+}
+
+export async function updateCareerCandidate(
+  candidateId: number,
+  payload: CareerCandidatePatch,
+): Promise<CareerCandidate> {
+  const value = await json<{ candidate: CareerCandidate }>(
+    await fetch(`${apiBase}/career-profile/candidates/${candidateId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+  return value.candidate
+}
+
+export async function confirmCareerCandidate(
+  candidateId: number,
+): Promise<{ candidate: CareerCandidate; entry: CareerEntry }> {
+  return json(
+    await fetch(`${apiBase}/career-profile/candidates/${candidateId}/confirm`, {
+      method: 'POST',
+    }),
+  )
+}
+
+export async function discardCareerCandidate(candidateId: number): Promise<CareerCandidate> {
+  const value = await json<{ candidate: CareerCandidate }>(
+    await fetch(`${apiBase}/career-profile/candidates/${candidateId}/discard`, { method: 'POST' }),
+  )
+  return value.candidate
+}
