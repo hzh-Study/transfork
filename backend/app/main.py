@@ -5388,6 +5388,8 @@ async def restore_backup(payload: BackupRestoreInput) -> Any:
     finally:
         if temp_dir is not None:
             backup_module.cleanup_temp_dir(temp_dir)
+
+
 class IdentityFieldCreateInput(BaseModel):
     kind: str
     value: str = Field(max_length=500)
@@ -6439,6 +6441,7 @@ async def export_job_document(payload: JobDocumentExportPayload) -> Response:
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
     )
+
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
