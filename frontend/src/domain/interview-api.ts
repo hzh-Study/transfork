@@ -1,6 +1,12 @@
 /** 面试准备（工单 08）：预览、任务生命周期、记录/题目版本、历史与导出。 */
 
 import type { CareerEntry } from './career-profile-api'
+import type {
+  ModelServiceView,
+  TaskGenerationParams,
+  TaskPreviewView,
+  TemplateSnapshot,
+} from './generation-task-types'
 import type { IdentityField } from './identity-api'
 
 export type InterviewInput = {
@@ -18,6 +24,8 @@ export type InterviewInput = {
   categories: string[]
   question_count: number
   supplementary_context: string
+  /** 一次任务最多一个模板（工单 11 AC2）；创建时钉入内容快照 */
+  template_id?: number | null
 }
 
 export type InterviewService = {
@@ -87,6 +95,10 @@ export type InterviewPreview = {
   final_text: string
   identity: InterviewIdentityReport
   service: InterviewService
+  /** 工单 11 AC3：生成参数、模板快照与事实约束摘要随预览一并展示 */
+  params: TaskGenerationParams
+  template: TemplateSnapshot | null
+  fact_constraints: string[]
   raw_revision: number
   structure_revision: number
 }
@@ -108,7 +120,8 @@ export type InterviewTask = {
   record: InterviewTaskRecordRef | null
   error_category?: string | null
   input_snapshot?: InterviewSnapshot | null
-  service?: string | null
+  service?: ModelServiceView | null
+  params?: TaskGenerationParams | null
   config_revision: number
   final_text?: string | null
   identity?: InterviewIdentityReport | null
@@ -249,7 +262,9 @@ export async function cancelInterviewTask(taskId: string): Promise<{ task_id: st
   )
 }
 
-export async function retryInterviewTask(taskId: string): Promise<InterviewTask & { retried_from?: string }> {
+export async function retryInterviewTask(
+  taskId: string,
+): Promise<InterviewTask & { retried_from?: string; preview?: TaskPreviewView }> {
   return json(
     await fetch(`${apiBase}/interview-tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' }),
     '重试面试准备任务失败。',

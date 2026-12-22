@@ -5730,7 +5730,7 @@ async def get_job_document_task(task_id: str) -> dict[str, Any]:
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
             "params": json.loads(task.operation_params) if task.operation_params else None,
-            "service": config.base_url if config else None,
+            "service": model_service_view(config) if config else None,
             "config_revision": task.config_revision,
         }
 
@@ -10618,7 +10618,7 @@ async def get_interview_task(task_id: str) -> dict[str, Any]:
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
             "params": json.loads(task.operation_params) if task.operation_params else None,
-            "service": config.base_url if config else None,
+            "service": model_service_view(config) if config else None,
             "config_revision": task.config_revision,
         }
 
