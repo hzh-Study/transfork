@@ -211,6 +211,19 @@ ENC_TEXT_TARGETS: tuple[tuple[str, str], ...] = (
     ("ats_records", "analysis_json"),
     ("ats_records", "source_name"),
     ("ats_records", "remediation_states"),
+    ("career_entries", "title"),
+    ("career_entries", "body"),
+    ("career_entries", "time_start"),
+    ("career_entries", "time_end"),
+    ("career_entries", "org"),
+    ("career_entries", "tags"),
+    ("career_entries", "source_note"),
+    ("career_entries", "evidence"),
+    ("career_entry_history", "summary"),
+    ("career_entry_history", "state_json"),
+    ("career_entry_sources", "source_name"),
+    ("career_entry_sources", "note"),
+    ("career_entry_references", "ref_label"),
 )
 ENC_BYTES_TARGETS: tuple[tuple[str, str], ...] = (("resume_source_files", "content"),)
 

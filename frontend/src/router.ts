@@ -7,11 +7,13 @@ import MatchingView from './views/MatchingView.vue'
 import AtsCheckView from './views/AtsCheckView.vue'
 import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
 import InstanceSettingsView from './views/InstanceSettingsView.vue'
+import CareerProfileView from './views/CareerProfileView.vue'
 
 export default createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'resume-intake', component: ResumeIntakeView },
+    { path: '/career-profile', name: 'career-profile', component: CareerProfileView },
     { path: '/diagnosis', name: 'diagnosis', component: DiagnosisView },
     { path: '/matching', name: 'matching', component: MatchingView },
     { path: '/targeted-optimization', name: 'targeted-optimization', component: TargetedOptimizationView },

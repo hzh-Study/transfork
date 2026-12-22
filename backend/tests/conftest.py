@@ -63,6 +63,10 @@ TABLES = (
     "job_targets",
     "resume_edit_history",
     "resume_source_files",
+    "career_entries",
+    "career_entry_history",
+    "career_entry_sources",
+    "career_entry_references",
 )
 
 
