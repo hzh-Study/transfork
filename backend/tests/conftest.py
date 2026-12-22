@@ -69,6 +69,7 @@ TABLES = (
     "career_entry_history",
     "career_entry_sources",
     "career_entry_references",
+    "career_extract_candidates",
     "identity_fields",
     "job_documents",
     "job_document_history",

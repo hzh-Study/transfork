@@ -28,6 +28,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from app import data_crypto, log_scrub
 from app.ats_layout import analyze_with_layout, source_mismatch_hint
 from app.ats_rules import analyze_text_ats
+from app.career_extract import extract_profile_candidates
 from app.data_crypto import EncryptedBytes, EncryptedText
 from app.export_documents import (
     ats_document_blocks,
@@ -717,6 +718,44 @@ class IdentityFieldRow(Base):
     # kind=other 时的自定义名称；其余类别展示名由 KIND_LABELS 推导
     label: Mapped[str | None] = mapped_column(String(64), nullable=True)
     value: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class CareerExtractCandidateRow(Base):
+    """简历提取候选（工单 05）：从当前有效结构化简历与未识别内容本地提取的暂存行。
+
+    未确认（active）候选不是职业档案条目、不参与下游选择；确认后落为档案条目
+    并标记 confirmed，放弃标记 discarded。origin=unrecognized 的候选只携带候选
+    正文，确认时落为草稿；结构化来源确认落为待确认——均不自动标为已核实。
+    内容列字段级加密（ADR-0003）；新一次提取重置整个候选批次；随清空全部
+    数据与来源简历删除一并清理。
+    """
+
+    __tablename__ = "career_extract_candidates"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    # structured | unrecognized
+    origin: Mapped[str] = mapped_column(String(20), nullable=False)
+    # 六种档案主类型之一；未归类候选为 None（确认前须由用户指定）
+    entry_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # active | confirmed | discarded
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="active", index=True)
+    title: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    body: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    time_start: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    time_end: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    org: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # JSON 字符串数组（如 ["后端","架构"]）
+    tags: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    source_note: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 提取时的来源片段快照（与可编辑正文分离，编辑不改写来源）
+    source_text: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -4743,6 +4782,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         JobTargetRow,
         ResumeHistoryRow,
         ResumeSourceFileRow,
+        CareerExtractCandidateRow,
     ):
         await session.execute(delete(model).where(model.resume_id == version_id))
     # 求职文档随简历版本级联删除：先删编辑历史，再删记录（快照/原始结果在行内）
@@ -4906,6 +4946,7 @@ async def clear_all_local_data() -> dict[str, Any]:
             CareerEntrySourceRow,
             CareerEntryHistoryRow,
             CareerEntryRow,
+            CareerExtractCandidateRow,
         ):
             for row in (await session.execute(select(table))).scalars().all():
                 await session.delete(row)
@@ -7420,6 +7461,224 @@ async def batch_career_entries(payload: CareerBatchInput) -> dict[str, Any]:
                 item["marked_references"] = len(references)
         await session.commit()
         return {"action": payload.action, "executed": True, "items": items}
+
+
+# ---------------------------------------------------------------------------
+# 工单 05：从简历提取档案候选（本地提取 → 逐项编辑 → 确认/放弃）
+# ---------------------------------------------------------------------------
+# 候选是暂存批次：提取重置全部 active 候选；未确认候选不落为档案条目、
+# 不参与下游选择。提取只读当前有效结构化简历与未识别内容（过期 409），
+# 完全本地运行、不调用模型服务、不创建生成任务。
+
+
+def serialize_career_candidate(row: CareerExtractCandidateRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "resume_id": row.resume_id,
+        "origin": row.origin,
+        "entry_type": row.entry_type,
+        "state": row.state,
+        "title": row.title,
+        "body": row.body,
+        "time_start": row.time_start,
+        "time_end": row.time_end,
+        "org": row.org,
+        "tags": json.loads(row.tags) if row.tags else [],
+        "source_note": row.source_note,
+        "source_text": row.source_text,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+async def _career_extract_snapshot(session: AsyncSession) -> tuple[ResumeVersionRow, dict[str, Any]]:
+    """提取前置：需要已保存、已解析且不过期的结构化简历；返回快照。"""
+    selected = await require_selected_version(session)
+    if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+        raise HTTPException(
+            status_code=409,
+            detail="尚未完成简历解析或原始简历文本已修改（结构过期），请先重新解析再提取档案候选。",
+        )
+    try:
+        parsed = json.loads(selected.parsed_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    snapshot = {
+        "sections": parsed.get("sections") or [],
+        "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
+    }
+    return selected, snapshot
+
+
+async def _active_candidate_row(session: AsyncSession, candidate_id: int) -> CareerExtractCandidateRow:
+    row = await session.get(CareerExtractCandidateRow, candidate_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="提取候选不存在。")
+    return row
+
+
+@app.post("/api/career-profile/extract")
+async def extract_career_candidates() -> dict[str, Any]:
+    """从当前有效结构化简历与未识别内容本地提取候选（重置候选批次）。
+
+    完全本地：不调用模型服务、不创建生成任务、不外发任何数据。
+    过期或未解析的结构化内容不能发起提取（409，档案来源必须是当前有效简历）。
+    """
+    async with SessionFactory() as session:
+        selected, snapshot = await _career_extract_snapshot(session)
+        extracted = extract_profile_candidates(snapshot)
+        # 新一次提取即新批次：旧的未处理候选整体让位（确认/放弃过的行一并清理）
+        await session.execute(delete(CareerExtractCandidateRow))
+        now = datetime.now(timezone.utc).isoformat()
+        for item in extracted:
+            session.add(
+                CareerExtractCandidateRow(
+                    resume_id=selected.id,
+                    origin=item["origin"],
+                    entry_type=item["entry_type"],
+                    state="active",
+                    title=item["title"],
+                    body=item["body"],
+                    time_start=item["time_start"],
+                    time_end=item["time_end"],
+                    org=item["org"],
+                    tags=json.dumps(item["tags"], ensure_ascii=False),
+                    source_note=item["source_note"],
+                    source_text=item["source_text"],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        await session.commit()
+        rows = (
+            (await session.execute(select(CareerExtractCandidateRow).order_by(CareerExtractCandidateRow.id.asc())))
+            .scalars()
+            .all()
+        )
+        return {
+            "resume_id": selected.id,
+            "resume_name": selected.name,
+            "raw_revision": selected.raw_revision,
+            "structure_revision": selected.structure_revision,
+            "candidates": [serialize_career_candidate(row) for row in rows],
+        }
+
+
+@app.get("/api/career-profile/candidates")
+async def list_career_candidates() -> dict[str, Any]:
+    """当前未处理（active）的提取候选批次，按提取顺序返回。"""
+    async with SessionFactory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(CareerExtractCandidateRow)
+                    .where(CareerExtractCandidateRow.state == "active")
+                    .order_by(CareerExtractCandidateRow.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {"candidates": [serialize_career_candidate(row) for row in rows]}
+
+
+class CareerCandidatePatchInput(BaseModel):
+    """编辑候选的主类型与字段（只允许改 active 候选；null 字段不覆盖）。"""
+
+    entry_type: str | None = None
+    title: str | None = None
+    body: str | None = None
+    time_start: str | None = None
+    time_end: str | None = None
+    org: str | None = None
+    tags: list[str] | None = None
+    source_note: str | None = None
+
+
+@app.patch("/api/career-profile/candidates/{candidate_id}")
+async def update_career_candidate(candidate_id: int, payload: CareerCandidatePatchInput) -> dict[str, Any]:
+    """逐项编辑候选：可改主类型（含为未归类候选指定类型）与各内容字段。"""
+    async with SessionFactory() as session:
+        row = await _active_candidate_row(session, candidate_id)
+        if row.state != "active":
+            raise HTTPException(status_code=409, detail="该候选已确认或已放弃，不能编辑。")
+        if payload.entry_type is not None:
+            if payload.entry_type not in CAREER_ENTRY_TYPES:
+                raise HTTPException(status_code=400, detail="未知的档案条目类型。")
+            row.entry_type = payload.entry_type
+        for field in ("title", "body", "time_start", "time_end", "org", "source_note"):
+            value = getattr(payload, field)
+            if value is not None:
+                setattr(row, field, value)
+        if payload.tags is not None:
+            row.tags = json.dumps(payload.tags, ensure_ascii=False)
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        await session.refresh(row)
+        return {"candidate": serialize_career_candidate(row)}
+
+
+@app.post("/api/career-profile/candidates/{candidate_id}/confirm")
+async def confirm_career_candidate(candidate_id: int) -> dict[str, Any]:
+    """确认候选 → 落为档案条目（带来源简历关系），候选标记 confirmed。
+
+    状态规则：结构化来源落为待确认，未识别内容来源落为草稿——均不自动
+    标为已核实；未指定主类型的候选不能确认（无法归类的未识别内容须由
+    用户先指定主类型）。确认后条目走 03 的状态机，可再手动标为已核实。
+    """
+    async with SessionFactory() as session:
+        row = await _active_candidate_row(session, candidate_id)
+        if row.state != "active":
+            raise HTTPException(status_code=409, detail="该候选已确认或已放弃。")
+        if not row.entry_type:
+            raise HTTPException(status_code=400, detail="请先为候选指定档案主类型，再确认。")
+        status = "pending" if row.origin == "structured" else "draft"
+        entry = CareerEntryRow(
+            entry_type=row.entry_type,
+            status=status,
+            title=row.title,
+            body=row.body,
+            time_start=row.time_start,
+            time_end=row.time_end,
+            org=row.org,
+            tags=row.tags or json.dumps([], ensure_ascii=False),
+            source_note=row.source_note,
+            evidence=None,
+        )
+        session.add(entry)
+        await session.flush()
+        await record_career_history(session, entry, "从简历提取确认")
+        # 来源简历关系：简历已删除则跳过（候选只是暂存，条目本身保留）
+        version = await session.get(ResumeVersionRow, row.resume_id)
+        if version is not None:
+            session.add(
+                CareerEntrySourceRow(
+                    entry_id=entry.id,
+                    resume_id=version.id,
+                    source_name=version.name,
+                    source_status="active",
+                )
+            )
+        row.state = "confirmed"
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        await session.refresh(row)
+        await session.refresh(entry)
+        return {"candidate": serialize_career_candidate(row), "entry": serialize_career_entry(entry)}
+
+
+@app.post("/api/career-profile/candidates/{candidate_id}/discard")
+async def discard_career_candidate(candidate_id: int) -> dict[str, Any]:
+    """放弃候选：只标记 discarded，不创建档案条目。"""
+    async with SessionFactory() as session:
+        row = await _active_candidate_row(session, candidate_id)
+        if row.state != "active":
+            raise HTTPException(status_code=409, detail="该候选已确认或已放弃。")
+        row.state = "discarded"
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        await session.refresh(row)
+        return {"candidate": serialize_career_candidate(row)}
 
 
 class ResumeDocumentExportPayload(BaseModel):
