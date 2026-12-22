@@ -386,6 +386,7 @@ function targetJdPreview(target: JobTarget) {
       <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
       <RouterLink to="/targeted-optimization" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位定向优化</RouterLink>
       <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
+      <RouterLink to="/risk" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-risk-check">风险检测</RouterLink>
       <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
       <RouterLink
         to="/identity"

@@ -44,6 +44,7 @@ from app.identity import (
     kind_label,
     release_identity_fields,
 )
+from app.risk_rules import analyze_risks
 from app.template_rules import (
     TemplateRuleError,
     build_export_definition,
@@ -551,6 +552,34 @@ class AtsRecordRow(Base):
     remediation_states: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     # 本记录最近一次整改写入后的结构版本（同工单 04 applied_structure_revision）
     applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class RiskRecordRow(Base):
+    """风险检测记录（GLOSSARY「风险检测记录」）：用户主动发起的一次本地风险检测结果。
+
+    检测输入为当前有效结构化简历与未识别内容（不含原始简历文本）；六类规则
+    结果与等级合计保存在 results_json，规则版本随记录保存（规则升级不改写
+    旧记录，重新检测创建新记录）。用户处理状态（已核实/计划修改/忽略 + 备注）
+    独立保存在 finding_states，原始检测结果不可变，状态不代表系统确认事实。
+    内容变化后旧记录保留可查看，读取时按 raw/structure 版本标记基于旧内容；
+    可单独删除（连同输入快照），随简历版本删除与清空全部数据级联清理。
+    """
+
+    __tablename__ = "risk_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    resume_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    raw_revision: Mapped[int] = mapped_column(nullable=False)
+    structure_revision: Mapped[int] = mapped_column(nullable=False)
+    # 检测输入快照：{"sections": [...], "unrecognizedSegments": [...]}（无原文）
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    rule_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    results_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 用户处理状态（JSON：finding_id → {state, note, decided_at}）
+    finding_states: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -4605,6 +4634,7 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         DiagnosisRecordRow,
         MatchingRecordRow,
         AtsRecordRow,
+        RiskRecordRow,
         GenerationTaskRow,
         JobTargetRow,
         ResumeHistoryRow,
@@ -4688,6 +4718,7 @@ async def resume_version_deletion_impact(version_id: int) -> dict[str, Any]:
             "diagnosis_records": await count_of(DiagnosisRecordRow),
             "matching_records": await count_of(MatchingRecordRow),
             "ats_records": await count_of(AtsRecordRow),
+            "risk_records": await count_of(RiskRecordRow),
             "tasks": task_count,
             "running_tasks": len(running),
             # 每个生成任务携带一份输入快照；记录自身的快照随记录计数展示
@@ -4735,6 +4766,8 @@ async def clear_all_local_data() -> dict[str, Any]:
         for row in (await session.execute(select(MatchingRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(AtsRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(RiskRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(JobTargetRow))).scalars().all():
             await session.delete(row)
@@ -7067,3 +7100,200 @@ async def get_template_snapshot(template_id: int) -> dict[str, Any]:
     async with SessionFactory() as session:
         row = await _get_template_row(session, template_id)
         return {"snapshot": template_content_snapshot(row)}
+
+
+# ---------------------------------------------------------------------------
+# 本地风险与合规检测（工单 07）：用户主动发起，完全本地——不创建生成任务、
+# 不调用模型、不外发；检测输入只含当前有效结构化简历与未识别内容。
+# ---------------------------------------------------------------------------
+
+RISK_FINDING_STATES = ("已核实", "计划修改", "忽略")
+
+
+def record_finding_states(record: RiskRecordRow) -> dict[str, dict[str, Any]]:
+    """读取风险记录上独立保存的用户处理状态（坏数据按空处理）。"""
+    if not record.finding_states:
+        return {}
+    try:
+        parsed = json.loads(record.finding_states)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def serialize_risk_record(
+    row: RiskRecordRow,
+    *,
+    resume_name: str | None,
+    version: ResumeVersionRow | None,
+) -> dict[str, Any]:
+    """序列化风险检测记录：结果快照原样保留，内容变化只在读取时标记旧内容。
+
+    每条问题合并展示用户处理状态（state/note/decided_at）；状态只是用户的
+    处理决定，不改写原始检测结果，也不代表系统确认问题真实性。
+    """
+    results = json.loads(row.results_json)
+    states = record_finding_states(row)
+    input_stale = (
+        version is None
+        or version.raw_revision != row.raw_revision
+        or version.structure_revision != row.structure_revision
+    )
+    findings = []
+    for item in results.get("findings") or []:
+        entry = states.get(item.get("id")) or {}
+        state = entry.get("state")
+        if state not in RISK_FINDING_STATES:
+            state = None
+        findings.append(
+            {
+                **item,
+                "state": state,
+                "note": entry.get("note") if isinstance(entry.get("note"), str) else "",
+                "decided_at": entry.get("decided_at") if state is not None else None,
+            }
+        )
+    return {
+        "id": row.id,
+        "type": "risk_check",
+        "created_at": row.created_at,
+        "resume_id": row.resume_id,
+        "resume_name": resume_name,
+        "raw_revision": row.raw_revision,
+        "structure_revision": row.structure_revision,
+        "rule_version": row.rule_version,
+        "results": {**results, "findings": findings},
+        "input_snapshot": json.loads(row.input_snapshot),
+        "finding_states": states,
+        "input_stale": input_stale,
+    }
+
+
+async def _risk_check_snapshot(session: AsyncSession) -> tuple[ResumeVersionRow, dict[str, Any]]:
+    """检测前置：需要已保存、已解析且不过期的结构化简历；返回快照。"""
+    selected = await require_selected_version(session)
+    if selected.parse_status != "parsed" or selected.parsed_from_raw_revision != selected.raw_revision:
+        raise HTTPException(
+            status_code=409,
+            detail="尚未完成简历解析或原始简历文本已修改（结构过期），请先重新解析再进行风险检测。",
+        )
+    try:
+        parsed = json.loads(selected.parsed_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    snapshot = {
+        "sections": parsed.get("sections") or [],
+        "unrecognizedSegments": parsed.get("unrecognizedSegments") or [],
+    }
+    return selected, snapshot
+
+
+@app.post("/api/risk/checks")
+async def create_risk_check() -> dict[str, Any]:
+    """用户主动发起一次本地风险检测（不调用模型、不外发、不建任务）。
+
+    每次主动调用创建一条独立记录，保存输入快照、规则版本与六类规则结果；
+    规则升级不改写旧记录，重新检测即新记录。
+    """
+    async with SessionFactory() as session:
+        selected, snapshot = await _risk_check_snapshot(session)
+        results = analyze_risks(snapshot)
+        row = RiskRecordRow(
+            id=uuid.uuid4().hex,
+            resume_id=selected.id,
+            raw_revision=selected.raw_revision,
+            structure_revision=selected.structure_revision,
+            input_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            rule_version=str(results.get("rule_version") or ""),
+            results_json=json.dumps(results, ensure_ascii=False),
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"record": serialize_risk_record(row, resume_name=selected.name, version=selected)}
+
+
+@app.get("/api/risk/records")
+async def list_risk_records() -> dict[str, Any]:
+    """当前选中简历版本的风险检测记录，按创建时间倒序；读取时标记旧内容。"""
+    async with SessionFactory() as session:
+        selected = await selected_version_row(session)
+        if selected is None:
+            return {"records": [], "resume_id": None, "resume_name": None}
+        rows = (
+            (
+                await session.execute(
+                    select(RiskRecordRow)
+                    .where(RiskRecordRow.resume_id == selected.id)
+                    .order_by(RiskRecordRow.created_at.desc(), RiskRecordRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        records = [serialize_risk_record(row, resume_name=selected.name, version=selected) for row in rows]
+        return {"records": records, "resume_id": selected.id, "resume_name": selected.name}
+
+
+async def _load_risk_record(session: AsyncSession, record_id: str) -> tuple[RiskRecordRow, ResumeVersionRow | None]:
+    row = await session.get(RiskRecordRow, record_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="风险检测记录不存在。")
+    version = await session.get(ResumeVersionRow, row.resume_id)
+    return row, version
+
+
+@app.get("/api/risk/records/{record_id}")
+async def get_risk_record(record_id: str) -> dict[str, Any]:
+    """单条风险检测记录：规则版本、六类结果、处理状态与输入快照。"""
+    async with SessionFactory() as session:
+        row, version = await _load_risk_record(session, record_id)
+        return {"record": serialize_risk_record(row, resume_name=version.name if version else None, version=version)}
+
+
+class RiskFindingStateInput(BaseModel):
+    """逐条处理状态：已核实 / 计划修改 / 忽略，可附备注；state 为 null 表示清除。"""
+
+    state: Literal["已核实", "计划修改", "忽略"] | None = None
+    note: str | None = Field(default=None, max_length=500)
+
+
+@app.patch("/api/risk/records/{record_id}/findings/{finding_id}")
+async def update_risk_finding_state(record_id: str, finding_id: str, payload: RiskFindingStateInput) -> dict[str, Any]:
+    """设置单条问题的用户处理状态与备注（或清除）。
+
+    状态是用户的处理决定，不是系统对问题真实性的确认；只改 finding_states，
+    不改写 results_json 中的原始检测结果。
+    """
+    async with SessionFactory() as session:
+        row, version = await _load_risk_record(session, record_id)
+        try:
+            results = json.loads(row.results_json)
+        except (TypeError, ValueError):
+            results = {}
+        finding_ids = {item.get("id") for item in results.get("findings") or []}
+        if finding_id not in finding_ids:
+            raise HTTPException(status_code=404, detail="该问题不存在于本条检测记录。")
+        states = record_finding_states(row)
+        if payload.state is None:
+            states.pop(finding_id, None)
+        else:
+            states[finding_id] = {
+                "state": payload.state,
+                "note": payload.note or "",
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }
+        row.finding_states = json.dumps(states, ensure_ascii=False) if states else None
+        await session.commit()
+        await session.refresh(row)
+        return {"record": serialize_risk_record(row, resume_name=version.name if version else None, version=version)}
+
+
+@app.delete("/api/risk/records/{record_id}")
+async def delete_risk_record(record_id: str) -> dict[str, Any]:
+    """单独删除一条风险检测记录及其输入快照（不可恢复）。"""
+    async with SessionFactory() as session:
+        row, _version = await _load_risk_record(session, record_id)
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
