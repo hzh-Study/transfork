@@ -66,9 +66,10 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
       const chunks: Buffer[] = []
       request.on('data', (chunk) => chunks.push(chunk))
       request.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
         requests.push({
           authorization: request.headers.authorization,
-          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+          body,
         })
         if (failNext) {
           failNext = false
@@ -77,6 +78,20 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
           return
         }
         response.statusCode = 200
+        // 非流式请求（如连通性测试）按 OpenAI 契约回普通 JSON；流式任务才回 SSE
+        if (!body.stream) {
+          response.setHeader('Content-Type', 'application/json')
+          response.end(
+            JSON.stringify({
+              id: 'chatcmpl-interview-nonstream',
+              object: 'chat.completion',
+              created: 1,
+              model: 'controlled-interview-model',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
+            }),
+          )
+          return
+        }
         response.setHeader('Content-Type', 'text/event-stream')
         response.setHeader('Cache-Control', 'no-cache')
         const step = Math.max(1, Math.floor(INTERVIEW_CONTENT.length / 6))

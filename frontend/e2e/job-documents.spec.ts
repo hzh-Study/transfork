@@ -44,11 +44,27 @@ const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
       request.on('data', (chunk: Buffer) => chunks.push(chunk))
       request.on('end', () => {
         requests += 1
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
         if (failuresLeft > 0) {
           failuresLeft -= 1
           response.statusCode = 500
           response.setHeader('Content-Type', 'application/json')
           response.end(JSON.stringify({ error: { message: 'controlled failure' } }))
+          return
+        }
+        // 非流式请求（如连通性测试）按 OpenAI 契约回普通 JSON；流式任务才回 SSE
+        if (!body.stream) {
+          response.statusCode = 200
+          response.setHeader('Content-Type', 'application/json')
+          response.end(
+            JSON.stringify({
+              id: 'chatcmpl-jobdoc-nonstream',
+              object: 'chat.completion',
+              created: 1,
+              model: 'controlled-model',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
+            }),
+          )
           return
         }
         // 受控模型服务：流式返回求职文档 JSON + [DONE]（与 mock_openai job_document_ok 同形）

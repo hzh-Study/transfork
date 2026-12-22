@@ -26,6 +26,53 @@ type ControlledModel = {
   close: () => Promise<void>
 }
 
+// 与 mock_openai_server 的 interview_ok / job_document_ok 同形：
+// worker 按系统提示区分族，必须返回对应 JSON 契约，否则抽取失败。
+const INTERVIEW_CONTENT = JSON.stringify({
+  questions: [
+    {
+      category: 'resume_followup',
+      question: '请介绍你在星河科技负责的服务开发工作。',
+      star_points: ['任务：负责服务开发', '行动：设计并实现核心接口', '结果：服务按期上线'],
+      reference_answer: '我在星河科技负责服务开发，按期完成核心接口交付。',
+      needs_more_info: false,
+    },
+    {
+      category: 'behavioral',
+      question: '请分享一次你解决复杂技术难题的经历。',
+      star_points: ['任务：定位线上不稳定问题', '行动：梳理链路并补充监控', '结果：故障率下降'],
+      reference_answer: '我曾定位线上不稳定问题，通过链路梳理与监控补充解决了它。',
+      needs_more_info: true,
+    },
+    {
+      category: 'professional',
+      question: 'FastAPI 的依赖注入在实际项目中如何使用？',
+      star_points: ['概念：Depends 组合依赖', '实践：共享校验与会话'],
+      reference_answer: 'FastAPI 通过 Depends 组合复用依赖函数。',
+      needs_more_info: false,
+    },
+    {
+      category: 'general',
+      question: '你为什么想加入我们公司？',
+      star_points: ['动机：方向匹配', '依据：岗位职责与经历重合'],
+      reference_answer: '我的经历与岗位职责重合，希望在该方向持续深入。',
+      needs_more_info: false,
+    },
+  ],
+  advice: '面试前请按 STAR 结构完整演练每道题，并核对简历中的时间线和数字。',
+})
+
+const JOB_DOCUMENT_CONTENT = JSON.stringify({
+  document: '尊敬的招聘经理：\n\n我在星河科技负责服务开发，希望申请贵司职位。\n\n此致\n敬礼',
+  unverified: [{ quote: '希望申请贵司职位', reason: '输入资料未包含该申请结论' }],
+})
+
+function contentForRequest(body: Record<string, unknown>): string {
+  const messages = body.messages as Array<{ role: string; content: string }> | undefined
+  const system = String(messages?.find((item) => item.role === 'system')?.content ?? '')
+  return system.includes('面试') ? INTERVIEW_CONTENT : JOB_DOCUMENT_CONTENT
+}
+
 async function startControlledModel(): Promise<ControlledModel> {
   const requests: CapturedRequest[] = []
   let failNext = false
@@ -33,9 +80,10 @@ async function startControlledModel(): Promise<ControlledModel> {
     const chunks: Buffer[] = []
     request.on('data', (chunk) => chunks.push(chunk))
     request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
       requests.push({
         authorization: request.headers.authorization,
-        body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+        body,
       })
       if (failNext) {
         failNext = false
@@ -44,25 +92,30 @@ async function startControlledModel(): Promise<ControlledModel> {
         return
       }
       response.statusCode = 200
-      response.setHeader('Content-Type', 'application/json')
-      response.end(
-        JSON.stringify({
-          id: 'chatcmpl-v2-11',
-          object: 'chat.completion',
-          created: 1,
-          model: 'controlled-model',
-          choices: [
-            {
-              index: 0,
-              message: {
-                role: 'assistant',
-                content: '星河科技｜高级工程师\n• 负责服务开发（受控输出）',
-                finish_reason: 'stop',
-              },
-            },
-          ],
-        }),
-      )
+      const content = contentForRequest(body)
+      // 非流式（连通性测试）回 JSON；流式任务回 SSE + [DONE]（与 mock_openai 同形）
+      if (!body.stream) {
+        response.setHeader('Content-Type', 'application/json')
+        response.end(
+          JSON.stringify({
+            id: 'chatcmpl-v2-11-nonstream',
+            object: 'chat.completion',
+            created: 1,
+            model: 'controlled-model',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
+          }),
+        )
+        return
+      }
+      response.setHeader('Content-Type', 'text/event-stream')
+      response.setHeader('Cache-Control', 'no-cache')
+      const step = Math.max(1, Math.floor(content.length / 6))
+      for (let index = 0; index < content.length; index += step) {
+        const chunk = JSON.stringify({ choices: [{ delta: { content: content.slice(index, index + step) } }] })
+        response.write(`data: ${chunk}\n\n`)
+      }
+      response.write('data: [DONE]\n\n')
+      response.end()
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -77,6 +130,16 @@ async function startControlledModel(): Promise<ControlledModel> {
     close: () =>
       new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
   }
+}
+
+/** 申请一个刚关闭的端口：连接必然被拒绝（本机 127.0.0.1:9 可能有监听，不可靠）。 */
+async function closedPortUrl(): Promise<string> {
+  const probe = createServer(() => undefined)
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve))
+  const address = probe.address()
+  if (!address || typeof address === 'string') throw new Error('无法分配探测端口')
+  await new Promise<void>((resolve, reject) => probe.close((error) => (error ? reject(error) : resolve())))
+  return `http://127.0.0.1:${address.port}/v1`
 }
 
 const RAW_RESUME = [
@@ -322,12 +385,16 @@ test(`工单11：离线服务不可用 → 连通性失败可见、门禁拦截�
   const templateName = `离线模板-${Date.now()}`
   const configName = `工单11离线配置-${Date.now()}`
   await clearAll(page)
-  // 死端点：连通性测试必然失败（服务完全不可用）
-  await createConfigViaUi(page, 'http://127.0.0.1:9/v1', configName, true)
+  // 已关闭端点：连通性测试必然失败（服务完全不可用）
+  const deadUrl = await closedPortUrl()
+  await createConfigViaUi(page, deadUrl, configName, true)
   await testConnection(page, configName)
-  await expect(page.getByRole('alert').first()).toContainText('无法连接服务', {
+  // 失败类别随宿主网络环境不同（直连被拒=无法连接服务；系统代理=服务暂不可用），
+  // 稳定信号是「连接失败」前缀 + 失败类别 alert 可见，而不是具体类别文案
+  await expect(page.getByRole('status')).toContainText('连接失败', {
     timeout: NETWORK_ASSERT_TIMEOUT,
   })
+  await expect(page.getByRole('alert').first()).toBeVisible()
 
   await seedResumeIdentityTemplate(page, templateName)
 
