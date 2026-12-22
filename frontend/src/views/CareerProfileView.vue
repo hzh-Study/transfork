@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useCareerProfileStore } from '../stores/careerProfile'
+import { useResumeVersionsStore } from '../stores/resumeVersions'
+import { listIdentityFields } from '../domain/identity-api'
+import type { IdentityField } from '../domain/identity-api'
+import { sectionLabels } from '../domain/resume'
+import {
+  generateResumeFromProfile,
+  listCareerEntries,
+  previewProfileGenerate,
+} from '../domain/career-profile-api'
 import type {
   CareerCandidate,
   CareerEntry,
@@ -8,6 +17,8 @@ import type {
   CareerEntryHistoryItem,
   CareerEntryStatus,
   CareerEntryType,
+  ProfileGenerateManualAddition,
+  ProfileGeneratePreview,
 } from '../domain/career-profile-api'
 
 const store = useCareerProfileStore()
@@ -400,6 +411,196 @@ async function discardCandidate(candidate: CareerCandidate) {
     errorMessage.value = cause instanceof Error ? cause.message : '放弃候选失败。'
   }
 }
+
+// ---- 从档案生成简历（工单 06：确定性选材与拼装，不调用模型） ----
+
+const showGenerate = ref(false)
+const generatePreviewLoading = ref(false)
+const generateSubmitting = ref(false)
+const generateError = ref('')
+const generateName = ref('')
+const generateMode = ref<'generic' | 'targeted'>('generic')
+const generatePosition = ref('')
+const generateJd = ref('')
+const generateCompany = ref('')
+const verifiedEntries = ref<CareerEntry[]>([])
+const identityFields = ref<IdentityField[]>([])
+// 选择顺序即模块内条目顺序
+const generateSelectedIds = ref<number[]>([])
+const generateOverrides = ref<Record<number, string>>({})
+const generateIdentityIds = ref<number[]>([])
+const manualText = ref('')
+const manualModule = ref<string>('')
+const manualAdditions = ref<ProfileGenerateManualAddition[]>([])
+const generatePreview = ref<ProfileGeneratePreview | null>(null)
+
+const MODULE_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: '自动（按档案主类型）' },
+  ...(Object.entries(sectionLabels) as [string, string][]).map(([value, label]) => ({ value, label })),
+]
+
+const MANUAL_MODULE_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: '不归模块（未识别内容）' },
+  ...(Object.entries(sectionLabels) as [string, string][]).map(([value, label]) => ({ value, label })),
+]
+
+const generateSelectedEntries = computed(() =>
+  generateSelectedIds.value
+    .map((id) => verifiedEntries.value.find((entry) => entry.id === id))
+    .filter((entry): entry is CareerEntry => Boolean(entry)),
+)
+
+function generateErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : '请求失败，请稍后重试。'
+}
+
+async function openGenerate() {
+  generateError.value = ''
+  generatePreview.value = null
+  showGenerate.value = true
+  try {
+    verifiedEntries.value = await listCareerEntries({ selectable_only: true })
+    identityFields.value = await listIdentityFields()
+  } catch (error) {
+    generateError.value = generateErrorMessage(error)
+  }
+}
+
+function toggleGenerateEntry(id: number) {
+  const index = generateSelectedIds.value.indexOf(id)
+  if (index >= 0) {
+    generateSelectedIds.value.splice(index, 1)
+    const next = { ...generateOverrides.value }
+    delete next[id]
+    generateOverrides.value = next
+  } else {
+    generateSelectedIds.value.push(id)
+  }
+  generatePreview.value = null
+}
+
+function moveGenerateEntry(id: number, delta: -1 | 1) {
+  const index = generateSelectedIds.value.indexOf(id)
+  const target = index + delta
+  if (index < 0 || target < 0 || target >= generateSelectedIds.value.length) return
+  const ids = [...generateSelectedIds.value]
+  const [moved] = ids.splice(index, 1)
+  ids.splice(target, 0, moved)
+  generateSelectedIds.value = ids
+  generatePreview.value = null
+}
+
+function toggleGenerateIdentity(id: number) {
+  const index = generateIdentityIds.value.indexOf(id)
+  if (index >= 0) generateIdentityIds.value.splice(index, 1)
+  else generateIdentityIds.value.push(id)
+  generatePreview.value = null
+}
+
+function setGenerateOverride(id: number, module: string) {
+  if (module) generateOverrides.value = { ...generateOverrides.value, [id]: module }
+  else {
+    const next = { ...generateOverrides.value }
+    delete next[id]
+    generateOverrides.value = next
+  }
+  generatePreview.value = null
+}
+
+function onOverrideChange(entryId: number, event: Event) {
+  setGenerateOverride(entryId, (event.target as HTMLSelectElement).value)
+}
+
+function moduleLabel(module: string | null): string {
+  if (!module) return '未识别内容'
+  return (sectionLabels as Record<string, string>)[module] ?? module
+}
+
+function addManualAddition() {
+  const text = manualText.value.trim()
+  if (!text) {
+    generateError.value = '手动添加内容不能为空。'
+    return
+  }
+  manualAdditions.value = [...manualAdditions.value, { module: manualModule.value || null, text }]
+  manualText.value = ''
+  generateError.value = ''
+  generatePreview.value = null
+}
+
+function removeManualAddition(index: number) {
+  manualAdditions.value = manualAdditions.value.filter((_, i) => i !== index)
+  generatePreview.value = null
+}
+
+function buildGeneratePayload() {
+  const module_overrides: Record<string, string> = {}
+  for (const [id, module] of Object.entries(generateOverrides.value)) {
+    if (module) module_overrides[id] = module
+  }
+  return {
+    entry_ids: [...generateSelectedIds.value],
+    identity_field_ids: [...generateIdentityIds.value],
+    module_overrides,
+    manual_additions: manualAdditions.value.map((item) => ({ ...item })),
+    job_target:
+      generateMode.value === 'targeted'
+        ? {
+            position_name: generatePosition.value.trim() || null,
+            jd: generateJd.value,
+            company: generateCompany.value.trim() || null,
+          }
+        : null,
+  }
+}
+
+async function runGeneratePreview() {
+  generateError.value = ''
+  if (generateSelectedIds.value.length === 0) {
+    generateError.value = '未选择任何已核实的职业档案条目，无法预览。'
+    generatePreview.value = null
+    return
+  }
+  generatePreviewLoading.value = true
+  try {
+    generatePreview.value = await previewProfileGenerate(buildGeneratePayload())
+  } catch (error) {
+    generatePreview.value = null
+    generateError.value = generateErrorMessage(error)
+  } finally {
+    generatePreviewLoading.value = false
+  }
+}
+
+async function runGenerate() {
+  generateError.value = ''
+  if (generateSelectedIds.value.length === 0) {
+    generateError.value = '未选择任何已核实的职业档案条目，未创建简历。'
+    return
+  }
+  const name = generateName.value.trim()
+  if (!name) {
+    generateError.value = '请填写新简历名称。'
+    return
+  }
+  if (generateMode.value === 'targeted' && !generateJd.value.trim()) {
+    generateError.value = '定向生成需要填写职位描述（JD）。'
+    return
+  }
+  generateSubmitting.value = true
+  try {
+    const result = await generateResumeFromProfile({ ...buildGeneratePayload(), name })
+    const suffix = result.job_target ? `，岗位目标「${result.job_target.position_name}」已创建` : ''
+    statusMessage.value = `已生成简历版本「${result.version.name}」${suffix}`
+    showGenerate.value = false
+    generatePreview.value = null
+    await useResumeVersionsStore().load()
+  } catch (error) {
+    generateError.value = generateErrorMessage(error)
+  } finally {
+    generateSubmitting.value = false
+  }
+}
 </script>
 
 <template>
@@ -414,6 +615,7 @@ async function discardCandidate(candidate: CareerCandidate) {
         >
           从简历提取候选
         </el-button>
+        <el-button data-testid="career-generate-button" @click="openGenerate">生成简历</el-button>
         <el-button data-testid="career-create-button" type="primary" @click="openCreate">新建条目</el-button>
         <el-button
           data-testid="career-batch-button"
@@ -1096,6 +1298,278 @@ async function discardCandidate(candidate: CareerCandidate) {
       </ul>
       <template #footer>
         <el-button data-testid="career-history-close" @click="historyEntry = null">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 从档案生成简历（工单 06）：选择 → 预览 → 生成；预览只读草稿，不改档案 -->
+    <el-dialog
+      v-model="showGenerate"
+      title="从档案生成简历"
+      width="820px"
+      data-testid="career-generate-dialog"
+      :close-on-click-modal="false"
+    >
+      <div
+        v-if="generateError"
+        class="mb-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700"
+        data-testid="generate-error-message"
+        role="alert"
+      >
+        {{ generateError }}
+      </div>
+
+      <!-- 选择已核实条目（选择顺序 = 模块内顺序） -->
+      <section class="mb-4" data-testid="generate-entries-panel">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">选择已核实档案条目（勾选顺序即条目顺序）</h3>
+        <p v-if="verifiedEntries.length === 0" class="text-sm text-slate-500" data-testid="generate-no-entries">
+          没有已核实的职业档案条目，请先确认条目后再生成。
+        </p>
+        <ul class="space-y-1">
+          <li
+            v-for="entry in verifiedEntries"
+            :key="entry.id"
+            class="flex items-center gap-2 rounded-md border border-slate-100 px-2 py-1"
+            :data-testid="`generate-entry-row-${entry.id}`"
+          >
+            <input
+              type="checkbox"
+              class="h-4 w-4"
+              :data-testid="`generate-entry-check-${entry.id}`"
+              :checked="generateSelectedIds.includes(entry.id)"
+              @change="toggleGenerateEntry(entry.id)"
+            />
+            <span class="text-sm text-slate-700">
+              {{ entry.title ?? '（无标题）' }}
+              <span class="text-xs text-slate-400">
+                {{ TYPE_OPTIONS.find((opt) => opt.value === entry.entry_type)?.label ?? entry.entry_type }}
+                <template v-if="entry.org"> · {{ entry.org }}</template>
+              </span>
+            </span>
+          </li>
+        </ul>
+
+        <!-- 已选条目顺序与模块映射 -->
+        <div v-if="generateSelectedEntries.length > 0" class="mt-3" data-testid="generate-selected-order">
+          <h4 class="mb-1 text-xs font-semibold text-slate-500">已选顺序与模块映射</h4>
+          <div
+            v-for="(entry, index) in generateSelectedEntries"
+            :key="entry.id"
+            class="flex items-center gap-2 py-1"
+            :data-testid="`generate-order-item-${entry.id}`"
+          >
+            <span class="w-6 text-center text-xs text-slate-400">{{ index + 1 }}</span>
+            <span class="flex-1 text-sm text-slate-700">{{ entry.title ?? '（无标题）' }}</span>
+            <select
+              class="h-8 rounded-md border border-slate-300 px-1 text-xs"
+              :data-testid="`generate-module-override-${entry.id}`"
+              :value="generateOverrides[entry.id] ?? ''"
+              @change="onOverrideChange(entry.id, $event)"
+            >
+              <option v-for="opt in MODULE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <el-button
+              size="small"
+              :data-testid="`generate-entry-up-${entry.id}`"
+              :disabled="index === 0"
+              @click="moveGenerateEntry(entry.id, -1)"
+            >
+              上移
+            </el-button>
+            <el-button
+              size="small"
+              :data-testid="`generate-entry-down-${entry.id}`"
+              :disabled="index === generateSelectedEntries.length - 1"
+              @click="moveGenerateEntry(entry.id, 1)"
+            >
+              下移
+            </el-button>
+            <el-button size="small" :data-testid="`generate-entry-remove-${entry.id}`" @click="toggleGenerateEntry(entry.id)">
+              移除
+            </el-button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 身份字段按字段选择 -->
+      <section class="mb-4" data-testid="generate-identity-panel">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">身份资料字段（未勾选不进入新简历）</h3>
+        <p v-if="identityFields.length === 0" class="text-sm text-slate-500">暂无身份资料字段。</p>
+        <div class="flex flex-wrap gap-4">
+          <label
+            v-for="field in identityFields"
+            :key="field.id"
+            class="flex items-center gap-1 text-sm text-slate-700"
+            :data-testid="`generate-identity-item-${field.id}`"
+          >
+            <input
+              type="checkbox"
+              class="h-4 w-4"
+              :data-testid="`generate-identity-check-${field.id}`"
+              :checked="generateIdentityIds.includes(field.id)"
+              @change="toggleGenerateIdentity(field.id)"
+            />
+            {{ field.label }}：{{ field.value }}
+          </label>
+        </div>
+      </section>
+
+      <!-- 手动添加（只属于本次新简历） -->
+      <section class="mb-4" data-testid="generate-manual-panel">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">手动添加内容（不写回职业档案）</h3>
+        <div class="flex gap-2">
+          <select
+            v-model="manualModule"
+            class="h-9 rounded-md border border-slate-300 px-2 text-sm"
+            data-testid="generate-manual-module"
+          >
+            <option v-for="opt in MANUAL_MODULE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
+          <input
+            v-model="manualText"
+            class="h-9 flex-1 rounded-md border border-slate-300 px-2 text-sm"
+            placeholder="补充摘要或遗漏经历"
+            data-testid="generate-manual-input"
+            @keydown.enter.prevent="addManualAddition"
+          />
+          <el-button data-testid="generate-manual-add" @click="addManualAddition">添加</el-button>
+        </div>
+        <ul v-if="manualAdditions.length > 0" class="mt-2 space-y-1">
+          <li
+            v-for="(item, index) in manualAdditions"
+            :key="index"
+            class="flex items-center gap-2 text-sm text-slate-600"
+            :data-testid="`generate-manual-item-${index}`"
+          >
+            <span class="flex-1">{{ item.text }}</span>
+            <el-button size="small" :data-testid="`generate-manual-remove-${index}`" @click="removeManualAddition(index)">
+              移除
+            </el-button>
+          </li>
+        </ul>
+      </section>
+
+      <!-- 通用 / 定向 -->
+      <section class="mb-4" data-testid="generate-mode-panel">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">生成方式</h3>
+        <div class="mb-2 flex gap-4 text-sm text-slate-700">
+          <label class="flex items-center gap-1">
+            <input
+              type="radio"
+              value="generic"
+              v-model="generateMode"
+              data-testid="generate-mode-generic"
+            />
+            通用生成（不绑定岗位目标）
+          </label>
+          <label class="flex items-center gap-1">
+            <input
+              type="radio"
+              value="targeted"
+              v-model="generateMode"
+              data-testid="generate-mode-targeted"
+            />
+            定向生成（创建岗位目标）
+          </label>
+        </div>
+        <div v-if="generateMode === 'targeted'" class="grid gap-2" data-testid="generate-targeted-fields">
+          <input
+            v-model="generatePosition"
+            class="h-9 rounded-md border border-slate-300 px-2 text-sm"
+            placeholder="职位名称（可选，默认取 JD 首行）"
+            data-testid="generate-position-input"
+          />
+          <textarea
+            v-model="generateJd"
+            class="rounded-md border border-slate-300 px-2 py-1 text-sm"
+            rows="3"
+            placeholder="职位描述（JD，必填）"
+            data-testid="generate-jd-input"
+          ></textarea>
+          <input
+            v-model="generateCompany"
+            class="h-9 rounded-md border border-slate-300 px-2 text-sm"
+            placeholder="公司名称（可选）"
+            data-testid="generate-company-input"
+          />
+        </div>
+      </section>
+
+      <!-- 版本名称 -->
+      <section class="mb-4">
+        <h3 class="mb-2 text-sm font-semibold text-slate-700">新简历名称</h3>
+        <input
+          v-model="generateName"
+          class="h-9 w-full rounded-md border border-slate-300 px-2 text-sm"
+          placeholder="例如：后端工程师投递版"
+          data-testid="generate-name-input"
+        />
+      </section>
+
+      <!-- 预览 -->
+      <div class="mb-3 flex gap-2">
+        <el-button
+          data-testid="generate-preview-button"
+          :loading="generatePreviewLoading"
+          :disabled="generateSelectedIds.length === 0"
+          @click="runGeneratePreview"
+        >
+          生成预览
+        </el-button>
+        <el-button
+          data-testid="generate-submit-button"
+          type="primary"
+          :loading="generateSubmitting"
+          @click="runGenerate"
+        >
+          生成简历
+        </el-button>
+      </div>
+
+      <div
+        v-if="generatePreview"
+        class="max-h-72 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm"
+        data-testid="generate-preview-panel"
+      >
+        <div v-if="generatePreview.job_target" class="mb-2 text-xs text-slate-500" data-testid="generate-preview-target">
+          岗位目标：{{ generatePreview.job_target.position_name }}
+          <template v-if="generatePreview.job_target.company"> · {{ generatePreview.job_target.company }}</template>
+        </div>
+        <section
+          v-for="module in generatePreview.modules"
+          :key="module.type"
+          class="mb-3"
+          :data-testid="`generate-preview-module-${module.type}`"
+        >
+          <h4 class="font-semibold text-slate-700">{{ module.title }}</h4>
+          <pre class="whitespace-pre-wrap text-xs text-slate-600">{{ module.entries.map((e) => e.text).join('\n\n') }}</pre>
+        </section>
+        <section v-if="generatePreview.unrecognized.length > 0" class="mb-3" data-testid="generate-preview-unrecognized">
+          <h4 class="font-semibold text-slate-700">未识别内容</h4>
+          <pre class="whitespace-pre-wrap text-xs text-slate-600">{{ generatePreview.unrecognized.join('\n\n') }}</pre>
+        </section>
+        <section class="mb-2" data-testid="generate-preview-mapping">
+          <h4 class="font-semibold text-slate-700">模块映射与顺序</h4>
+          <ul class="text-xs text-slate-600">
+            <li v-for="item in generatePreview.mapping" :key="item.entry_id">
+              {{ item.title ?? item.entry_id }} → {{ moduleLabel(item.module) }}
+            </li>
+          </ul>
+          <p class="mt-1 text-xs text-slate-500">模块顺序：{{ generatePreview.order.modules.join(' → ') }}</p>
+        </section>
+        <section v-if="generatePreview.identity_fields.length > 0" data-testid="generate-preview-identity">
+          <h4 class="font-semibold text-slate-700">身份字段</h4>
+          <p class="text-xs text-slate-600">
+            {{ generatePreview.identity_fields.map((f) => `${f.label}：${f.value}`).join('；') }}
+          </p>
+        </section>
+        <section v-if="generatePreview.manual_additions.length > 0" class="mt-2" data-testid="generate-preview-manual">
+          <h4 class="font-semibold text-slate-700">手动添加</h4>
+          <p class="text-xs text-slate-600">{{ generatePreview.manual_additions.map((m) => m.text).join('；') }}</p>
+        </section>
+      </div>
+
+      <template #footer>
+        <el-button data-testid="generate-close" @click="showGenerate = false">关闭</el-button>
       </template>
     </el-dialog>
   </div>

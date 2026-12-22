@@ -25,7 +25,7 @@ from sqlalchemy import Boolean, String, Text, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from app import data_crypto, log_scrub
+from app import data_crypto, log_scrub, profile_generate
 from app.ats_layout import analyze_with_layout, source_mismatch_hint
 from app.ats_rules import analyze_text_ats
 from app.career_extract import extract_profile_candidates
@@ -42,6 +42,7 @@ from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_te
 from app.identity import (
     IDENTITY_FIELD_KINDS,
     IdentityField,
+    build_identity_snapshot,
     kind_label,
     release_identity_fields,
 )
@@ -415,6 +416,9 @@ class ResumeVersionRow(Base):
     raw_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     structure_revision: Mapped[int] = mapped_column(default=1, nullable=False)
     parsed_from_raw_revision: Mapped[int] = mapped_column(default=0, nullable=False)
+    # 档案生成来源快照（工单 06，GLOSSARY「档案生成来源快照」）：创建时只读固化，
+    # 字段级加密（ADR-0003）；非档案生成的版本为 NULL
+    profile_source_snapshot: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
     created_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -1140,6 +1144,11 @@ async def lifespan(_: FastAPI):
             await connection.exec_driver_sql("ALTER TABLE ats_records ADD COLUMN source_name VARCHAR(255) NULL")
         if "source_fingerprint" not in ats_column_names:
             await connection.exec_driver_sql("ALTER TABLE ats_records ADD COLUMN source_fingerprint VARCHAR(200) NULL")
+        # 工单 06：简历版本的档案生成来源快照列（旧库补列；新行经 EncryptedText 加密）
+        version_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM resume_versions")
+        version_column_names = {row[0] for row in version_columns.fetchall()}
+        if "profile_source_snapshot" not in version_column_names:
+            await connection.exec_driver_sql("ALTER TABLE resume_versions ADD COLUMN profile_source_snapshot TEXT NULL")
         table_check = await connection.exec_driver_sql("SHOW TABLES LIKE 'current_resume'")
         if table_check.first() is not None:
             columns = await connection.exec_driver_sql("SHOW COLUMNS FROM current_resume")
@@ -1794,7 +1803,22 @@ def resolve_task_job_category(resume_default: str | None, override: str | None) 
     return "通用"
 
 
+def profile_source_of(row: ResumeVersionRow) -> dict[str, Any] | None:
+    """读回档案生成来源快照（只读；非档案生成版本为 None）。"""
+    if not row.profile_source_snapshot:
+        return None
+    try:
+        value = json.loads(row.profile_source_snapshot)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def serialize_version(row: ResumeVersionRow) -> dict[str, Any]:
+    source = profile_source_of(row)
+    if source is not None:
+        # 读取端派生来源状态（改写/拆分/合并/删除/手动新增）；存储快照只读
+        source = profile_generate.derive_profile_source_status(source, row.parsed_json)
     return {
         "id": row.id,
         "name": row.name,
@@ -1805,6 +1829,7 @@ def serialize_version(row: ResumeVersionRow) -> dict[str, Any]:
         "is_selected": row.is_selected,
         "is_blank": not row.raw_text.strip(),
         "is_stale": row.parsed_from_raw_revision != row.raw_revision,
+        "profile_source": source,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
@@ -6747,6 +6772,271 @@ async def discard_career_candidate(candidate_id: int) -> dict[str, Any]:
         await session.commit()
         await session.refresh(row)
         return {"candidate": serialize_career_candidate(row)}
+
+
+# ---------------------------------------------------------------------------
+# 工单 06：从职业档案生成简历（确定性选材与拼装，绝不调用模型）
+# ---------------------------------------------------------------------------
+
+
+class ProfileGenerateManualAddition(BaseModel):
+    """预览/生成草稿中的手动添加内容：只属于本次新简历，不写回职业档案。"""
+
+    module: str | None = Field(default=None, max_length=40)
+    text: str = Field(max_length=30_000)
+
+
+class ProfileGenerateJobTarget(BaseModel):
+    """定向生成的临时岗位目标输入：新简历成功创建后才落库。"""
+
+    position_name: str | None = Field(default=None, max_length=200)
+    jd: str = Field(default="", max_length=20_000)
+    company: str | None = Field(default=None, max_length=200)
+
+
+class ProfileGenerateInput(BaseModel):
+    """档案生成简历的选择输入：entry_ids 顺序即模块内条目顺序。"""
+
+    entry_ids: list[int]
+    identity_field_ids: list[int] = Field(default_factory=list)
+    # key 为条目 id 字符串（JSON 对象键），value 为目标简历模块
+    module_overrides: dict[str, str] = Field(default_factory=dict)
+    manual_additions: list[ProfileGenerateManualAddition] = Field(default_factory=list)
+    job_target: ProfileGenerateJobTarget | None = None
+
+
+class ProfileGenerateCreateInput(ProfileGenerateInput):
+    """生成新简历：在选择之上增加版本名称（定向生成靠 job_target 是否存在区分）。"""
+
+    name: str = Field(max_length=200)
+
+
+async def load_profile_draft(
+    session: AsyncSession, payload: ProfileGenerateInput
+) -> tuple[list[CareerEntryRow], list[dict[str, Any]], dict[int, str], list[dict[str, Any]]]:
+    """校验选择并装载草稿原料（预览与生成共用的门禁）。
+
+    - 条目必选且全部存在、全部已核实（未确认条目不可选择）；
+    - 身份字段按字段选择，未知 id 拒绝；
+    - 模块映射只接受标准模块、且必须指向已选条目；
+    - 手动添加文本非空、模块合法。
+    """
+    if not payload.entry_ids:
+        raise HTTPException(status_code=400, detail="未选择任何已核实的职业档案条目，未创建简历。")
+    ordered_ids: list[int] = []
+    for entry_id in payload.entry_ids:
+        if entry_id not in ordered_ids:
+            ordered_ids.append(entry_id)
+    rows = (await session.execute(select(CareerEntryRow).where(CareerEntryRow.id.in_(ordered_ids)))).scalars().all()
+    by_id = {row.id: row for row in rows}
+    missing = [entry_id for entry_id in ordered_ids if entry_id not in by_id]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"档案条目不存在（{missing}），未创建简历。")
+    unverified = [entry_id for entry_id in ordered_ids if by_id[entry_id].status != "verified"]
+    if unverified:
+        raise HTTPException(status_code=400, detail="只能选择已核实的职业档案条目，请先确认所选条目。")
+    entries = [by_id[entry_id] for entry_id in ordered_ids]
+
+    identity_rows = (await session.execute(select(IdentityFieldRow).order_by(IdentityFieldRow.id))).scalars().all()
+    identity_by_id = {row.id: row for row in identity_rows}
+    unknown_fields = [field_id for field_id in payload.identity_field_ids if field_id not in identity_by_id]
+    if unknown_fields:
+        raise HTTPException(status_code=400, detail=f"身份资料字段不存在（{unknown_fields}）。")
+    fields = [IdentityField(id=row.id, kind=row.kind, value=row.value, label=row.label) for row in identity_rows]
+    identity_snapshot = build_identity_snapshot(fields, payload.identity_field_ids)
+
+    entry_id_set = set(ordered_ids)
+    module_overrides: dict[int, str] = {}
+    for raw_id, module in payload.module_overrides.items():
+        try:
+            entry_id = int(raw_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=f"模块映射的条目 id 无效：{raw_id}。") from error
+        if entry_id not in entry_id_set:
+            raise HTTPException(status_code=400, detail=f"模块映射引用了未选中的条目：{entry_id}。")
+        if module not in profile_generate.MODULE_LABELS:
+            raise HTTPException(status_code=400, detail=f"未知的简历模块：{module}。")
+        module_overrides[entry_id] = module
+
+    manual_additions: list[dict[str, Any]] = []
+    for addition in payload.manual_additions:
+        if addition.module is not None and addition.module not in profile_generate.MODULE_LABELS:
+            raise HTTPException(status_code=400, detail=f"未知的简历模块：{addition.module}。")
+        text = addition.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="手动添加内容不能为空。")
+        manual_additions.append({"module": addition.module, "text": text})
+
+    return entries, identity_snapshot, module_overrides, manual_additions
+
+
+def profile_entry_dicts(entries: list[CareerEntryRow]) -> list[dict[str, Any]]:
+    """条目行 → 拼装用内容字典（含 id；快照字段与档案条目内容一致）。"""
+    dicts: list[dict[str, Any]] = []
+    for row in entries:
+        item = career_state_snapshot(row)
+        item["id"] = row.id
+        dicts.append(item)
+    return dicts
+
+
+def profile_job_target_echo(job: ProfileGenerateJobTarget | None) -> dict[str, Any] | None:
+    """定向输入的规范化回显（与落库同一套 JD/名称规则；预览不落库）。"""
+    if job is None:
+        return None
+    jd = validate_job_target_jd(job.jd)
+    position_name = (job.position_name or "").strip()[:200] or default_position_name(jd)
+    return {
+        "position_name": position_name,
+        "jd": jd,
+        "company": (job.company or "").strip()[:200] or None,
+    }
+
+
+@app.post("/api/career-profile/generate/preview")
+async def preview_profile_generate(payload: ProfileGenerateInput) -> dict[str, Any]:
+    """生成预览：确定性拼装本次草稿——只读，不落库、不改档案、不调模型。
+
+    预览阶段的调整只作用于请求携带的草稿（改选择/顺序/映射/手动内容后
+    重新请求），职业档案与身份资料本身不被修改。
+    """
+    async with SessionFactory() as session:
+        entries, identity_snapshot, module_overrides, manual_additions = await load_profile_draft(session, payload)
+    draft = profile_generate.assemble_draft(
+        profile_entry_dicts(entries),
+        identity_snapshot,
+        module_overrides,
+        manual_additions,
+    )
+    draft["job_target"] = profile_job_target_echo(payload.job_target)
+    return draft
+
+
+def build_profile_source(
+    entries: list[CareerEntryRow],
+    draft: dict[str, Any],
+    identity_field_ids: list[int],
+    job_target: dict[str, Any] | None,
+    created_at: str,
+) -> dict[str, Any]:
+    """固化档案生成来源快照（只读；记录条目内容、字段、顺序与来源标识）。
+
+    创建后不再随档案或简历变化改写；后续简历编辑的来源状态由读取端
+    比对派生（见 `profile_source_with_status`），本字典保持创建时原样。
+    """
+    module_by_entry = {item["entry_id"]: item["module"] for item in draft["mapping"]}
+    text_by_entry: dict[int, str] = {}
+    order_in_module: dict[int, int] = {}
+    for module in draft["modules"]:
+        for index, item in enumerate(module["entries"]):
+            entry_id = item.get("entry_id")
+            if entry_id is None:
+                continue
+            text_by_entry[entry_id] = item["text"]
+            order_in_module[entry_id] = index
+
+    snapshot_entries: list[dict[str, Any]] = []
+    for row in entries:
+        content: dict[str, Any] = {}
+        for field in CAREER_CONTENT_FIELDS:
+            value = getattr(row, field)
+            if field == "tags":
+                value = json.loads(value) if value else []
+            content[field] = value
+        snapshot_entries.append(
+            {
+                "entry_id": row.id,
+                "entry_type": row.entry_type,
+                "module": module_by_entry.get(row.id),
+                "order": order_in_module.get(row.id, 0),
+                "content": content,
+                "text": text_by_entry.get(row.id, ""),
+            }
+        )
+
+    return {
+        "kind": "profile_generation",
+        "created_at": created_at,
+        "entries": snapshot_entries,
+        "identity_fields": list(draft["identity_fields"]),
+        "manual_additions": list(draft["manual_additions"]),
+        "module_order": list(draft["order"]["modules"]),
+        "entry_order": {module: list(ids) for module, ids in draft["order"]["entries"].items()},
+        "job_target": job_target,
+        "source": {
+            "entry_ids": [row.id for row in entries],
+            "identity_field_ids": list(identity_field_ids),
+        },
+    }
+
+
+@app.post("/api/career-profile/generate")
+async def generate_resume_from_profile(payload: ProfileGenerateCreateInput) -> dict[str, Any]:
+    """从档案生成新简历版本：确定性拼装，绝不调用模型（工单 06）。
+
+    原子性：新简历、来源快照、引用登记与（定向时的）岗位目标在同一事务
+    提交；任一步失败整体回滚——失败或取消不留下新简历，也不留下岗位目标。
+    定向生成的岗位目标只在新简历成功创建的同一事务里落库。
+    """
+    name = validate_version_name(payload.name, required=True)
+    job_target = profile_job_target_echo(payload.job_target)  # 定向输入校验（JD 非空）
+    created_at = datetime.now(timezone.utc).isoformat()
+
+    async with SessionFactory() as session:
+        entries, identity_snapshot, module_overrides, manual_additions = await load_profile_draft(session, payload)
+        draft = profile_generate.assemble_draft(
+            profile_entry_dicts(entries),
+            identity_snapshot,
+            module_overrides,
+            manual_additions,
+        )
+        raw_text = profile_generate.draft_to_raw_text(draft)
+        parsed = profile_generate.draft_to_parsed(draft)
+        parsed["rawText"] = raw_text
+        snapshot = build_profile_source(entries, draft, payload.identity_field_ids, job_target, created_at)
+
+        row = ResumeVersionRow(
+            name=name,
+            is_selected=True,
+            raw_text=raw_text,
+            parsed_json=json.dumps(parsed, ensure_ascii=False),
+            parse_status="parsed",
+            parse_error=None,
+            raw_revision=1,
+            structure_revision=1,
+            parsed_from_raw_revision=1,
+            profile_source_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        session.add(row)
+        await session.flush()
+        await deselect_other_versions(session, row.id)
+
+        target_row: JobTargetRow | None = None
+        if job_target is not None:
+            target_row = JobTargetRow(
+                resume_id=row.id,
+                position_name=job_target["position_name"],
+                jd=job_target["jd"],
+                company=job_target["company"],
+            )
+            session.add(target_row)
+
+        for entry in entries:
+            await register_career_entry_reference(session, entry.id, "resume", row.id, ref_label=name)
+
+        await session.commit()
+        await session.refresh(row)
+        if target_row is not None:
+            await session.refresh(target_row)
+
+    return {
+        "version": serialize_version(row),
+        "resume": serialize(row),
+        "job_target": serialize_job_target(target_row) if target_row is not None else None,
+        "profile_source": profile_source_of(row),
+    }
 
 
 class ResumeDocumentExportPayload(BaseModel):

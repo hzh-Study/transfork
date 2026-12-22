@@ -338,3 +338,67 @@ export async function discardCareerCandidate(candidateId: number): Promise<Caree
   )
   return value.candidate
 }
+
+// ---- 从档案生成简历（工单 06，确定性拼装，不调用模型） ----
+
+export type ProfileGenerateManualAddition = {
+  module: string | null
+  text: string
+}
+
+export type ProfileGenerateJobTarget = {
+  position_name?: string | null
+  jd: string
+  company?: string | null
+}
+
+export type ProfileGeneratePayload = {
+  entry_ids: number[]
+  identity_field_ids?: number[]
+  module_overrides?: Record<string, string>
+  manual_additions?: ProfileGenerateManualAddition[]
+  job_target?: ProfileGenerateJobTarget | null
+}
+
+export type ProfileGeneratePreview = {
+  modules: {
+    type: string
+    title: string
+    entries: { entry_id?: number; text: string; origin: string }[]
+  }[]
+  mapping: { entry_id: number; entry_type: string; module: string | null; title: string | null }[]
+  order: { modules: string[]; entries: Record<string, number[]> }
+  identity_fields: { field_id: number; kind: string; label: string; value: string }[]
+  unrecognized: string[]
+  manual_additions: ProfileGenerateManualAddition[]
+  job_target: ProfileGenerateJobTarget | null
+}
+
+export type ProfileGenerateResult = {
+  version: { id: number; name: string; is_selected: boolean }
+  resume: { rawText: string; parseStatus: string }
+  job_target: { id: number; resume_id: number; position_name: string } | null
+  profile_source: Record<string, unknown> | null
+}
+
+export async function previewProfileGenerate(payload: ProfileGeneratePayload): Promise<ProfileGeneratePreview> {
+  return json(
+    await fetch(`${apiBase}/career-profile/generate/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}
+
+export async function generateResumeFromProfile(
+  payload: ProfileGeneratePayload & { name: string },
+): Promise<ProfileGenerateResult> {
+  return json(
+    await fetch(`${apiBase}/career-profile/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  )
+}

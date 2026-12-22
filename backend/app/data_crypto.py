@@ -201,6 +201,7 @@ ENC_TEXT_TARGETS: tuple[tuple[str, str], ...] = (
     ("resume_versions", "raw_text"),
     ("resume_versions", "parsed_json"),
     ("resume_versions", "parse_error"),
+    ("resume_versions", "profile_source_snapshot"),
     ("resume_edit_history", "summary"),
     ("resume_edit_history", "state_json"),
     ("resume_source_files", "filename"),
