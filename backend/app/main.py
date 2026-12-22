@@ -44,6 +44,14 @@ from app.identity import (
     kind_label,
     release_identity_fields,
 )
+from app.template_rules import (
+    TemplateRuleError,
+    build_export_definition,
+    parse_import_file,
+    scan_sensitive_content,
+    template_diff,
+    validate_template_definition,
+)
 
 log_scrub.install()  # 工单 02：日志脱敏工厂，进程内先于任何日志记录安装
 
@@ -570,6 +578,44 @@ class IdentityFieldRow(Base):
     updated_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
+
+
+class CustomTemplateRow(Base):
+    """自定义模板（GLOSSARY「自定义模板」）：纯数据的生成偏好定义。
+
+    只保存名称、优化规则、关键词偏好、表达风格和格式版本（工单 10）；不含
+    动态字段引用、脚本、任务历史或个人资料。正文列走 EncryptedText（ADR-0003
+    信封加密），format_version 是兼容性枚举保持明文。enabled 控制模板可否被
+    任务选择；导入默认未启用（规格 US169）。
+    """
+
+    __tablename__ = "custom_templates"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # JSON 数组字符串：["规则", ...]
+    optimization_rules: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    keyword_preferences: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    expression_style: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    format_version: Mapped[str] = mapped_column(String(16), nullable=False, default="1")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).isoformat(),
+        onupdate=lambda: datetime.now(timezone.utc).isoformat(),
+    )
+
+
+class CustomTemplateInput(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    optimization_rules: list[str] = Field(default_factory=list)
+    keyword_preferences: list[str] = Field(default_factory=list)
+    expression_style: str = ""
+    confirm_sensitive: bool = False
 
 
 def normalize_heading(line: str) -> str | None:
@@ -4680,6 +4726,8 @@ async def clear_all_local_data() -> dict[str, Any]:
             task.error_category = "本地数据已清空"
         for model_config in (await session.execute(select(ModelConfigRow))).scalars().all():
             await session.delete(model_config)
+        for row in (await session.execute(select(CustomTemplateRow))).scalars().all():
+            await session.delete(row)
         for row in (await session.execute(select(OptimizationRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(DiagnosisRecordRow))).scalars().all():
@@ -6669,3 +6717,353 @@ async def export_optimization_report(payload: OptimizationReportExportPayload) -
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="offresume-optimization-report.pdf"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# 自定义模板（工单 10）
+# ---------------------------------------------------------------------------
+
+
+def _template_response(row: CustomTemplateRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "optimization_rules": json.loads(row.optimization_rules),
+        "keyword_preferences": json.loads(row.keyword_preferences),
+        "expression_style": row.expression_style,
+        "format_version": row.format_version,
+        "enabled": row.enabled,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _template_validation_gate(
+    name: str,
+    optimization_rules: list[str],
+    keyword_preferences: list[str],
+    expression_style: str,
+    confirm_sensitive: bool,
+) -> JSONResponse | None:
+    """创建/编辑/导入共用的内容闸门：先校验（400 稳定错误码），再敏感扫描。
+
+    疑似敏感内容未确认时返回 400 + warnings，不产生任何写入（US166）。
+    """
+    try:
+        validate_template_definition(name, optimization_rules, keyword_preferences, expression_style)
+    except TemplateRuleError as error:
+        return JSONResponse(status_code=400, content={"error": error.code, "message": error.message})
+    warnings = scan_sensitive_content(name, optimization_rules, keyword_preferences, expression_style)
+    if warnings and not confirm_sensitive:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "sensitive_content_unconfirmed",
+                "message": "模板内容包含疑似敏感信息，确认后才能保存。",
+                "warnings": warnings,
+            },
+        )
+    return None
+
+
+@app.post("/api/templates")
+async def create_template(payload: CustomTemplateInput) -> dict[str, Any]:
+    gate = _template_validation_gate(
+        payload.name,
+        payload.optimization_rules,
+        payload.keyword_preferences,
+        payload.expression_style,
+        payload.confirm_sensitive,
+    )
+    if gate is not None:
+        return gate
+    async with SessionFactory() as session:
+        row = CustomTemplateRow(
+            name=payload.name,
+            optimization_rules=json.dumps(payload.optimization_rules, ensure_ascii=False),
+            keyword_preferences=json.dumps(payload.keyword_preferences, ensure_ascii=False),
+            expression_style=payload.expression_style,
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"template": _template_response(row)}
+
+
+@app.get("/api/templates")
+async def list_templates() -> dict[str, Any]:
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(CustomTemplateRow).order_by(CustomTemplateRow.id.desc()))).scalars().all()
+        return {"templates": [_template_response(row) for row in rows]}
+
+
+class CustomTemplateUpdateInput(BaseModel):
+    """编辑请求：只提交要改的字段；缺省字段保持原值。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    optimization_rules: list[str] | None = None
+    keyword_preferences: list[str] | None = None
+    expression_style: str | None = None
+    confirm_sensitive: bool = False
+
+
+async def _get_template_row(session: AsyncSession, template_id: int) -> CustomTemplateRow:
+    row = await session.get(CustomTemplateRow, template_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="模板不存在。")
+    return row
+
+
+@app.get("/api/templates/{template_id}")
+async def get_template(template_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        return {"template": _template_response(row)}
+
+
+@app.put("/api/templates/{template_id}")
+async def update_template(template_id: int, payload: CustomTemplateUpdateInput) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        # 按“编辑后的最终内容”过闸门：校验与敏感扫描针对合并结果
+        final_name = payload.name if payload.name is not None else row.name
+        final_rules = (
+            payload.optimization_rules if payload.optimization_rules is not None else json.loads(row.optimization_rules)
+        )
+        final_keywords = (
+            payload.keyword_preferences
+            if payload.keyword_preferences is not None
+            else json.loads(row.keyword_preferences)
+        )
+        final_style = payload.expression_style if payload.expression_style is not None else row.expression_style
+        gate = _template_validation_gate(
+            final_name, final_rules, final_keywords, final_style, payload.confirm_sensitive
+        )
+        if gate is not None:
+            return gate
+        if payload.name is not None:
+            row.name = payload.name
+        if payload.optimization_rules is not None:
+            row.optimization_rules = json.dumps(payload.optimization_rules, ensure_ascii=False)
+        if payload.keyword_preferences is not None:
+            row.keyword_preferences = json.dumps(payload.keyword_preferences, ensure_ascii=False)
+        if payload.expression_style is not None:
+            row.expression_style = payload.expression_style
+        await session.commit()
+        await session.refresh(row)
+        return {"template": _template_response(row)}
+
+
+@app.delete("/api/templates/{template_id}")
+async def delete_template(template_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+async def _set_template_enabled(template_id: int, enabled: bool) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        row.enabled = enabled
+        await session.commit()
+        await session.refresh(row)
+        return {"template": _template_response(row)}
+
+
+@app.post("/api/templates/{template_id}/enable")
+async def enable_template(template_id: int) -> dict[str, Any]:
+    return await _set_template_enabled(template_id, True)
+
+
+@app.post("/api/templates/{template_id}/disable")
+async def disable_template(template_id: int) -> dict[str, Any]:
+    return await _set_template_enabled(template_id, False)
+
+
+@app.post("/api/templates/import")
+async def import_template(
+    file: UploadFile = File(...),
+    mode: str = Form(""),
+    new_name: str | None = Form(None),
+    confirm_sensitive: bool = Form(False),
+    confirm_replace: bool = Form(False),
+) -> dict[str, Any]:
+    """导入本地模板文件：先校验再写入；成功默认未启用（US167/169）。
+
+    同名处理（US168）：无 mode 时返回 409 冲突 + 字段级差异，不写库；
+    save_as 用 new_name 另存（同样不得与已有模板同名）；replace 需
+    confirm_replace 确认后原位替换。任一步失败都不改动已有模板。
+    """
+    if mode not in ("", "save_as", "replace"):
+        return JSONResponse(status_code=400, content={"error": "invalid_mode", "message": "无效的导入模式。"})
+    raw = await file.read()
+    try:
+        definition = parse_import_file(raw)
+    except TemplateRuleError as error:
+        return JSONResponse(status_code=400, content={"error": error.code, "message": error.message})
+    gate = _template_validation_gate(
+        definition["name"],
+        definition["optimization_rules"],
+        definition["keyword_preferences"],
+        definition["expression_style"],
+        confirm_sensitive,
+    )
+    if gate is not None:
+        return gate
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(CustomTemplateRow))).scalars().all()
+
+        def find_by_name(target: str) -> CustomTemplateRow | None:
+            return next((row for row in rows if row.name == target), None)
+
+        def row_definition(row: CustomTemplateRow) -> dict[str, Any]:
+            return {
+                "name": row.name,
+                "optimization_rules": json.loads(row.optimization_rules),
+                "keyword_preferences": json.loads(row.keyword_preferences),
+                "expression_style": row.expression_style,
+                "format_version": row.format_version,
+            }
+
+        if mode == "":
+            existing = find_by_name(definition["name"])
+            if existing is not None:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "template_name_conflict",
+                        "message": f"已存在同名模板“{definition['name']}”，请选择另存为或确认替换。",
+                        "existing_id": existing.id,
+                        "diff": template_diff(row_definition(existing), definition),
+                    },
+                )
+        elif mode == "save_as":
+            if new_name is None or not new_name.strip():
+                return JSONResponse(
+                    status_code=400, content={"error": "new_name_required", "message": "另存为需要新的模板名称。"}
+                )
+            try:
+                validate_template_definition(
+                    new_name,
+                    definition["optimization_rules"],
+                    definition["keyword_preferences"],
+                    definition["expression_style"],
+                    definition["format_version"],
+                )
+            except TemplateRuleError as error:
+                return JSONResponse(status_code=400, content={"error": error.code, "message": error.message})
+            # 另存为的新名称也是内容的一部分：按新名称重跑敏感扫描
+            renamed_gate = _template_validation_gate(
+                new_name,
+                definition["optimization_rules"],
+                definition["keyword_preferences"],
+                definition["expression_style"],
+                confirm_sensitive,
+            )
+            if renamed_gate is not None:
+                return renamed_gate
+            existing = find_by_name(new_name)
+            if existing is not None:
+                renamed = {**definition, "name": new_name}
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "template_name_conflict",
+                        "message": f"已存在同名模板“{new_name}”，请换一个名称。",
+                        "existing_id": existing.id,
+                        "diff": template_diff(row_definition(existing), renamed),
+                    },
+                )
+            definition = {**definition, "name": new_name}
+        else:  # replace
+            existing = find_by_name(definition["name"])
+            if existing is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": "template_not_found", "message": "没有同名模板可替换。"},
+                )
+            if not confirm_replace:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "replace_confirmation_required",
+                        "message": "替换同名模板需要确认；请先查看差异。",
+                        "existing_id": existing.id,
+                        "diff": template_diff(row_definition(existing), definition),
+                    },
+                )
+            existing.optimization_rules = json.dumps(definition["optimization_rules"], ensure_ascii=False)
+            existing.keyword_preferences = json.dumps(definition["keyword_preferences"], ensure_ascii=False)
+            existing.expression_style = definition["expression_style"]
+            existing.format_version = definition["format_version"]
+            existing.enabled = False  # 导入默认未启用（US169）
+            await session.commit()
+            await session.refresh(existing)
+            return {"template": _template_response(existing)}
+
+        row = CustomTemplateRow(
+            name=definition["name"],
+            optimization_rules=json.dumps(definition["optimization_rules"], ensure_ascii=False),
+            keyword_preferences=json.dumps(definition["keyword_preferences"], ensure_ascii=False),
+            expression_style=definition["expression_style"],
+            format_version=definition["format_version"],
+            enabled=False,  # 导入默认未启用（US169）
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"template": _template_response(row)}
+
+
+@app.get("/api/templates/{template_id}/export")
+async def export_template(template_id: int) -> Response:
+    """导出模板定义文件（US175）：只有名称、规则、关键词、风格与格式版本。
+
+    不含 id、启用状态、任务历史、个人资料、模型地址或 API Key；预览与
+    “外部文件可能被其他人读取”的提醒由界面在下载前完成（US176）。
+    """
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        definition = build_export_definition(
+            row.name,
+            json.loads(row.optimization_rules),
+            json.loads(row.keyword_preferences),
+            row.expression_style,
+            row.format_version,
+        )
+    payload = json.dumps(definition, ensure_ascii=False, indent=2)
+    return Response(
+        content=payload.encode("utf-8"),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="offresume-template-{template_id}.json"',
+            "X-OffResume-Export-Notice": "external-file",
+        },
+    )
+
+
+def template_content_snapshot(row: CustomTemplateRow) -> dict[str, Any]:
+    """模板内容快照原语（US170）：工单 11 在任务创建时调用并随任务保存。
+
+    返回独立的纯数据副本（列表/字符串均新建），此后模板的编辑、同名替换
+    或删除都不改变已取得的快照；不含启用状态等应用状态，只含可解释任务
+    生成规则的内容。
+    """
+    return {
+        "template_id": row.id,
+        "template_name": row.name,
+        "format_version": row.format_version,
+        "optimization_rules": json.loads(row.optimization_rules),
+        "keyword_preferences": json.loads(row.keyword_preferences),
+        "expression_style": row.expression_style,
+        "snapshot_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/templates/{template_id}/snapshot")
+async def get_template_snapshot(template_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await _get_template_row(session, template_id)
+        return {"snapshot": template_content_snapshot(row)}
