@@ -47,7 +47,19 @@ from app.identity import (
     IdentityField,
     build_identity_snapshot,
     kind_label,
+    mask_direct_identity_patterns,
     release_identity_fields,
+)
+from app.job_documents import (
+    DOC_TYPE_LABELS,
+    DOC_TYPES,
+    DocScenarioError,
+    build_job_document_snapshot,
+    extract_job_document,
+    job_document_export_blocks,
+    job_document_system_instruction,
+    render_job_document_export_text,
+    validate_scenario,
 )
 from app.risk_rules import analyze_risks
 from app.template_rules import (
@@ -2298,19 +2310,7 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
 def filter_identity_info(text: str, allow_identity_info: bool) -> str:
     if allow_identity_info:
         return text
-    filtered = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", "[已过滤身份信息]", text)
-
-    def filter_phone(match: re.Match[str]) -> str:
-        value = match.group(0)
-        digits = re.sub(r"\D", "", value)
-        if re.fullmatch(r"\d{4}\s*[-–—]\s*\d{4}", value) or len(digits) < 9:
-            return value
-        return "[已过滤身份信息]"
-
-    filtered = re.sub(r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)", filter_phone, filtered)
-    return re.sub(
-        r"(?im)^\s*(?:姓名|姓名：|电话|手机|邮箱|电子邮件|住址|地址)\s*[:：].*$", "[已过滤身份信息]", filtered
-    )
+    return mask_direct_identity_patterns(text)
 
 
 def resume_unusable(row: ResumeVersionRow | None, raw_revision: int) -> bool:
@@ -4845,6 +4845,13 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         CareerExtractCandidateRow,
     ):
         await session.execute(delete(model).where(model.resume_id == version_id))
+    # 求职文档随简历版本级联删除：先删编辑历史，再删记录（快照/原始结果在行内）
+    document_ids = (
+        (await session.execute(select(JobDocumentRow.id).where(JobDocumentRow.resume_id == version_id))).scalars().all()
+    )
+    if document_ids:
+        await session.execute(delete(JobDocumentHistoryRow).where(JobDocumentHistoryRow.document_id.in_(document_ids)))
+        await session.execute(delete(JobDocumentRow).where(JobDocumentRow.resume_id == version_id))
     # 职业档案：来源简历删除后条目保留、来源标记已删除（名称快照留存）；
     # 该简历对档案条目的引用行随简历一并删除（成品快照随简历消失）
     await session.execute(
@@ -4984,6 +4991,10 @@ async def clear_all_local_data() -> dict[str, Any]:
         for row in (await session.execute(select(AtsRecordRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(RiskRecordRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(JobDocumentHistoryRow))).scalars().all():
+            await session.delete(row)
+        for row in (await session.execute(select(JobDocumentRow))).scalars().all():
             await session.delete(row)
         for row in (await session.execute(select(JobTargetRow))).scalars().all():
             await session.delete(row)
@@ -5152,6 +5163,927 @@ async def preview_identity_release(payload: IdentityPreviewInput) -> dict[str, A
         "filtered": list(result.filtered),
         "fields": items,
     }
+
+
+# ---------------------------------------------------------------------------
+# 工单 09：求职配套文档（发送预览、任务生命周期、独立记录、编辑历史、需核实、导出）
+# ---------------------------------------------------------------------------
+# 结构复制工单 08/10 的任务族先例（POST 创建 → 任务 ID SSE → 成功才保存记录）；
+# 快照与身份过滤走 app.identity + app.job_documents 纯函数层；场景字段按
+# 文档类型校验（自我介绍 1/3 分钟、渠道仅上下文、从不自动发送）。
+
+
+class JobDocumentRow(Base):
+    """求职文档记录（GLOSSARY「求职文档记录」）：一次生成成功后保存的独立文档。
+
+    四类文档类型（求职信/投递邮件/HR 沟通话术/自我介绍）共用本表，以
+    doc_type + title/purpose 区分多份记录；重生成创建新记录、不覆盖旧文档。
+    raw_output 是模型原始返回（含需核实引用，不可变），content 是当前可编辑
+    正文，input_snapshot/operation_params 固定当次输入与参数（重试沿用），
+    target_snapshot 固定岗位目标（目标后续修改/删除只在读取时标记旧目标）。
+    编辑历史在 job_document_history；删除记录级联删除快照、原始结果与历史。
+    内容列全部字段级加密（ADR-0003）。
+    """
+
+    __tablename__ = "job_documents"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # 复制产生的记录没有生成任务；生成记录回指任务
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # include_resume=False 的通用文档没有所属简历版本
+    resume_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    doc_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    purpose: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 输入快照（结构化输入 + outbound_text + 身份过滤结果）
+    input_snapshot: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 模型原始生成结果（JSON 文本，含 unverified 引用；不可变）
+    raw_output: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 当前可编辑正文（初始 = 模型 document；编辑只改这里）
+    content: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 生成参数（doc_type/场景/所选输入 id/上下文；重试复制同一份）
+    operation_params: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 岗位目标快照 {"id","position_name","company","jd"}；通用文档为 NULL
+    target_snapshot: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    raw_revision: Mapped[int | None] = mapped_column(nullable=True)
+    structure_revision: Mapped[int | None] = mapped_column(nullable=True)
+    # 需核实标记的用户处理状态 {marker_id: {"state","decided_at"}}；标记本身从 raw_output 派生
+    verify_states: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 当前选定版本（编辑历史行 id）；复制/恢复同步维护
+    current_history_id: Mapped[int | None] = mapped_column(nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class JobDocumentHistoryRow(Base):
+    """求职文档编辑历史：每次内容/标题写入保存完整状态快照，可查看、选定与恢复。"""
+
+    __tablename__ = "job_document_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    document_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    summary: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 版本完整状态 {"content","title","purpose"}；恢复/选定即整体回放
+    state_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class JobDocumentInput(BaseModel):
+    """求职文档生成输入：可选简历/已核实档案/岗位目标/身份字段 + 类型场景字段 + 本次补充上下文。"""
+
+    doc_type: str
+    title: str = Field(min_length=1, max_length=120)
+    purpose: str | None = Field(default=None, max_length=500)
+    raw_revision: int
+    structure_revision: int = 1
+    config_id: int
+    include_resume: bool = True
+    resume_id: int | None = None
+    job_target_id: int | None = None
+    career_entry_ids: list[int] = Field(default_factory=list)
+    identity_field_ids: list[int] = Field(default_factory=list)
+    allow_identity_ids: list[int] = Field(default_factory=list)
+    tone: str | None = Field(default=None, max_length=64)
+    salutation: str | None = Field(default=None, max_length=200)
+    email_subject: str | None = Field(default=None, max_length=200)
+    channel: str | None = Field(default=None, max_length=200)
+    intro_duration: str | None = None
+    user_context: str | None = Field(default=None, max_length=4000)
+
+
+class JobDocumentRequestContext(NamedTuple):
+    """求职文档预览与创建共享的请求上下文。"""
+
+    config: ModelConfigRow
+    resume: ResumeVersionRow | None
+    snapshot: dict[str, Any]
+    target: JobTargetRow | None
+
+
+async def job_document_request_context(
+    session: AsyncSession, payload: JobDocumentInput, *, require_outbound_confirmation: bool = True
+) -> JobDocumentRequestContext:
+    """求职文档预览/创建共享校验：场景字段、选定配置、可选简历、显式已核实档案与身份字段。"""
+    try:
+        scenario = validate_scenario(
+            payload.doc_type,
+            tone=payload.tone,
+            salutation=payload.salutation,
+            email_subject=payload.email_subject,
+            channel=payload.channel,
+            intro_duration=payload.intro_duration,
+        )
+    except DocScenarioError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    config = await find_model_config(session, payload.config_id)
+    if config is None or not config.api_key_ciphertext:
+        raise HTTPException(status_code=404, detail="模型配置不存在或尚未配置 API Key。")
+    if not config.is_selected:
+        raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起求职文档生成。")
+    if require_outbound_confirmation and config.consented_base_url != config.base_url:
+        raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+
+    resume: ResumeVersionRow | None = None
+    resume_snapshot: dict[str, Any] | None = None
+    if payload.include_resume:
+        if payload.resume_id is None:
+            resume = await selected_version_row(session)
+        else:
+            resume = await session.get(ResumeVersionRow, payload.resume_id)
+        if resume is None:
+            raise HTTPException(status_code=404, detail="当前没有已保存的简历。")
+        if resume_unusable(resume, payload.raw_revision):
+            raise HTTPException(status_code=409, detail="当前简历已过期、未保存或未解析，不能生成求职文档。")
+        if resume.structure_revision != payload.structure_revision:
+            raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再生成求职文档。")
+        parsed = json.loads(resume.parsed_json or "{}")
+        resume_snapshot = {
+            "id": resume.id,
+            "name": resume.name,
+            "raw_revision": resume.raw_revision,
+            "structure_revision": resume.structure_revision,
+            "sections": parsed.get("sections") or [],
+            "unrecognized_segments": parsed.get("unrecognizedSegments") or [],
+        }
+
+    target: JobTargetRow | None = None
+    target_snapshot: dict[str, Any] | None = None
+    if payload.job_target_id is not None:
+        target = await session.get(JobTargetRow, payload.job_target_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="岗位目标不存在。")
+        if resume is not None and target.resume_id != resume.id:
+            raise HTTPException(status_code=409, detail="岗位目标不属于当前简历版本，请重新选择。")
+        target_snapshot = {
+            "id": target.id,
+            "position_name": target.position_name,
+            "company": target.company,
+            "jd": target.jd,
+        }
+
+    career_entries: list[dict[str, Any]] = []
+    if payload.career_entry_ids:
+        wanted = list(dict.fromkeys(payload.career_entry_ids))
+        rows = (await session.execute(select(CareerEntryRow).where(CareerEntryRow.id.in_(wanted)))).scalars().all()
+        by_id = {row.id: row for row in rows}
+        if any(entry_id not in by_id for entry_id in wanted):
+            raise HTTPException(status_code=404, detail="职业档案条目不存在。")
+        if any(by_id[entry_id].status != "verified" for entry_id in wanted):
+            raise HTTPException(status_code=409, detail="只有已核实的职业档案条目可以作为求职文档输入。")
+        for entry_id in wanted:
+            row = by_id[entry_id]
+            career_entries.append(
+                {
+                    "id": row.id,
+                    "entry_type": row.entry_type,
+                    "title": row.title,
+                    "body": row.body,
+                    "time_start": row.time_start,
+                    "time_end": row.time_end,
+                    "org": row.org,
+                    "tags": json.loads(row.tags) if row.tags else [],
+                }
+            )
+
+    all_fields = (await session.execute(select(IdentityFieldRow).order_by(IdentityFieldRow.id))).scalars().all()
+    all_identity = [IdentityField(id=row.id, kind=row.kind, value=row.value, label=row.label) for row in all_fields]
+    selected_ids = set(payload.identity_field_ids)
+    if selected_ids - {field.id for field in all_identity}:
+        raise HTTPException(status_code=422, detail="身份资料字段不存在。")
+    selected_identity = [field for field in all_identity if field.id in selected_ids]
+
+    snapshot = build_job_document_snapshot(
+        doc_type=payload.doc_type,
+        title=payload.title.strip(),
+        purpose=payload.purpose,
+        scenario=scenario,
+        resume=resume_snapshot,
+        career_entries=career_entries,
+        job_target=target_snapshot,
+        selected_identity=selected_identity,
+        all_identity=all_identity,
+        allowed_identity_ids=payload.allow_identity_ids,
+        user_context=payload.user_context,
+    )
+    return JobDocumentRequestContext(config, resume, snapshot, target)
+
+
+@app.post("/api/job-documents/preview")
+async def preview_job_document(payload: JobDocumentInput) -> dict[str, Any]:
+    """求职文档发送前预览：最终外发文本、接收服务与身份信息过滤结果；预览不要求外发确认。"""
+    async with SessionFactory() as session:
+        context = await job_document_request_context(session, payload, require_outbound_confirmation=False)
+        resume = context.resume
+        return {
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_id": context.config.id,
+            "config_revision": context.config.config_revision,
+            "raw_revision": resume.raw_revision if resume else None,
+            "structure_revision": resume.structure_revision if resume else None,
+            "scope": "job_document",
+            "identity_filter": context.snapshot["identity_filter"],
+        }
+
+
+def job_document_operation_params(payload: JobDocumentInput, scenario: dict[str, str | None]) -> dict[str, Any]:
+    """生成参数（创建时定格；重试原样复制）：类型、场景、所选输入与本次上下文。"""
+    return {
+        "doc_type": payload.doc_type,
+        "title": payload.title.strip(),
+        "purpose": payload.purpose,
+        "include_resume": payload.include_resume,
+        "resume_id": payload.resume_id,
+        "job_target_id": payload.job_target_id,
+        "career_entry_ids": list(payload.career_entry_ids),
+        "identity_field_ids": list(payload.identity_field_ids),
+        "allow_identity_ids": list(payload.allow_identity_ids),
+        "scenario": scenario,
+        "user_context": payload.user_context,
+        "structure_revision": payload.structure_revision if payload.include_resume else None,
+    }
+
+
+async def run_job_document_task(task_id: str) -> None:
+    """执行求职文档任务：流式请求用户配置的模型服务，完整成功且输入可关联才保存记录。"""
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None or task.status != "created":
+            return
+        set_task_status(task, "running")
+        await session.commit()
+        config = await session.get(ModelConfigRow, task.config_id)
+        if config is None:
+            set_task_status(task, "failed")
+            task.error_category = "模型配置已删除"
+            await session.commit()
+            return
+        if config.config_revision != task.config_revision:
+            set_task_status(task, "cancelled")
+            task.error_category = "模型配置在请求发出前已变更，请重新确认并发起求职文档生成。"
+            await session.commit()
+            return
+        base_url = config.base_url
+        model_name = config.model_name
+        try:
+            api_key = decrypt_api_key(config.api_key_ciphertext)
+        except RuntimeError:
+            set_task_status(task, "failed")
+            task.error_category = "模型凭据不可用"
+            await session.commit()
+            return
+        snapshot = json.loads(task.input_snapshot)
+        operation_params = json.loads(task.operation_params or "{}")
+        doc_type = operation_params.get("doc_type") or snapshot.get("doc_type") or "cover_letter"
+        scenario = operation_params.get("scenario") or snapshot.get("scenario") or {}
+        request_body = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": job_document_system_instruction(doc_type, scenario)},
+                {"role": "user", "content": snapshot.get("outbound_text") or ""},
+            ],
+            "stream": True,
+        }
+    try:
+        content_parts: list[str] = []
+        completed = False
+        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=request_body,
+            ) as response:
+                if response.is_error:
+                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
+                    raise ValueError(category)
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        completed = True
+                        break
+                    chunk = json.loads(data)
+                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                    if isinstance(delta, str):
+                        content_parts.append(delta)
+                        async with SessionFactory() as session:
+                            task = await session.get(GenerationTaskRow, task_id)
+                            if task is None or task.status in {"cancelled", "timeout"}:
+                                return
+                            if task.status == "running":
+                                task.output_text = "".join(content_parts)
+                                await session.commit()
+        if not completed:
+            raise ValueError("模型未发送完成信号")
+        raw_output = "".join(content_parts)
+        result = extract_job_document(raw_output)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            config = await session.get(ModelConfigRow, task.config_id) if task else None
+            if task is None or task.status in {"cancelled", "succeeded", "timeout"}:
+                return
+            if config is None or config.config_revision != task.config_revision:
+                set_task_status(task, "failed")
+                task.error_category = "模型配置已变更，请重新发起任务"
+                task.output_text = None
+                task.record_json = None
+            else:
+                resume = await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
+                if task.resume_id is not None and (resume is None or resume.raw_revision != task.raw_revision):
+                    # 与 V1 同语义：输入版本无法关联时不生成成功记录
+                    set_task_status(task, "failed")
+                    task.error_category = "简历版本已变化，无法关联求职文档结果"
+                    task.output_text = None
+                    task.record_json = None
+                else:
+                    params = json.loads(task.operation_params or "{}")
+                    snapshot = json.loads(task.input_snapshot)
+                    target_snapshot = snapshot.get("job_target")
+                    record_id = uuid.uuid4().hex
+                    record = JobDocumentRow(
+                        id=record_id,
+                        task_id=task.id,
+                        resume_id=task.resume_id,
+                        doc_type=params.get("doc_type") or snapshot.get("doc_type") or "cover_letter",
+                        title=params.get("title") or snapshot.get("title") or "求职文档",
+                        purpose=params.get("purpose") if params.get("purpose") is not None else snapshot.get("purpose"),
+                        input_snapshot=task.input_snapshot,
+                        raw_output=raw_output,
+                        content=result["document"],
+                        operation_params=task.operation_params,
+                        target_snapshot=json.dumps(target_snapshot, ensure_ascii=False) if target_snapshot else None,
+                        raw_revision=task.raw_revision if task.resume_id is not None else None,
+                        structure_revision=params.get("structure_revision") if task.resume_id is not None else None,
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        updated_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    session.add(record)
+                    history = JobDocumentHistoryRow(
+                        document_id=record_id,
+                        summary="生成保存",
+                        state_json=json.dumps(
+                            {
+                                "content": result["document"],
+                                "title": record.title,
+                                "purpose": record.purpose,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    session.add(history)
+                    await session.flush()
+                    record.current_history_id = history.id
+                    set_task_status(task, "succeeded")
+                    task.output_text = raw_output
+                    task.record_json = json.dumps(
+                        {
+                            "id": record_id,
+                            "type": "job_document",
+                            "doc_type": record.doc_type,
+                            "doc_type_label": DOC_TYPE_LABELS.get(record.doc_type, record.doc_type),
+                            "title": record.title,
+                            "purpose": record.purpose,
+                            "resume_id": task.resume_id,
+                            "content": record.content,
+                            "raw_output": record.raw_output,
+                            "input_snapshot": snapshot,
+                            "operation_params": params,
+                            "target_snapshot": target_snapshot,
+                            "created_at": record.created_at,
+                        },
+                        ensure_ascii=False,
+                    )
+            await session.commit()
+    except httpx.TimeoutException:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "模型响应超时；可调大 OFFRESUME_TASK_TIMEOUT_SECONDS 后重试"
+                task.output_text = None
+                task.record_json = None
+                await session.commit()
+    except ValueError as error:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = str(error) or "求职文档结果不完整或格式不可用"
+                task.output_text = None
+                task.record_json = None
+                await session.commit()
+    except httpx.HTTPError:
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status not in {"cancelled", "succeeded", "timeout"}:
+                set_task_status(task, "failed")
+                task.error_category = "求职文档结果不完整或格式不可用"
+                task.output_text = None
+                task.record_json = None
+                await session.commit()
+
+
+@app.post("/api/job-documents/tasks")
+async def create_job_document_task(payload: JobDocumentInput) -> dict[str, Any]:
+    """创建求职文档任务（需外发确认）：固定输入快照与参数，返回 task_id。"""
+    async with SessionFactory() as session:
+        context = await job_document_request_context(session, payload)
+        scenario = context.snapshot.get("scenario") or {}
+        task_id = uuid.uuid4().hex
+        task = GenerationTaskRow(
+            id=task_id,
+            task_type="job_document",
+            resume_id=context.resume.id if context.resume is not None else None,
+            job_target_id=context.target.id if context.target is not None else None,
+            raw_revision=payload.raw_revision,
+            config_id=context.config.id,
+            config_revision=context.config.config_revision,
+            input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
+            operation_params=json.dumps(job_document_operation_params(payload, scenario), ensure_ascii=False),
+        )
+        session.add(task)
+        await session.commit()
+        return {
+            "task_id": task_id,
+            "input_snapshot": context.snapshot,
+            "service": context.config.base_url,
+            "config_revision": context.config.config_revision,
+            "status": "created",
+        }
+
+
+@app.get("/api/job-documents/tasks/{task_id}")
+async def get_job_document_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        config = await session.get(ModelConfigRow, task.config_id)
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "record": json.loads(task.record_json) if task.record_json else None,
+            "error_category": task.error_category,
+            "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "service": config.base_url if config else None,
+            "config_revision": task.config_revision,
+        }
+
+
+@app.get("/api/job-documents/tasks/{task_id}/events")
+async def stream_job_document_task(task_id: str) -> StreamingResponse:
+    async def events():
+        for _ in range(sse_poll_iterations()):
+            async with SessionFactory() as session:
+                task = await session.get(GenerationTaskRow, task_id)
+                if task is None:
+                    yield 'event: error\ndata: {"category":"任务不存在"}\n\n'
+                    return
+                payload = {
+                    "task_id": task.id,
+                    "status": task.status,
+                    "output": task.output_text if task.status == "running" else None,
+                    "record": json.loads(task.record_json) if task.record_json else None,
+                    "error_category": task.error_category,
+                }
+                yield f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.status in {"succeeded", "failed", "cancelled", "timeout"}:
+                    return
+            await asyncio.sleep(0.25)
+        async with SessionFactory() as session:
+            task = await session.get(GenerationTaskRow, task_id)
+            if task and task.status == "running":
+                set_task_status(task, "timeout")
+                task.output_text = None
+                task.record_json = None
+                task.error_category = "生成任务超时"
+                await session.commit()
+        yield 'event: status\ndata: {"status":"timeout","error_category":"生成任务超时"}\n\n'
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
+@app.post("/api/job-documents/tasks/{task_id}/start")
+async def start_job_document_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status != "created":
+            return {"task_id": task_id, "status": task.status}
+    asyncio.create_task(run_job_document_task(task_id))
+    return {"task_id": task_id, "status": "running"}
+
+
+@app.post("/api/job-documents/tasks/{task_id}/cancel")
+async def cancel_job_document_task(task_id: str) -> dict[str, str]:
+    async with SessionFactory() as session:
+        task = await session.get(GenerationTaskRow, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="生成任务不存在。")
+        if task.status not in {"succeeded", "failed", "cancelled", "timeout"}:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "用户已取消"
+            await session.commit()
+        return {"task_id": task.id, "status": task.status}
+
+
+@app.post("/api/job-documents/tasks/{task_id}/retry")
+async def retry_job_document_task(task_id: str) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        previous = await session.get(GenerationTaskRow, task_id)
+        return await _retry_failed_task(
+            session,
+            previous,
+            task_types=frozenset({"job_document"}),
+            not_found_detail="找不到可重试的求职文档任务。",
+            not_retryable_detail="只有失败的求职文档任务可以重试。",
+            no_selected_config_detail="请先选择模型配置后再重试求职文档生成。",
+        )
+
+
+def job_document_markers(record: JobDocumentRow) -> list[dict[str, Any]]:
+    """从不可变的原始生成结果派生需核实标记，叠加用户处理状态（默认待处理）。"""
+    try:
+        raw = json.loads(record.raw_output)
+    except (TypeError, ValueError):
+        raw = {}
+    unverified = raw.get("unverified") if isinstance(raw, dict) else None
+    if not isinstance(unverified, list):
+        unverified = []
+    try:
+        states = json.loads(record.verify_states) if record.verify_states else {}
+    except (TypeError, ValueError):
+        states = {}
+    if not isinstance(states, dict):
+        states = {}
+    markers: list[dict[str, Any]] = []
+    for index, item in enumerate(unverified):
+        if not isinstance(item, dict):
+            continue
+        marker_id = f"m{index}"
+        entry = states.get(marker_id) if isinstance(states.get(marker_id), dict) else {}
+        state = str(entry.get("state") or "pending")
+        if state not in {"pending", "confirmed"}:
+            state = "pending"
+        markers.append(
+            {
+                "id": marker_id,
+                "quote": str(item.get("quote") or ""),
+                "reason": str(item.get("reason") or ""),
+                "state": state,
+                "decided_at": entry.get("decided_at"),
+            }
+        )
+    return markers
+
+
+async def serialize_job_document(
+    session: AsyncSession, row: JobDocumentRow, *, include_snapshot: bool = False
+) -> dict[str, Any]:
+    """序列化求职文档记录：快照原样保留，输入/目标变更只在读取时标记旧内容。"""
+    target_snapshot = json.loads(row.target_snapshot) if row.target_snapshot else None
+    resume = await session.get(ResumeVersionRow, row.resume_id) if row.resume_id is not None else None
+    input_stale = row.resume_id is not None and (
+        resume is None
+        or resume.raw_revision != row.raw_revision
+        or (row.structure_revision is not None and resume.structure_revision != row.structure_revision)
+    )
+    target_stale = False
+    current_target: JobTargetRow | None = None
+    if target_snapshot:
+        current_target = await session.get(JobTargetRow, target_snapshot.get("id"))
+        target_stale = current_target is None or any(
+            getattr(current_target, field) != target_snapshot.get(field) for field in ("position_name", "jd", "company")
+        )
+    markers = job_document_markers(row)
+    payload: dict[str, Any] = {
+        "id": row.id,
+        "task_id": row.task_id,
+        "type": "job_document",
+        "doc_type": row.doc_type,
+        "doc_type_label": DOC_TYPE_LABELS.get(row.doc_type, row.doc_type),
+        "title": row.title,
+        "purpose": row.purpose,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "resume_id": row.resume_id,
+        "resume_name": resume.name if resume else None,
+        "raw_revision": row.raw_revision,
+        "structure_revision": row.structure_revision,
+        "target_snapshot": target_snapshot,
+        "input_stale": input_stale,
+        "target_stale": target_stale,
+        "content": row.content,
+        "markers": markers,
+        "current_history_id": row.current_history_id,
+    }
+    if include_snapshot:
+        payload["input_snapshot"] = json.loads(row.input_snapshot)
+        payload["raw_output"] = row.raw_output
+        payload["operation_params"] = json.loads(row.operation_params or "{}")
+    return payload
+
+
+@app.get("/api/job-documents")
+async def list_job_documents(doc_type: str | None = None, job_target_id: int | None = None) -> dict[str, Any]:
+    """求职文档记录列表（按创建时间倒序），可按文档类型与岗位目标筛选。"""
+    if doc_type is not None and doc_type not in DOC_TYPES:
+        raise HTTPException(status_code=422, detail=f"不支持的文档类型：{doc_type}。")
+    async with SessionFactory() as session:
+        statement = select(JobDocumentRow)
+        if doc_type is not None:
+            statement = statement.where(JobDocumentRow.doc_type == doc_type)
+        rows = (
+            (await session.execute(statement.order_by(JobDocumentRow.created_at.desc(), JobDocumentRow.id.desc())))
+            .scalars()
+            .all()
+        )
+        records = []
+        for row in rows:
+            if job_target_id is not None:
+                target_snapshot = json.loads(row.target_snapshot) if row.target_snapshot else None
+                if not target_snapshot or target_snapshot.get("id") != job_target_id:
+                    continue
+            records.append(await serialize_job_document(session, row))
+        return {"records": records}
+
+
+@app.get("/api/job-documents/{document_id}")
+async def get_job_document(document_id: str) -> dict[str, Any]:
+    """求职文档详情：完整输入快照、原始生成结果、当前内容与全部编辑历史版本。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        history_rows = (
+            (
+                await session.execute(
+                    select(JobDocumentHistoryRow)
+                    .where(JobDocumentHistoryRow.document_id == document_id)
+                    .order_by(JobDocumentHistoryRow.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        history = [
+            {
+                "id": entry.id,
+                "summary": entry.summary,
+                "created_at": entry.created_at,
+                "is_current": entry.id == row.current_history_id,
+                "state": json.loads(entry.state_json),
+            }
+            for entry in history_rows
+        ]
+        return {"record": await serialize_job_document(session, row, include_snapshot=True), "history": history}
+
+
+class JobDocumentUpdateInput(BaseModel):
+    """编辑求职文档：只改当前记录的正文/标题/用途，不回写简历、档案或身份资料。"""
+
+    content: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    purpose: str | None = Field(default=None, max_length=500)
+
+
+class MarkerStateInput(BaseModel):
+    state: str
+
+
+def _job_document_history_payload(
+    row: JobDocumentRow, history_rows: list[JobDocumentHistoryRow]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": entry.id,
+            "summary": entry.summary,
+            "created_at": entry.created_at,
+            "is_current": entry.id == row.current_history_id,
+            "state": json.loads(entry.state_json),
+        }
+        for entry in history_rows
+    ]
+
+
+async def _load_document_history(session: AsyncSession, document_id: str) -> list[JobDocumentHistoryRow]:
+    return list(
+        (
+            (
+                await session.execute(
+                    select(JobDocumentHistoryRow)
+                    .where(JobDocumentHistoryRow.document_id == document_id)
+                    .order_by(JobDocumentHistoryRow.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    )
+
+
+@app.put("/api/job-documents/{document_id}")
+async def update_job_document(document_id: str, payload: JobDocumentUpdateInput) -> dict[str, Any]:
+    """编辑求职文档：更新当前内容并追加编辑历史版本；原始生成结果与输入快照不变。"""
+    if payload.content is None and payload.title is None and payload.purpose is None:
+        raise HTTPException(status_code=422, detail="没有需要保存的修改。")
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        if payload.content is not None:
+            if not payload.content.strip():
+                raise HTTPException(status_code=422, detail="文档内容不能为空。")
+            row.content = payload.content
+        if payload.title is not None:
+            row.title = payload.title.strip()
+        if payload.purpose is not None:
+            row.purpose = payload.purpose
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        history = JobDocumentHistoryRow(
+            document_id=document_id,
+            summary="编辑文档",
+            state_json=json.dumps(
+                {"content": row.content, "title": row.title, "purpose": row.purpose}, ensure_ascii=False
+            ),
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        session.add(history)
+        await session.flush()
+        row.current_history_id = history.id
+        await session.commit()
+        history_rows = await _load_document_history(session, document_id)
+        return {
+            "record": await serialize_job_document(session, row, include_snapshot=True),
+            "history": _job_document_history_payload(row, history_rows),
+        }
+
+
+@app.post("/api/job-documents/{document_id}/history/{history_id}/restore")
+async def restore_job_document_history(document_id: str, history_id: int) -> dict[str, Any]:
+    """恢复/选定历史版本：把该版本状态回放为当前内容（原始生成结果不变）。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        entry = await session.get(JobDocumentHistoryRow, history_id)
+        if entry is None or entry.document_id != document_id:
+            raise HTTPException(status_code=404, detail="编辑历史版本不存在。")
+        state = json.loads(entry.state_json)
+        row.content = str(state.get("content") or "")
+        if state.get("title") is not None:
+            row.title = str(state["title"])
+        row.purpose = state.get("purpose")
+        row.current_history_id = entry.id
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        history_rows = await _load_document_history(session, document_id)
+        return {
+            "record": await serialize_job_document(session, row, include_snapshot=True),
+            "history": _job_document_history_payload(row, history_rows),
+        }
+
+
+@app.post("/api/job-documents/{document_id}/duplicate")
+async def duplicate_job_document(document_id: str) -> dict[str, Any]:
+    """复制求职文档为独立新记录（不新建模型任务）；后续编辑互不影响。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        now = datetime.now(timezone.utc).isoformat()
+        copy = JobDocumentRow(
+            id=uuid.uuid4().hex,
+            task_id=None,
+            resume_id=row.resume_id,
+            doc_type=row.doc_type,
+            title=f"{row.title} 副本",
+            purpose=row.purpose,
+            input_snapshot=row.input_snapshot,
+            raw_output=row.raw_output,
+            content=row.content,
+            operation_params=row.operation_params,
+            target_snapshot=row.target_snapshot,
+            raw_revision=row.raw_revision,
+            structure_revision=row.structure_revision,
+            verify_states=row.verify_states,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(copy)
+        history = JobDocumentHistoryRow(
+            document_id=copy.id,
+            summary="复制已有文档",
+            state_json=json.dumps(
+                {"content": copy.content, "title": copy.title, "purpose": copy.purpose}, ensure_ascii=False
+            ),
+            created_at=now,
+        )
+        session.add(history)
+        await session.flush()
+        copy.current_history_id = history.id
+        await session.commit()
+        return {"record": await serialize_job_document(session, copy, include_snapshot=True)}
+
+
+@app.put("/api/job-documents/{document_id}/markers/{marker_id}")
+async def update_job_document_marker(document_id: str, marker_id: str, payload: MarkerStateInput) -> dict[str, Any]:
+    """处理需核实标记：只改该标记的处理状态与时间；不改原始结果、内容，不判真假。"""
+    if payload.state not in {"pending", "confirmed"}:
+        raise HTTPException(status_code=422, detail="标记处理状态只能是 pending 或 confirmed。")
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        markers = job_document_markers(row)
+        if not any(marker["id"] == marker_id for marker in markers):
+            raise HTTPException(status_code=404, detail="需核实标记不存在。")
+        try:
+            states = json.loads(row.verify_states) if row.verify_states else {}
+        except (TypeError, ValueError):
+            states = {}
+        if not isinstance(states, dict):
+            states = {}
+        states[marker_id] = {
+            "state": payload.state,
+            "decided_at": datetime.now(timezone.utc).isoformat(),
+        }
+        row.verify_states = json.dumps(states, ensure_ascii=False)
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        return {"record": await serialize_job_document(session, row, include_snapshot=True)}
+
+
+@app.delete("/api/job-documents/{document_id}")
+async def delete_job_document(document_id: str) -> dict[str, Any]:
+    """删除求职文档：一并删除输入快照、原始生成结果与全部编辑历史。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, document_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        await session.execute(delete(JobDocumentHistoryRow).where(JobDocumentHistoryRow.document_id == document_id))
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+class JobDocumentExportPayload(BaseModel):
+    record_id: str
+    format: Literal["txt", "md", "pdf", "docx"]
+
+
+@app.post("/api/exports/job-document")
+async def export_job_document(payload: JobDocumentExportPayload) -> Response:
+    """导出选定求职文档为 txt/md/pdf/docx：只含文档内容与必要标识，不含简历/档案/输入快照。"""
+    async with SessionFactory() as session:
+        row = await session.get(JobDocumentRow, payload.record_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="求职文档不存在。")
+        markers = job_document_markers(row)
+        target_snapshot = json.loads(row.target_snapshot) if row.target_snapshot else None
+        blocks = job_document_export_blocks(
+            title=row.title,
+            doc_type=row.doc_type,
+            created_at=row.created_at,
+            target_snapshot=target_snapshot,
+            markers=markers,
+            content=row.content,
+        )
+    filename = f"job-document-{row.id[:12]}"
+    if payload.format in {"txt", "md"}:
+        text = render_job_document_export_text(blocks, payload.format)
+        media_type = "text/plain; charset=utf-8" if payload.format == "txt" else "text/markdown; charset=utf-8"
+        return Response(
+            content=text.encode("utf-8"),
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
+        )
+    data = build_document(payload.format, blocks)
+    media_type = (
+        "application/pdf"
+        if payload.format == "pdf"
+        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}.{payload.format}"'},
+    )
 
 
 @app.get("/api/health")

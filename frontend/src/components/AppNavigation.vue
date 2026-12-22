@@ -392,6 +392,13 @@ function targetJdPreview(target: JobTarget) {
       <RouterLink to="/diagnosis" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">全文诊断</RouterLink>
       <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
       <RouterLink to="/targeted-optimization" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位定向优化</RouterLink>
+      <RouterLink
+        to="/job-documents"
+        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+        data-testid="nav-job-documents"
+      >
+        求职文档
+      </RouterLink>
       <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
       <RouterLink to="/risk" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-risk-check">风险检测</RouterLink>
       <RouterLink to="/interview" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-interview">面试准备</RouterLink>

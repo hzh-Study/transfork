@@ -75,6 +75,8 @@ TABLES = (
     "interview_questions",
     "interview_question_versions",
     "interview_edit_history",
+    "job_documents",
+    "job_document_history",
 )
 
 

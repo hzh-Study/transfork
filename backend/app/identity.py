@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
@@ -67,6 +68,25 @@ def kind_label(kind: str, label: str | None = None) -> str:
     if kind == "other" and label:
         return label
     return KIND_LABELS.get(kind, kind)
+
+
+def mask_direct_identity_patterns(text: str) -> str:
+    """按形态掩码直接身份信息（邮箱、电话、标签行）——V1 `filter_identity_info` 的核心。
+
+    只做正则形态掩码，不依赖身份资料库；与 `release_identity_fields` 组合时
+    应只作用于「未被按次放行」的文本区段，避免把已放行的值再次掩码。
+    """
+    filtered = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", MASK, text)
+
+    def filter_phone(match: re.Match[str]) -> str:
+        value = match.group(0)
+        digits = re.sub(r"\D", "", value)
+        if re.fullmatch(r"\d{4}\s*[-–—]\s*\d{4}", value) or len(digits) < 9:
+            return value
+        return MASK
+
+    filtered = re.sub(r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)", filter_phone, filtered)
+    return re.sub(r"(?im)^\s*(?:姓名|姓名：|电话|手机|邮箱|电子邮件|住址|地址)\s*[:：].*$", MASK, filtered)
 
 
 def build_identity_snapshot(fields: Sequence[IdentityField], selected_ids: Iterable[int]) -> list[dict[str, object]]:
