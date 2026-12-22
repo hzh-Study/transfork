@@ -224,6 +224,14 @@ ENC_TEXT_TARGETS: tuple[tuple[str, str], ...] = (
     ("career_entry_sources", "source_name"),
     ("career_entry_sources", "note"),
     ("career_entry_references", "ref_label"),
+    ("career_extract_candidates", "title"),
+    ("career_extract_candidates", "body"),
+    ("career_extract_candidates", "time_start"),
+    ("career_extract_candidates", "time_end"),
+    ("career_extract_candidates", "org"),
+    ("career_extract_candidates", "tags"),
+    ("career_extract_candidates", "source_note"),
+    ("career_extract_candidates", "source_text"),
 )
 ENC_BYTES_TARGETS: tuple[tuple[str, str], ...] = (("resume_source_files", "content"),)
 

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useCareerProfileStore } from '../stores/careerProfile'
 import type {
+  CareerCandidate,
   CareerEntry,
   CareerEntryDeleteImpact,
   CareerEntryHistoryItem,
@@ -317,7 +318,88 @@ function referenceKindLabel(kind: string): string {
 
 onMounted(() => {
   void applyFilters()
+  void store.loadCandidates()
 })
+
+// ---- 简历提取候选（工单 05）：按六类分组 + 未归类 ----
+
+const groupedCandidates = computed(() =>
+  [
+    ...TYPE_OPTIONS.map((opt) => ({
+      key: opt.value as string,
+      label: opt.label,
+      items: store.candidates.filter((c) => c.entry_type === opt.value),
+    })),
+    { key: 'unclassified', label: '未归类', items: store.candidates.filter((c) => c.entry_type === null) },
+  ].filter((group) => group.items.length > 0),
+)
+
+async function runExtract() {
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    const result = await store.extract()
+    statusMessage.value = result.candidates.length
+      ? `已从「${result.resume_name}」提取 ${result.candidates.length} 条候选，逐项核对后确认或放弃。`
+      : `「${result.resume_name}」当前有效结构化内容中没有可提取的候选。`
+  } catch (cause) {
+    errorMessage.value = cause instanceof Error ? cause.message : '提取候选失败。'
+  }
+}
+
+async function patchCandidateFields(candidate: CareerCandidate, payload: Parameters<typeof store.patchCandidate>[1]) {
+  errorMessage.value = ''
+  try {
+    await store.patchCandidate(candidate.id, payload)
+  } catch (cause) {
+    errorMessage.value = cause instanceof Error ? cause.message : '保存候选失败。'
+  }
+}
+
+function patchCandidateText(
+  candidate: CareerCandidate,
+  field: 'title' | 'body' | 'org' | 'time_start' | 'time_end',
+  event: Event,
+) {
+  const value = (event.target as HTMLInputElement | HTMLTextAreaElement).value
+  void patchCandidateFields(candidate, { [field]: value || null })
+}
+
+function patchCandidateTags(candidate: CareerCandidate, event: Event) {
+  const value = (event.target as HTMLInputElement).value
+  const tags = value
+    .split(/[、,，\s]+/)
+    .map((tag) => tag.trim())
+    .filter(Boolean)
+  void patchCandidateFields(candidate, { tags })
+}
+
+function onCandidateTypeChange(candidate: CareerCandidate, event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (value) void patchCandidateFields(candidate, { entry_type: value as CareerEntryType })
+}
+
+async function confirmCandidate(candidate: CareerCandidate) {
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    const entry = await store.confirmCandidate(candidate.id)
+    statusMessage.value = `候选已确认为档案条目（${STATUS_LABELS[entry.status]}）。`
+  } catch (cause) {
+    errorMessage.value = cause instanceof Error ? cause.message : '确认候选失败。'
+  }
+}
+
+async function discardCandidate(candidate: CareerCandidate) {
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    await store.discardCandidate(candidate.id)
+    statusMessage.value = '候选已放弃，未保存为档案条目。'
+  } catch (cause) {
+    errorMessage.value = cause instanceof Error ? cause.message : '放弃候选失败。'
+  }
+}
 </script>
 
 <template>
@@ -325,6 +407,13 @@ onMounted(() => {
     <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <h1 class="text-xl font-semibold text-slate-800">职业档案</h1>
       <div class="flex items-center gap-2">
+        <el-button
+          data-testid="career-extract-button"
+          :loading="store.extractLoading"
+          @click="runExtract"
+        >
+          从简历提取候选
+        </el-button>
         <el-button data-testid="career-create-button" type="primary" @click="openCreate">新建条目</el-button>
         <el-button
           data-testid="career-batch-button"
@@ -526,6 +615,135 @@ onMounted(() => {
         <el-button size="small" data-testid="career-batch-preview-cancel" @click="batchPreviewOpen = false">
           取消
         </el-button>
+      </div>
+    </div>
+
+    <!-- 提取候选批次（工单 05）：未确认候选只在此暂存，不进档案条目列表 -->
+    <div
+      v-if="store.candidates.length > 0"
+      class="mb-4 rounded-xl border border-slate-200 bg-white p-4"
+      data-testid="career-candidates-panel"
+    >
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-sm font-semibold text-slate-700">
+          提取候选（<span data-testid="career-candidate-count">{{ store.candidates.length }}</span>）
+          <span class="ml-2 font-normal text-slate-500">来源：{{ store.extractResumeName || '当前简历' }}</span>
+        </div>
+        <div class="text-xs text-slate-500">
+          确认前不保存为档案条目；结构化来源确认后为待确认，未识别内容确认后为草稿，均需再手动标为已核实。
+        </div>
+      </div>
+      <div
+        v-for="group in groupedCandidates"
+        :key="group.key"
+        class="mb-4"
+        :data-testid="`candidate-group-${group.key}`"
+      >
+        <div
+          class="mb-2 text-xs font-semibold tracking-wide text-slate-500"
+          :data-testid="`candidate-group-label-${group.key}`"
+        >
+          {{ group.label }}（{{ group.items.length }}）
+        </div>
+        <ul class="space-y-3">
+          <li
+            v-for="c in group.items"
+            :key="c.id"
+            class="rounded-lg border border-slate-200 p-3"
+            :data-testid="`candidate-item-${c.id}`"
+          >
+            <div class="mb-2 flex flex-wrap items-center gap-2">
+              <select
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700"
+                :value="c.entry_type ?? ''"
+                :data-testid="`candidate-type-${c.id}`"
+                @change="onCandidateTypeChange(c, $event)"
+              >
+                <option v-if="!c.entry_type" value="">选择主类型</option>
+                <option v-for="opt in TYPE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+              <span
+                class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600"
+                :data-testid="`candidate-origin-${c.id}`"
+              >
+                {{ c.origin === 'unrecognized' ? '未识别内容' : '结构化内容' }}
+              </span>
+            </div>
+            <div class="grid gap-2 md:grid-cols-2">
+              <input
+                :value="c.title ?? ''"
+                type="text"
+                placeholder="标题"
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700"
+                :data-testid="`candidate-title-${c.id}`"
+                @change="patchCandidateText(c, 'title', $event)"
+              />
+              <input
+                :value="c.org ?? ''"
+                type="text"
+                placeholder="组织或学校"
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700"
+                :data-testid="`candidate-org-${c.id}`"
+                @change="patchCandidateText(c, 'org', $event)"
+              />
+              <input
+                :value="c.time_start ?? ''"
+                type="month"
+                placeholder="开始时间"
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700"
+                :data-testid="`candidate-time-start-${c.id}`"
+                @change="patchCandidateText(c, 'time_start', $event)"
+              />
+              <input
+                :value="c.time_end ?? ''"
+                type="month"
+                placeholder="结束时间"
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700"
+                :data-testid="`candidate-time-end-${c.id}`"
+                @change="patchCandidateText(c, 'time_end', $event)"
+              />
+              <input
+                :value="c.tags.join('、')"
+                type="text"
+                placeholder="标签（顿号分隔）"
+                class="h-8 rounded-md border border-slate-300 px-2 text-sm text-slate-700 md:col-span-2"
+                :data-testid="`candidate-tags-${c.id}`"
+                @change="patchCandidateTags(c, $event)"
+              />
+            </div>
+            <textarea
+              :value="c.body ?? ''"
+              rows="2"
+              placeholder="正文"
+              class="mt-2 w-full rounded-md border border-slate-300 px-2 py-1 text-sm text-slate-700"
+              :data-testid="`candidate-body-${c.id}`"
+              @change="patchCandidateText(c, 'body', $event)"
+            ></textarea>
+            <div class="mt-2 flex items-center justify-between gap-2">
+              <span class="text-xs text-slate-400" :data-testid="`candidate-source-${c.id}`">
+                {{ (c.source_text || '').split('\n')[0] }}
+              </span>
+              <div class="flex gap-2">
+                <el-button
+                  size="small"
+                  :data-testid="`candidate-discard-${c.id}`"
+                  @click="discardCandidate(c)"
+                >
+                  放弃
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  :disabled="!c.entry_type"
+                  :data-testid="`candidate-confirm-${c.id}`"
+                  @click="confirmCandidate(c)"
+                >
+                  确认
+                </el-button>
+              </div>
+            </div>
+          </li>
+        </ul>
       </div>
     </div>
 

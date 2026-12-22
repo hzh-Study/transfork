@@ -2,17 +2,24 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
   batchCareerEntries,
+  confirmCareerCandidate,
   createCareerEntry,
   deleteCareerEntry,
+  discardCareerCandidate,
+  extractCareerCandidates,
   getCareerEntryDeleteImpact,
+  listCareerCandidates,
   listCareerEntries,
   listCareerEntryHistory,
   restoreCareerEntryHistory,
   setCareerEntryStatus,
   updateCareerEntry,
+  updateCareerCandidate,
 } from '../domain/career-profile-api'
 import type {
   CareerBatchResult,
+  CareerCandidate,
+  CareerCandidatePatch,
   CareerEntry,
   CareerEntryDeleteImpact,
   CareerEntryDuplicateHint,
@@ -28,6 +35,11 @@ export const useCareerProfileStore = defineStore('careerProfile', () => {
   const error = ref('')
   const filters = ref<CareerEntryFilters>({})
 
+  // 简历提取候选批次（工单 05）：未确认候选只存在于此，不进 entries
+  const candidates = ref<CareerCandidate[]>([])
+  const extractLoading = ref(false)
+  const extractResumeName = ref('')
+
   async function load(next: CareerEntryFilters = filters.value) {
     loading.value = true
     error.value = ''
@@ -39,6 +51,70 @@ export const useCareerProfileStore = defineStore('careerProfile', () => {
       entries.value = []
     } finally {
       loading.value = false
+    }
+  }
+
+  async function loadCandidates() {
+    error.value = ''
+    try {
+      candidates.value = await listCareerCandidates()
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '读取提取候选失败。'
+      candidates.value = []
+    }
+  }
+
+  /** 从当前有效结构化简历与未识别内容本地提取候选（重置候选批次）。 */
+  async function extract() {
+    extractLoading.value = true
+    error.value = ''
+    try {
+      const result = await extractCareerCandidates()
+      candidates.value = result.candidates
+      extractResumeName.value = result.resume_name
+      return result
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '提取候选失败。'
+      throw cause
+    } finally {
+      extractLoading.value = false
+    }
+  }
+
+  async function patchCandidate(candidateId: number, payload: CareerCandidatePatch): Promise<CareerCandidate> {
+    error.value = ''
+    try {
+      const candidate = await updateCareerCandidate(candidateId, payload)
+      candidates.value = candidates.value.map((item) => (item.id === candidate.id ? candidate : item))
+      return candidate
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '保存候选失败。'
+      throw cause
+    }
+  }
+
+  /** 确认候选：落为档案条目（进 entries），候选退出 active 批次。 */
+  async function confirmCandidate(candidateId: number): Promise<CareerEntry> {
+    error.value = ''
+    try {
+      const result = await confirmCareerCandidate(candidateId)
+      candidates.value = candidates.value.filter((item) => item.id !== candidateId)
+      entries.value = [result.entry, ...entries.value]
+      return result.entry
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '确认候选失败。'
+      throw cause
+    }
+  }
+
+  async function discardCandidate(candidateId: number) {
+    error.value = ''
+    try {
+      await discardCareerCandidate(candidateId)
+      candidates.value = candidates.value.filter((item) => item.id !== candidateId)
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '放弃候选失败。'
+      throw cause
     }
   }
 
@@ -137,7 +213,15 @@ export const useCareerProfileStore = defineStore('careerProfile', () => {
     loading,
     error,
     filters,
+    candidates,
+    extractLoading,
+    extractResumeName,
     load,
+    loadCandidates,
+    extract,
+    patchCandidate,
+    confirmCandidate,
+    discardCandidate,
     create,
     update,
     setStatus,
