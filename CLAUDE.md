@@ -29,6 +29,7 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 ## Standards
 
 - `CODING_STANDARDS.md` — review-time judgement rules and navigation pointers; read when reviewing a diff, not while implementing.
+- **合并后只留 main**：我方 PR 合并落地后立即删除该分支（本地 `git branch -D <name>`、远端 `git push origin --delete <name>`），残留的已合并/已关闭远端分支一并清理；完成标准是 `git fetch --prune` 后 `git branch -a` 与 `git ls-remote --heads origin` 都只剩 `main`（本地 tracking 引用会过期说谎，以 ls-remote 为准）。挂着未合并 PR 的分支（如活跃 dependabot）不动；分支历史由已合并 PR 承载，不拿分支当存档。
 
 ## Commands
 
