@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import pytest
@@ -78,7 +79,12 @@ async def seed_config(client: AsyncClient, base_url: str, *, name: str = "工单
     assert resp.status_code == 200, resp.text
     resp = await client.post(f"/api/model-configs/{config['id']}/confirm-resume-outbound")
     assert resp.status_code == 200, resp.text
-    return resp.json()["config"]
+    config = resp.json()["config"]
+    # AC5：新 AI 任务要求连通性测试成功——种子配置先测通（须在设置失败模式之前调用）
+    resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["success"] is True, resp.text
+    return config
 
 
 async def seed_template(client: AsyncClient, *, name: str = "简洁表达模板") -> dict:
@@ -131,6 +137,25 @@ async def wait_terminal(client: AsyncClient, path: str, timeout: float = 20.0) -
     raise AssertionError(f"任务未在 {timeout}s 内进入终态: {path}")
 
 
+async def read_events_until_terminal(client: AsyncClient, url: str, timeout: float = 40.0) -> list[tuple[str, dict]]:
+    frames: list[tuple[str, dict]] = []
+    deadline = time.monotonic() + timeout
+    current_event = None
+    async with client.stream("GET", url) as resp:
+        assert resp.status_code == 200, resp.status_code
+        async for line in resp.aiter_lines():
+            if time.monotonic() > deadline:
+                raise AssertionError("读取 events 超时")
+            if line.startswith("event:"):
+                current_event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[5:].strip())
+                frames.append((current_event or "", data))
+                if current_event == "status" and data.get("status") in TERMINAL:
+                    return frames
+    return frames
+
+
 class TestInterviewTemplateSnapshot:
     async def test_interview_task_pins_and_applies_template_snapshot(
         self, client: AsyncClient, mock_openai: MockOpenAIServer
@@ -139,6 +164,7 @@ class TestInterviewTemplateSnapshot:
         mock_openai.set_mode("interview_ok")
         resume = await seed_resume_revisions(client)
         config = await seed_config(client, mock_openai.base_url)
+        mock_openai.reset()  # 连通性探测不计入业务外发断言
         template = await seed_template(client)
 
         created_resp = await client.post(
@@ -186,9 +212,10 @@ class TestInterviewTemplateSnapshot:
         self, client: AsyncClient, mock_openai: MockOpenAIServer
     ) -> None:
         """AC2 + 工单10：模板后续编辑、删除不改变已创建任务的快照；重试重放同一快照。"""
-        mock_openai.set_mode("http500")
         resume = await seed_resume_revisions(client)
+        # 先测通再切失败模式：连通性测试必须在 mock 可用时完成（AC5）
         config = await seed_config(client, mock_openai.base_url)
+        mock_openai.set_mode("http500")
         template = await seed_template(client)
 
         created = (
@@ -284,6 +311,7 @@ class TestJobDocumentTemplateAndPreview:
         mock_openai.set_mode("job_document_ok")
         resume = await seed_resume_revisions(client)
         config = await seed_config(client, mock_openai.base_url, name="工单11文档配置")
+        mock_openai.reset()  # 连通性探测不计入业务外发断言
         template = await seed_template(client, name="求职信模板")
 
         created_resp = await client.post(
@@ -322,9 +350,10 @@ class TestJobDocumentTemplateAndPreview:
         self, client: AsyncClient, mock_openai: MockOpenAIServer
     ) -> None:
         """AC2/AC7：模板编辑、删除不改历史任务；失败重试重放固定参数并重新预览。"""
-        mock_openai.set_mode("http500")
         resume = await seed_resume_revisions(client)
+        # 先测通再切失败模式：连通性测试必须在 mock 可用时完成（AC5）
         config = await seed_config(client, mock_openai.base_url, name="工单11文档重试配置")
+        mock_openai.set_mode("http500")
         template = await seed_template(client, name="重试快照模板")
 
         created = (
@@ -440,3 +469,332 @@ class TestJobDocumentTemplateAndPreview:
             json=job_document_payload(resume, config, template_id=999999),
         )
         assert resp.status_code == 404, resp.text
+
+
+async def seed_untested_config(client: AsyncClient, base_url: str, *, name: str) -> dict:
+    """建配置 + 选定 + 外发确认，但不做连通性测试（AC5 门禁保持关闭）。"""
+    resp = await client.post(
+        "/api/model-configs",
+        json={"name": name, "base_url": base_url, "model_name": "v2-11-model", "api_key": "sk-v2-11-test"},
+    )
+    assert resp.status_code == 200, resp.text
+    config = resp.json()["config"]
+    resp = await client.post(f"/api/model-configs/{config['id']}/select")
+    assert resp.status_code == 200, resp.text
+    resp = await client.post(f"/api/model-configs/{config['id']}/confirm-resume-outbound")
+    assert resp.status_code == 200, resp.text
+    return resp.json()["config"]
+
+
+class TestConnectivityGate:
+    async def test_new_tasks_require_successful_connectivity_test(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC5：连通性测试成功前不能创建新 AI 任务；测试只发最小请求，不带任何业务数据。"""
+        mock_openai.set_mode("ok")
+        resume = await seed_resume_revisions(client)
+        # 身份资料与简历都在库中：用来证明最小请求不携带它们
+        resp = await client.post("/api/identity-fields", json={"kind": "phone", "value": "13900001111"})
+        assert resp.status_code == 200, resp.text
+        config = await seed_untested_config(client, mock_openai.base_url, name="未测通配置")
+
+        # 创建被拒：面试与求职文档同门禁
+        resp = await client.post("/api/interview-tasks", json=interview_payload(resume, config))
+        assert resp.status_code == 409, resp.text
+        assert "连通性测试" in resp.json()["detail"]
+        resp = await client.post("/api/job-documents/tasks", json=job_document_payload(resume, config))
+        assert resp.status_code == 409, resp.text
+        assert "连通性测试" in resp.json()["detail"]
+
+        # 预览是本地组装、不外发：不受门禁限制（AC3 发送前预览仍可用）
+        resp = await client.post("/api/interview-preview", json=interview_payload(resume, config))
+        assert resp.status_code == 200, resp.text
+
+        # 连通性测试：最小请求 + 只回状态与时间类字段
+        mock_openai.reset()
+        resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["success"] is True, body
+        assert set(body) == {"success", "category", "technical_detail"}
+        assert mock_openai.request_count == 1
+        sent = mock_openai.requests[0]
+        assert sent["stream"] is False
+        assert sent["max_tokens"] == 4
+        assert sent["messages"] == [{"role": "user", "content": "Reply with exactly OK."}]
+        serialized = json.dumps(sent, ensure_ascii=False)
+        assert "星河" not in serialized, "连通性测试不得发送简历或档案内容"
+        assert "13900001111" not in serialized, "连通性测试不得发送身份资料"
+        assert "sk-v2-11-test" not in serialized, "连通性测试正文不得包含 API Key"
+        assert "工单11" not in serialized and "教育经历" not in serialized
+
+        # 测试成功后创建放行
+        resp = await client.post("/api/interview-tasks", json=interview_payload(resume, config))
+        assert resp.status_code == 200, resp.text
+        resp = await client.post("/api/job-documents/tasks", json=job_document_payload(resume, config))
+        assert resp.status_code == 200, resp.text
+
+    async def test_failed_connectivity_keeps_gate_closed_until_success(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC5：测试失败只记失败状态，门禁保持关闭；再次测通后才放行。"""
+        resume = await seed_resume_revisions(client)
+        config = await seed_untested_config(client, mock_openai.base_url, name="测败配置")
+
+        mock_openai.set_mode("http500")
+        resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["success"] is False
+
+        resp = await client.post("/api/interview-tasks", json=interview_payload(resume, config))
+        assert resp.status_code == 409, resp.text
+        assert "连通性测试" in resp.json()["detail"]
+
+        mock_openai.set_mode("ok")
+        resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+        assert resp.json()["success"] is True, resp.text
+        resp = await client.post("/api/interview-tasks", json=interview_payload(resume, config))
+        assert resp.status_code == 200, resp.text
+
+
+class TestSourceAssociationAndStale:
+    async def test_job_document_midflight_source_change_completes_and_marks_stale(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC8/US225：任务运行中来源简历被修改 → 仍按旧快照完成，记录标记基于旧内容。"""
+        mock_openai.set_mode("job_document_ok")
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11旧内容配置")
+
+        created = (await client.post("/api/job-documents/tasks", json=job_document_payload(resume, config))).json()
+
+        # 任务创建后、启动前，来源简历被其他会话修改（raw_revision 递增）
+        resp = await client.put(
+            "/api/resume/current",
+            json={
+                "raw_text": RAW + "\n\n## 工作经历\n\n新公司｜新岗位\n- 新的工作内容\n",
+                "raw_revision": resume["rawRevision"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        await client.post(f"/api/job-documents/tasks/{created['task_id']}/start")
+        body = await wait_terminal(client, f"/api/job-documents/tasks/{created['task_id']}")
+        assert body["status"] == "succeeded", body
+
+        records = (await client.get("/api/job-documents")).json()["records"]
+        assert len(records) == 1
+        record = records[0]
+        assert record["input_stale"] is True, "来源简历变化后旧记录必须标记基于旧内容"
+        # 快照仍是创建时的外发文本（基于旧内容完成）
+        detail = (await client.get(f"/api/job-documents/{record['id']}")).json()["record"]
+        assert detail["input_snapshot"]["outbound_text"] == created["input_snapshot"]["outbound_text"]
+
+    async def test_resume_version_delete_midflight_discards_late_result(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC6/AC10：删除归属简历版本 → 在途任务随级联消失，迟到结果无法写入。"""
+        mock_openai.set_mode("interview_stream_slow", chunk_interval=0.3, chunk_count=40)
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11级联配置")
+
+        # 复制出第二个版本，允许删除原版本（最后一份不可删）；
+        # 复制会把选中切到副本，因此任务须显式绑定原版本
+        resp = await client.post(f"/api/resume-versions/{resume['id']}/duplicate")
+        assert resp.status_code == 200, resp.text
+
+        created = (
+            await client.post(
+                "/api/interview-tasks",
+                json=interview_payload(resume, config, resume_id=resume["id"]),
+            )
+        ).json()
+        await client.post(f"/api/interview-tasks/{created['task_id']}/start")
+        await asyncio.sleep(0.5)  # 任务进入流式外发
+
+        resp = await client.delete(f"/api/resume-versions/{resume['id']}")
+        assert resp.status_code == 200, resp.text
+
+        # 任务行随级联删除 → 迟到结果无处可写
+        resp = await client.get(f"/api/interview-tasks/{created['task_id']}")
+        assert resp.status_code == 404, resp.text
+        await asyncio.sleep(1.5)  # 覆盖 worker 迟到写入窗口
+        assert (await client.get("/api/interview-records")).json()["records"] == []
+        running = (await client.get("/api/running-tasks")).json()["tasks"]
+        assert running == []
+
+
+class TestOfflineBehavior:
+    async def test_unreachable_service_fails_fast_without_queue_or_auto_retry(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC9：服务不可用 → 任务立即失败、不排队、不自动重试、不切换服务；本地功能可用。"""
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11离线配置")
+        template = await seed_template(client, name="离线本地模板")
+
+        # 连通性测试成功后服务下线（完全离线）
+        mock_openai.close()
+
+        created = (
+            await client.post(
+                "/api/interview-tasks", json=interview_payload(resume, config, template_id=template["id"])
+            )
+        ).json()
+        await client.post(f"/api/interview-tasks/{created['task_id']}/start")
+        body = await wait_terminal(client, f"/api/interview-tasks/{created['task_id']}")
+        assert body["status"] == "failed", body
+        assert body["record"] is None
+
+        # 不排队：没有新的在途任务；不自动重试：状态保持 failed 不回流
+        assert (await client.get("/api/running-tasks")).json()["tasks"] == []
+        await asyncio.sleep(0.5)
+        again = (await client.get(f"/api/interview-tasks/{created['task_id']}")).json()
+        assert again["status"] == "failed"
+        assert (await client.get("/api/interview-records")).json()["records"] == []
+        # 不切换服务：仍是原配置（未产生指向其他配置的任务）
+        assert again["input_snapshot"] is not None
+
+        # 本地功能继续可用：模板 CRUD 与本地预览都不依赖模型服务
+        resp = await client.get("/api/templates")
+        assert resp.status_code == 200, resp.text
+        assert any(t["id"] == template["id"] for t in resp.json()["templates"])
+        resp = await client.post("/api/interview-preview", json=interview_payload(resume, config))
+        assert resp.status_code == 200, resp.text
+        resp = await client.post(
+            "/api/templates",
+            json={
+                "name": "离线新建模板",
+                "optimization_rules": ["离线规则"],
+                "keyword_preferences": [],
+                "expression_style": "",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+
+class TestDisconnectAndReconnect:
+    async def test_sse_disconnect_resumes_same_task_without_resend(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC7：页面断开 SSE 后重连继续观察同一任务，不重复外发。"""
+        mock_openai.set_mode("interview_stream_slow", chunk_interval=0.3, chunk_count=30)
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11断线配置")
+        mock_openai.reset()
+
+        created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
+        await client.post(f"/api/interview-tasks/{created['task_id']}/start")
+
+        # 第一段 SSE：读到 running 状态后主动断开（模拟页面关闭/网络中断）
+        url = f"/api/interview-tasks/{created['task_id']}/events"
+        saw_running = False
+        async with client.stream("GET", url) as resp:
+            assert resp.status_code == 200
+            async for line in resp.aiter_lines():
+                if line.startswith("data:") and json.loads(line[5:].strip()).get("status") == "running":
+                    saw_running = True
+                    break
+        assert saw_running, "断开前应观察到任务运行中"
+
+        # 断开期间不产生任何新外发
+        count_at_disconnect = mock_openai.request_count
+        assert count_at_disconnect == 1
+
+        # 重连同一任务 → 观察到终态；全程只有一次外发
+        frames = await read_events_until_terminal(client, url)
+        assert frames[-1][1]["status"] == "succeeded", frames[-1]
+        assert mock_openai.request_count == 1, "断线恢复不得重复外发"
+        assert (await client.get("/api/interview-records")).json()["records"]
+
+
+class TestInterruptionSemantics:
+    async def test_restart_marks_inflight_tasks_interrupted(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC10/US241：实例重启 → 未完成任务标为中断，不自动续传或继续外发。"""
+        from app.main import app
+
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11重启配置")
+        created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
+        assert created["status"] == "created"
+
+        # 模拟实例重启：重新进入 lifespan（执行启动清扫）
+        async with app.router.lifespan_context(app):
+            pass
+
+        body = (await client.get(f"/api/interview-tasks/{created['task_id']}")).json()
+        assert body["status"] == "cancelled", body
+        assert "中断" in (body["error_category"] or ""), body
+        assert body["record"] is None
+        # 不残留可外发的在途任务
+        assert (await client.get("/api/running-tasks")).json()["tasks"] == []
+
+        # 迟到 start 不会外发：任务已终态，start 返回当前状态且不启动 worker
+        mock_openai.reset()
+        resp = await client.post(f"/api/interview-tasks/{created['task_id']}/start")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "cancelled"
+        await asyncio.sleep(0.5)
+        assert mock_openai.request_count == 0, "中断任务不得再外发"
+
+    async def test_clear_all_midflight_discards_late_result(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC10：清空全部数据 → 取消在途任务，迟到结果写入失败（不产生新记录）。"""
+        mock_openai.set_mode("stream_slow", chunk_interval=0.3, chunk_count=40)
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11清空配置")
+
+        created = (await client.post("/api/job-documents/tasks", json=job_document_payload(resume, config))).json()
+        await client.post(f"/api/job-documents/tasks/{created['task_id']}/start")
+        await asyncio.sleep(0.5)
+
+        resp = await client.delete("/api/clear-all")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["cancelled_running_tasks"] >= 1
+
+        # 等待 worker 迟到写入窗口：清空后的表不得出现新记录
+        await asyncio.sleep(1.5)
+        assert (await client.get("/api/job-documents")).json()["records"] == []
+        assert (await client.get("/api/running-tasks")).json()["tasks"] == []
+        resp = await client.get(f"/api/job-documents/tasks/{created['task_id']}")
+        assert resp.status_code == 404, resp.text
+
+    async def test_lock_cancels_inflight_task_and_discards_late_result(
+        self, client: AsyncClient, mock_openai: MockOpenAIServer
+    ) -> None:
+        """AC10：实例锁定 → 取消在途任务并丢弃迟到结果；解锁后可见中断状态。"""
+        # 先设密码（实例初始化），再播种业务数据
+        resp = await client.post(
+            "/api/instance/password",
+            json={"password": "correct-horse-1", "confirmation": "correct-horse-1"},
+        )
+        assert resp.status_code == 200, resp.text
+
+        mock_openai.set_mode("interview_stream_slow", chunk_interval=0.3, chunk_count=40)
+        resume = await seed_resume_revisions(client)
+        config = await seed_config(client, mock_openai.base_url, name="工单11锁定配置")
+
+        created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
+        await client.post(f"/api/interview-tasks/{created['task_id']}/start")
+        await asyncio.sleep(0.5)
+
+        resp = await client.post("/api/instance/lock")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["cancelled_running_tasks"] >= 1
+
+        # 锁定期间任务读取被423 拦截；解锁后可见取消状态与丢弃的部分输出
+        resp = await client.get(f"/api/interview-tasks/{created['task_id']}")
+        assert resp.status_code == 423, resp.text
+        resp = await client.post("/api/instance/unlock", json={"password": "correct-horse-1"})
+        assert resp.status_code == 200, resp.text
+
+        body = (await client.get(f"/api/interview-tasks/{created['task_id']}")).json()
+        assert body["status"] == "cancelled", body
+        assert "锁定" in (body["error_category"] or ""), body
+        assert body["record"] is None
+
+        await asyncio.sleep(1.5)  # 覆盖 worker 迟到写入窗口
+        assert (await client.get("/api/interview-records")).json()["records"] == []

@@ -12,6 +12,7 @@
 - matching_insufficient：流式返回岗位匹配 JSON，技能维 score=null（信息不足，不算综合分）
 - targeted_optimization_ok：流式返回岗位定向优化 JSON（resume_text + 缺失关键词/技能）+ [DONE]
 - interview_ok         ：流式返回完整面试准备 JSON（四类问题 + STAR 要点 + 参考回答 + 准备建议）+ [DONE]
+- interview_stream_slow：慢速流式返回完整面试准备 JSON（chunk_interval/chunk_count 可调）+ [DONE]
 - job_document_ok：流式返回求职文档 JSON（document + unverified 需核实引用）+ [DONE]
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
@@ -287,6 +288,17 @@ class _Handler(BaseHTTPRequestHandler):
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "interview_stream_slow":
+            # 工单 11：慢速完整面试流——给断线恢复/取消/锁定留出在途窗口
+            full = json.dumps(INTERVIEW_OK, ensure_ascii=False)
+            step = max(1, len(full) // max(1, server.chunk_count))
+            parts = [full[i : i + step] for i in range(0, len(full), step)]
+            for part in parts:
+                emit(part)
+                time.sleep(server.chunk_interval)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return

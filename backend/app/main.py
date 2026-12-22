@@ -142,6 +142,9 @@ class ModelConfigRow(Base):
     is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     config_revision: Mapped[int] = mapped_column(nullable=False, default=1)
     consented_base_url: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 工单 11 AC5/US233：连通性测试只保存成功/失败状态与时间，不保存响应正文或 API Key
+    connectivity_tested_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    connectivity_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
 
 class ModelConfigInput(BaseModel):
@@ -992,6 +995,32 @@ async def purge_expired_tasks() -> int:
         return (failed_rows.rowcount or 0) + (deleted_rows.rowcount or 0)
 
 
+async def interrupt_inflight_tasks_on_restart() -> int:
+    """实例启动清扫（工单 11 AC10 / US241）：未完成任务标为中断，返回处理条数。
+
+    重启后不自动续传、不重试、不继续外发——所有后续动作由用户主动选择。
+    取消同时丢弃部分输出（output_text/record_json 置空）；worker 的终态守卫
+    会丢弃迟到结果（行已取消或已删除时写入直接失败）。
+    """
+    async with SessionFactory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(("created", "running")))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for task in rows:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "实例重启，任务已中断"
+        await session.commit()
+        return len(rows)
+
+
 async def purge_loop() -> None:
     """周期清理：每轮重新读取间隔配置，单轮失败不影响下一轮。"""
     while True:
@@ -1148,6 +1177,13 @@ async def lifespan(_: FastAPI):
             await connection.exec_driver_sql(
                 "ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL"
             )
+        # 工单 11 AC5：连通性测试状态与时间（US233：不存响应正文/API Key）
+        if "connectivity_tested_at" not in model_config_column_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE model_configs ADD COLUMN connectivity_tested_at VARCHAR(40) NULL"
+            )
+        if "connectivity_ok" not in model_config_column_names:
+            await connection.exec_driver_sql("ALTER TABLE model_configs ADD COLUMN connectivity_ok BOOLEAN NULL")
         # 工单 12：ATS 检测记录的版式来源列（旧库行补列，默认纯文本来源）
         ats_columns = await connection.exec_driver_sql("SHOW COLUMNS FROM ats_records")
         ats_column_names = {row[0] for row in ats_columns.fetchall()}
@@ -1198,6 +1234,8 @@ async def lifespan(_: FastAPI):
     # schema 就绪后：执行 MVP→简历版本幂等迁移，再启动即清理一次过期终态任务
     await migrate_mvp_single_resume()
     await purge_expired_tasks()
+    # 工单 11 AC10：重启中断未完成任务（不自动续传/重试/继续外发）
+    await interrupt_inflight_tasks_on_restart()
     # 工单 01/02：密码与迁移状态持久在库，解锁材料只在内存——重启后必须重新解锁
     async with SessionFactory() as session:
         instance_row = await session.execute(select(InstanceLockRow).where(InstanceLockRow.id == 1))
@@ -2140,7 +2178,18 @@ def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
         "has_api_key": bool(row.api_key_ciphertext),
         "is_selected": row.is_selected,
         "config_revision": row.config_revision,
+        "connectivity_ok": row.connectivity_ok,
+        "connectivity_tested_at": row.connectivity_tested_at,
     }
+
+
+def require_connectivity_for_new_tasks(config: ModelConfigRow) -> None:
+    """工单 11 AC5：模型配置只有连通性测试成功后才可用于新的 AI 任务。"""
+    if config.connectivity_ok is not True:
+        raise HTTPException(
+            status_code=409,
+            detail="模型配置尚未通过连通性测试，请先在模型配置中测试连接后再发起生成任务。",
+        )
 
 
 async def find_model_config(session: AsyncSession, config_id: int) -> ModelConfigRow | None:
@@ -2270,7 +2319,8 @@ async def confirm_resume_outbound(config_id: int) -> dict[str, Any]:
 
 @app.post("/api/model-configs/{config_id}/test-connection")
 async def test_model_config_connection(config_id: int) -> dict[str, Any]:
-
+    """连通性测试（AC5/US232/US233）：只发最小测试请求（不含简历/档案/身份资料/历史），
+    结果只保存成功/失败状态与时间，不保存响应正文或 API Key。"""
     async with SessionFactory() as session:
         row = await find_model_config(session, config_id)
         if row is None:
@@ -2296,15 +2346,29 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
             )
         if response.is_error:
             category = "认证失败" if response.status_code in {401, 403} else "服务暂不可用"
-            return {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
-        data = response.json()
-        if not data.get("choices"):
-            return {"success": False, "category": "接口响应格式不正确", "technical_detail": "未收到模型候选结果。"}
-        return {"success": True, "category": "连接成功", "technical_detail": None}
+            result = {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
+        else:
+            data = response.json()
+            if not data.get("choices"):
+                result = {
+                    "success": False,
+                    "category": "接口响应格式不正确",
+                    "technical_detail": "未收到模型候选结果。",
+                }
+            else:
+                result = {"success": True, "category": "连接成功", "technical_detail": None}
     except httpx.TimeoutException:
-        return {"success": False, "category": "连接超时", "technical_detail": "请求超过 15 秒。"}
+        result = {"success": False, "category": "连接超时", "technical_detail": "请求超过 15 秒。"}
     except (httpx.HTTPError, ValueError):
-        return {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
+        result = {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
+    # 只落状态与时间（US233）；响应正文与 API Key 不入库
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is not None:
+            row.connectivity_ok = bool(result["success"])
+            row.connectivity_tested_at = datetime.now(timezone.utc).isoformat()
+            await session.commit()
+    return result
 
 
 def filter_identity_info(text: str, allow_identity_info: bool) -> str:
@@ -3080,10 +3144,12 @@ async def _retry_failed_task(
     not_found_detail: str,
     not_retryable_detail: str,
     no_selected_config_detail: str,
+    require_connectivity: bool = False,
 ) -> dict[str, Any]:
     """重试失败任务的共享流程：校验任务与当前选定配置，创建同输入的新任务。
 
     各端点的 404/409 文案不同，由调用方传入；其余校验与响应体完全共享。
+    V2 任务族（工单 11）经 require_connectivity 走连通性门禁；V1 族保持原语义。
     """
     if previous is None or previous.task_type not in task_types:
         raise HTTPException(status_code=404, detail=not_found_detail)
@@ -3097,6 +3163,8 @@ async def _retry_failed_task(
         raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
     if config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
+    if require_connectivity:
+        require_connectivity_for_new_tasks(config)
     retry_task = GenerationTaskRow(
         id=uuid.uuid4().hex,
         task_type=previous.task_type,
@@ -5292,6 +5360,9 @@ async def job_document_request_context(
         raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起求职文档生成。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    if require_outbound_confirmation:
+        # AC5：连通性测试成功后配置才可用于新 AI 任务（预览不外发，不受此门禁）
+        require_connectivity_for_new_tasks(config)
 
     resume: ResumeVersionRow | None = None
     resume_snapshot: dict[str, Any] | None = None
@@ -5517,10 +5588,11 @@ async def run_job_document_task(task_id: str) -> None:
                 task.record_json = None
             else:
                 resume = await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
-                if task.resume_id is not None and (resume is None or resume.raw_revision != task.raw_revision):
-                    # 与 V1 同语义：输入版本无法关联时不生成成功记录
+                if task.resume_id is not None and resume is None:
+                    # AC6：来源版本已删除（无法关联）→ 不生成成功记录；
+                    # US225/AC8：来源仅被编辑时仍按旧快照完成，记录读取时标记基于旧内容
                     set_task_status(task, "failed")
-                    task.error_category = "简历版本已变化，无法关联求职文档结果"
+                    task.error_category = "简历版本已删除，无法关联求职文档结果"
                     task.output_text = None
                     task.record_json = None
                 else:
@@ -5736,6 +5808,7 @@ async def retry_job_document_task(task_id: str) -> dict[str, Any]:
             not_found_detail="找不到可重试的求职文档任务。",
             not_retryable_detail="只有失败的求职文档任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试求职文档生成。",
+            require_connectivity=True,
         )
         # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
         new_task = await session.get(GenerationTaskRow, result["task_id"])
@@ -9891,6 +9964,9 @@ async def interview_request_context(
         raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起面试准备。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    if require_outbound_confirmation:
+        # AC5：连通性测试成功后配置才可用于新 AI 任务（预览不外发，不受此门禁）
+        require_connectivity_for_new_tasks(config)
 
     # 已核实档案条目：仅显式选择的条目进入输入；缺失 404、未核实 422（AC1 闸门）
     career_entries: list[dict[str, Any]] = []
@@ -10620,6 +10696,7 @@ async def retry_interview_task(task_id: str) -> dict[str, Any]:
             not_found_detail="找不到可重试的面试准备任务。",
             not_retryable_detail="只有失败的面试准备任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试面试准备。",
+            require_connectivity=True,
         )
         # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
         new_task = await session.get(GenerationTaskRow, result["task_id"])
@@ -10959,6 +11036,8 @@ async def regenerate_interview_question(record_id: str, question_id: int) -> dic
         if slot.deleted:
             raise HTTPException(status_code=409, detail="题目已删除，请先恢复后再重新生成。")
         config = await _selected_model_config(session, operation="重新生成题目")
+        # AC5：单题重生成也是新 AI 任务，要求连通性测试成功
+        require_connectivity_for_new_tasks(config)
         params = json.loads(record.generation_params or "{}")
         params["mode"] = "single_question"
         params["record_id"] = record.id
