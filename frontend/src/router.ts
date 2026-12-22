@@ -11,6 +11,7 @@ import InstanceSettingsView from './views/InstanceSettingsView.vue'
 import CareerProfileView from './views/CareerProfileView.vue'
 import IdentityView from './views/IdentityView.vue'
 import TemplatesView from './views/TemplatesView.vue'
+import JobDocumentsView from './views/JobDocumentsView.vue'
 
 export default createRouter({
   history: createWebHistory(),
@@ -21,6 +22,7 @@ export default createRouter({
     { path: '/diagnosis', name: 'diagnosis', component: DiagnosisView },
     { path: '/matching', name: 'matching', component: MatchingView },
     { path: '/targeted-optimization', name: 'targeted-optimization', component: TargetedOptimizationView },
+    { path: '/job-documents', name: 'job-documents', component: JobDocumentsView },
     { path: '/ats', name: 'ats-check', component: AtsCheckView },
     { path: '/risk', name: 'risk-check', component: RiskCheckView },
     { path: '/settings/models', name: 'model-configs', component: ModelConfigsView },

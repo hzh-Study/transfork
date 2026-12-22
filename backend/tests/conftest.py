@@ -70,6 +70,8 @@ TABLES = (
     "career_entry_sources",
     "career_entry_references",
     "identity_fields",
+    "job_documents",
+    "job_document_history",
 )
 
 

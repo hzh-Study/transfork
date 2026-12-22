@@ -11,6 +11,7 @@
 - matching_ok          ：流式返回完整岗位匹配 JSON + [DONE]（三维均评分）
 - matching_insufficient：流式返回岗位匹配 JSON，技能维 score=null（信息不足，不算综合分）
 - targeted_optimization_ok：流式返回岗位定向优化 JSON（resume_text + 缺失关键词/技能）+ [DONE]
+- job_document_ok：流式返回求职文档 JSON（document + unverified 需核实引用）+ [DONE]
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -141,6 +142,16 @@ TARGETED_OK: dict[str, Any] = {
     "missing_skills": ["React"],
 }
 
+# 求职文档（工单 09）：document 正文 + 无法对应输入资料的需核实事实引用
+JOB_DOCUMENT_OK: dict[str, Any] = {
+    "document": (
+        "尊敬的招聘经理：\n\n"
+        "我目前在星河科技担任工程师，负责服务开发，与贵司高级前端工程师的岗位要求方向一致，"
+        "希望申请该职位。\n\n此致\n敬礼"
+    ),
+    "unverified": [{"quote": "与贵司高级前端工程师的岗位要求方向一致", "reason": "输入资料未包含与该岗位的匹配结论"}],
+}
+
 
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:  # 静默访问日志
@@ -229,6 +240,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if mode == "targeted_optimization_ok":
             full = json.dumps(TARGETED_OK, ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "job_document_ok":
+            full = json.dumps(JOB_DOCUMENT_OK, ensure_ascii=False)
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])
