@@ -64,6 +64,7 @@ TABLES = (
     "job_targets",
     "resume_edit_history",
     "resume_source_files",
+    "identity_fields",
 )
 
 

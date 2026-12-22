@@ -38,6 +38,12 @@ from app.export_documents import (
     optimization_report_blocks,
 )
 from app.file_import import MAX_IMPORT_BYTES, ImportFileError, extract_resume_text
+from app.identity import (
+    IDENTITY_FIELD_KINDS,
+    IdentityField,
+    kind_label,
+    release_identity_fields,
+)
 from app.template_rules import (
     TemplateRuleError,
     build_export_definition,
@@ -546,6 +552,30 @@ class AtsRecordRow(Base):
     # 本记录最近一次整改写入后的结构版本（同工单 04 applied_structure_revision）
     applied_structure_revision: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class IdentityFieldRow(Base):
+    """身份资料字段（工单 04）：姓名、电话、邮箱、住址等直接身份信息。
+
+    只由可信使用者手动创建/编辑/删除，不从简历、职业档案或导入文件自动
+    提取；不提供历史版本——每份简历/面试记录/求职文档在生成时保存所选
+    字段快照（app.identity.build_identity_snapshot）。value 是直接身份
+    信息，经 EncryptedText 应用级加密落库（ADR-0003）。
+    """
+
+    __tablename__ = "identity_fields"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    # kind=other 时的自定义名称；其余类别展示名由 KIND_LABELS 推导
+    label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    value: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
         String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
     )
 
@@ -4716,11 +4746,145 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(version)
         for source_file in (await session.execute(select(ResumeSourceFileRow))).scalars().all():
             await session.delete(source_file)
+        for identity_field in (await session.execute(select(IdentityFieldRow))).scalars().all():
+            await session.delete(identity_field)
         legacy = await current_row(session)
         if legacy is not None:
             await session.delete(legacy)
         await session.commit()
         return {"deleted": True, "cancelled_running_tasks": len(running_tasks)}
+
+
+class IdentityFieldCreateInput(BaseModel):
+    kind: str
+    value: str = Field(max_length=500)
+    label: str | None = Field(default=None, max_length=64)
+
+
+class IdentityFieldUpdateInput(BaseModel):
+    value: str | None = Field(default=None, max_length=500)
+    label: str | None = Field(default=None, max_length=64)
+
+
+class IdentityPreviewInput(BaseModel):
+    allowed_ids: list[int] = Field(default_factory=list)
+
+
+def serialize_identity_field(row: IdentityFieldRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "label": kind_label(row.kind, row.label),
+        "value": row.value,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def validate_identity_kind(kind: str) -> None:
+    if kind not in IDENTITY_FIELD_KINDS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"身份资料类别无效：仅支持 {'、'.join(IDENTITY_FIELD_KINDS)}。",
+        )
+
+
+def validate_identity_value(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="身份资料内容不能为空。")
+    return cleaned
+
+
+@app.get("/api/identity-fields")
+async def list_identity_fields() -> dict[str, Any]:
+    """身份资料列表（按 id 升序）：只读展示，不含任何自动提取入口。"""
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(IdentityFieldRow).order_by(IdentityFieldRow.id))).scalars().all()
+        return {"fields": [serialize_identity_field(row) for row in rows]}
+
+
+@app.post("/api/identity-fields")
+async def create_identity_field(payload: IdentityFieldCreateInput) -> dict[str, Any]:
+    """手动创建一条身份资料字段（工单 04 AC1）；仅此端点写入本表。"""
+    validate_identity_kind(payload.kind)
+    value = validate_identity_value(payload.value)
+    label: str | None = None
+    if payload.kind == "other":
+        label = (payload.label or "").strip()
+        if not label:
+            raise HTTPException(status_code=422, detail="「其他」类别必须填写名称。")
+    async with SessionFactory() as session:
+        row = IdentityFieldRow(kind=payload.kind, label=label, value=value)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return {"field": serialize_identity_field(row)}
+
+
+@app.put("/api/identity-fields/{field_id}")
+async def update_identity_field(field_id: int, payload: IdentityFieldUpdateInput) -> dict[str, Any]:
+    """编辑身份资料字段：部分更新，未提交字段不动；不产生历史版本。"""
+    async with SessionFactory() as session:
+        row = await session.get(IdentityFieldRow, field_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="身份资料不存在。")
+        if "value" in payload.model_fields_set:
+            row.value = validate_identity_value(payload.value or "")
+        if "label" in payload.model_fields_set:
+            if row.kind != "other":
+                raise HTTPException(status_code=422, detail="仅「其他」类别可修改名称。")
+            label = (payload.label or "").strip()
+            if not label:
+                raise HTTPException(status_code=422, detail="「其他」类别必须填写名称。")
+            row.label = label
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await session.commit()
+        await session.refresh(row)
+        return {"field": serialize_identity_field(row)}
+
+
+@app.delete("/api/identity-fields/{field_id}")
+async def delete_identity_field(field_id: int) -> dict[str, Any]:
+    """删除一条身份资料字段；历史归属各记录自己的快照，不做级联改写。"""
+    async with SessionFactory() as session:
+        row = await session.get(IdentityFieldRow, field_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="身份资料不存在。")
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True}
+
+
+@app.post("/api/identity-fields/preview")
+async def preview_identity_release(payload: IdentityPreviewInput) -> dict[str, Any]:
+    """按次放行预览：默认过滤直接身份信息，返回实际外发/被过滤的字段（工单 04 AC5）。
+
+    样例文本由全部字段按「类别：值」拼接；真实生成流（06/08/09/11）复用
+    app.identity.release_identity_fields 原语，本端点让可信使用者在自己的
+    身份资料页面即可看到默认过滤与逐字段放行的效果。
+    """
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(IdentityFieldRow).order_by(IdentityFieldRow.id))).scalars().all()
+    fields = [IdentityField(id=row.id, kind=row.kind, value=row.value, label=row.label) for row in rows]
+    sample = "；".join(f"{field.display_label}：{field.value}" for field in fields if field.value)
+    result = release_identity_fields(sample, fields, allowed_ids=payload.allowed_ids)
+    items = [
+        {
+            "id": field.id,
+            "kind": field.kind,
+            "label": field.display_label,
+            "released": field.id in result.released,
+            "filtered": field.id in result.filtered,
+        }
+        for field in fields
+    ]
+    return {
+        "text": result.text,
+        "released": list(result.released),
+        "filtered": list(result.filtered),
+        "fields": items,
+    }
 
 
 @app.get("/api/health")
