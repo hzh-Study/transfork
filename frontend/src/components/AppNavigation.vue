@@ -388,7 +388,15 @@ function targetJdPreview(target: JobTarget) {
       <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
       <RouterLink to="/risk" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-risk-check">风险检测</RouterLink>
       <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
+      <RouterLink
+        to="/identity"
+        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
+        data-testid="nav-identity"
+      >
+        身份资料
+      </RouterLink>
       <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
+      <RouterLink to="/settings/templates" data-testid="templates-nav" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模板</RouterLink>
       <RouterLink to="/settings/instance" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">实例设置</RouterLink>
       <div class="ml-auto flex items-center gap-2">
         <el-badge :value="versionsStore.runningTasks.length" :hidden="versionsStore.runningTasks.length === 0" :max="99">
