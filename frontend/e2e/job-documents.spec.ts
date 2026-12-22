@@ -131,7 +131,7 @@ controlledModelTest(
     await expect(page.getByRole('heading', { name: '求职文档', level: 1 })).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
     // —— 选类型 + 标题 + 上下文 ——
-    await page.getByTestId('job-doc-type-cover-letter').check()
+    await page.getByTestId('job-doc-type-cover_letter').check()
     await page.getByTestId('job-doc-title-input').fill('正式投递版')
     await page.getByTestId('job-doc-context-input').fill('请使用正式语气。')
     await expect(page.getByTestId('job-doc-preview-button')).toBeEnabled({ timeout: NETWORK_ASSERT_TIMEOUT })
@@ -249,7 +249,7 @@ controlledModelTest(
     await page.getByTestId('nav-job-documents').click()
     await expect(page.getByRole('heading', { name: '求职文档', level: 1 })).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
-    await page.getByTestId('job-doc-type-cover-letter').check()
+    await page.getByTestId('job-doc-type-cover_letter').check()
     await page.getByTestId('job-doc-title-input').fill('失败重试旅程')
     await page.getByTestId('job-doc-context-input').fill('固定上下文密语。')
     await expect(page.getByTestId('job-doc-preview-button')).toBeEnabled({ timeout: NETWORK_ASSERT_TIMEOUT })
