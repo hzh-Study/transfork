@@ -585,6 +585,110 @@ class RiskRecordRow(Base):
     )
 
 
+# ---------------------------------------------------------------------------
+# 职业档案（V2 工单 03）
+# ---------------------------------------------------------------------------
+
+CAREER_ENTRY_TYPES = ("work_experience", "project_experience", "skill", "certificate", "award", "education")
+CAREER_ENTRY_STATUSES = ("draft", "pending", "verified")
+# 内容字段清单：合并/快照/批量操作共用（不含 id、类型、状态与时间戳）
+CAREER_CONTENT_FIELDS = ("title", "body", "time_start", "time_end", "org", "tags", "source_note", "evidence")
+
+
+class CareerEntryRow(Base):
+    """职业档案条目：独立于简历版本长期维护的职业事实（六种主类型固定）。
+
+    状态为草稿/待确认/已核实；只有已核实条目可供后续生成类任务选择。
+    编辑已核实条目使其回到待确认。内容列全部字段级加密（ADR-0003），
+    筛选与搜索在解密后于应用层完成。
+    """
+
+    __tablename__ = "career_entries"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    entry_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="draft", index=True)
+    # 并发编辑版本校验（spec「并发编辑使用版本校验」）：每次实际写入 +1
+    revision: Mapped[int] = mapped_column(nullable=False, default=1)
+    title: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    body: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    time_start: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    time_end: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    org: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # JSON 字符串数组（如 ["后端","架构"]）
+    tags: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    source_note: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 指标口径、成果依据、链接或材料位置（文字证据；V2 不存附件）
+    evidence: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class CareerEntryHistoryRow(Base):
+    """条目修改历史：每次实际写入保存一份完整状态快照，可查看与恢复。"""
+
+    __tablename__ = "career_entry_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    entry_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    summary: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    # 条目完整状态快照（内容字段 + 状态），恢复即整体回放
+    state_json: Mapped[str] = mapped_column(EncryptedText, nullable=False)
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class CareerEntrySourceRow(Base):
+    """条目来源关系：条目取自哪份简历（及用户补充说明）。
+
+    来源简历删除后条目保留，本行标记 source_status='deleted'（快照名称保留）。
+    """
+
+    __tablename__ = "career_entry_sources"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    entry_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    resume_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    # 来源简历版本名称快照（简历删除后仍可展示出处）
+    source_name: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    note: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    source_status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
+class CareerEntryReferenceRow(Base):
+    """引用关系：简历版本/生成记录引用了哪条档案条目（下游使用方向）。
+
+    条目编辑后引用行标记 source_modified；条目删除后引用行保留并标记
+    source_deleted（成品快照不丢，只标记来历状态）。反向清理：引用方
+    （简历版本）被删除时本行随之删除。
+    """
+
+    __tablename__ = "career_entry_references"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    entry_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    # resume | generation_record；id 统一存字符串（记录侧 id 为字符串）
+    ref_kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    ref_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # 被引用方名称快照（条目删除后仍能展示“被哪份简历引用过”）
+    ref_label: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    ref_status: Mapped[str] = mapped_column(String(30), nullable=False, default="active")
+    created_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    updated_at: Mapped[str] = mapped_column(
+        String(40), nullable=False, default=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+
 class IdentityFieldRow(Base):
     """身份资料字段（工单 04）：姓名、电话、邮箱、住址等直接身份信息。
 
@@ -4641,6 +4745,17 @@ async def delete_version_with_cascade(session: AsyncSession, version_id: int) ->
         ResumeSourceFileRow,
     ):
         await session.execute(delete(model).where(model.resume_id == version_id))
+    # 职业档案：来源简历删除后条目保留、来源标记已删除（名称快照留存）；
+    # 该简历对档案条目的引用行随简历一并删除（成品快照随简历消失）
+    await session.execute(
+        update(CareerEntrySourceRow).where(CareerEntrySourceRow.resume_id == version_id).values(source_status="deleted")
+    )
+    await session.execute(
+        delete(CareerEntryReferenceRow).where(
+            CareerEntryReferenceRow.ref_kind == "resume",
+            CareerEntryReferenceRow.ref_id == str(version_id),
+        )
+    )
     was_selected = target.is_selected
     await session.delete(target)
     selected_id: int | None = None
@@ -4775,6 +4890,14 @@ async def clear_all_local_data() -> dict[str, Any]:
             await session.delete(task)
         for entry in (await session.execute(select(ResumeHistoryRow))).scalars().all():
             await session.delete(entry)
+        for table in (
+            CareerEntryReferenceRow,
+            CareerEntrySourceRow,
+            CareerEntryHistoryRow,
+            CareerEntryRow,
+        ):
+            for row in (await session.execute(select(table))).scalars().all():
+                await session.delete(row)
         for version in (await session.execute(select(ResumeVersionRow))).scalars().all():
             await session.delete(version)
         for source_file in (await session.execute(select(ResumeSourceFileRow))).scalars().all():
@@ -5597,6 +5720,774 @@ async def restore_resume_history_entry(entry_id: int, payload: HistoryRestoreInp
             )
         ).scalar_one()
         return {"resume": serialize(row), "entry": serialize_history_entry(new_entry)}
+
+
+# ---------------------------------------------------------------------------
+# 职业档案路由（V2 工单 03）
+# ---------------------------------------------------------------------------
+
+
+class CareerEntryInput(BaseModel):
+    """创建/更新档案条目的公共输入：六种主类型 + 按类型可选的内容字段。"""
+
+    entry_type: str = Field(max_length=40)
+    title: str | None = Field(default=None, max_length=300)
+    body: str | None = Field(default=None, max_length=30_000)
+    time_start: str | None = Field(default=None, max_length=40)
+    time_end: str | None = Field(default=None, max_length=40)
+    org: str | None = Field(default=None, max_length=300)
+    tags: list[str] | None = Field(default=None, max_length=50)
+    source_note: str | None = Field(default=None, max_length=2_000)
+    evidence: str | None = Field(default=None, max_length=5_000)
+    status: str | None = Field(default=None, max_length=20)
+    # 乐观锁：携带期望版本时不匹配即 409（spec「并发编辑使用版本校验」）
+    expected_revision: int | None = None
+
+
+class CareerEntryStatusInput(BaseModel):
+    status: str = Field(max_length=20)
+
+
+class CareerEntrySourceInput(BaseModel):
+    resume_id: int
+    note: str | None = Field(default=None, max_length=2_000)
+
+
+class CareerEntryMergeInput(BaseModel):
+    """用户驱动合并：内容逐字段选择保留方，来源关系选择保留方，绝不自动合并。"""
+
+    other_id: int
+    # 内容字段 → "target" | "other"；省略字段默认取 target
+    content: dict[str, str] | None = None
+    # 来源关系保留方：target | other | both（默认 both）
+    sources: str | None = Field(default=None, max_length=10)
+
+
+class CareerBatchInput(BaseModel):
+    action: str = Field(max_length=20)  # status | add_tags | remove_tags | delete
+    ids: list[int] = Field(min_length=1, max_length=100)
+    status: str | None = Field(default=None, max_length=20)
+    tags: list[str] | None = Field(default=None, max_length=50)
+    # 删除类操作两段式：先不带 confirm 拿逐项影响预览，再 confirm 执行
+    confirm: bool = False
+
+
+def serialize_career_entry(row: CareerEntryRow, sources: list[CareerEntrySourceRow] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": row.id,
+        "entry_type": row.entry_type,
+        "status": row.status,
+        # 下游生成/面试/文档任务的选择闸门：只有已核实条目可选
+        "selectable": row.status == "verified",
+        "revision": row.revision,
+        "title": row.title,
+        "body": row.body,
+        "time_start": row.time_start,
+        "time_end": row.time_end,
+        "org": row.org,
+        "tags": json.loads(row.tags) if row.tags else [],
+        "source_note": row.source_note,
+        "evidence": row.evidence,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+    if sources is not None:
+        payload["sources"] = [
+            {
+                "id": src.id,
+                "resume_id": src.resume_id,
+                "source_name": src.source_name,
+                "note": src.note,
+                "source_status": src.source_status,
+                "created_at": src.created_at,
+            }
+            for src in sources
+        ]
+    return payload
+
+
+def career_state_snapshot(row: CareerEntryRow) -> dict[str, Any]:
+    """条目完整状态快照（内容字段 + 状态），历史恢复整体回放。"""
+    return {
+        "entry_type": row.entry_type,
+        "status": row.status,
+        "title": row.title,
+        "body": row.body,
+        "time_start": row.time_start,
+        "time_end": row.time_end,
+        "org": row.org,
+        "tags": json.loads(row.tags) if row.tags else [],
+        "source_note": row.source_note,
+        "evidence": row.evidence,
+    }
+
+
+async def record_career_history(session: AsyncSession, row: CareerEntryRow, summary: str) -> CareerEntryHistoryRow:
+    """每次实际写入生成一条条目修改历史（创建、编辑、状态变更、恢复、合并）。"""
+    entry = CareerEntryHistoryRow(
+        entry_id=row.id,
+        summary=summary,
+        state_json=json.dumps(career_state_snapshot(row), ensure_ascii=False),
+    )
+    session.add(entry)
+    return entry
+
+
+def apply_career_state(row: CareerEntryRow, state: dict[str, Any]) -> None:
+    row.entry_type = state.get("entry_type", row.entry_type)
+    row.status = state.get("status", row.status)
+    row.title = state.get("title")
+    row.body = state.get("body")
+    row.time_start = state.get("time_start")
+    row.time_end = state.get("time_end")
+    row.org = state.get("org")
+    row.tags = json.dumps(state.get("tags") or [], ensure_ascii=False)
+    row.source_note = state.get("source_note")
+    row.evidence = state.get("evidence")
+
+
+async def mark_references_source_modified(session: AsyncSession, entry_id: int) -> int:
+    """编辑已引用条目：全部 active 引用标记来源已修改（不自动同步内容）。"""
+    now = datetime.now(timezone.utc).isoformat()
+    result = await session.execute(
+        update(CareerEntryReferenceRow)
+        .where(
+            CareerEntryReferenceRow.entry_id == entry_id,
+            CareerEntryReferenceRow.ref_status == "active",
+        )
+        .values(ref_status="source_modified", updated_at=now)
+    )
+    return result.rowcount or 0
+
+
+async def career_entry_row(session: AsyncSession, entry_id: int) -> CareerEntryRow:
+    row = await session.get(CareerEntryRow, entry_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="档案条目不存在。")
+    return row
+
+
+async def career_sources_of(session: AsyncSession, entry_id: int) -> list[CareerEntrySourceRow]:
+    return list(
+        (
+            await session.execute(
+                select(CareerEntrySourceRow)
+                .where(CareerEntrySourceRow.entry_id == entry_id)
+                .order_by(CareerEntrySourceRow.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def register_career_entry_reference(
+    session: AsyncSession,
+    entry_id: int,
+    ref_kind: str,
+    ref_id: int | str,
+    ref_label: str | None = None,
+) -> CareerEntryReferenceRow:
+    """登记「简历版本/生成记录 → 档案条目」引用（供档案生成等后续工单调用）。"""
+    row = CareerEntryReferenceRow(
+        entry_id=entry_id,
+        ref_kind=ref_kind,
+        ref_id=str(ref_id),
+        ref_label=ref_label,
+        ref_status="active",
+    )
+    session.add(row)
+    return row
+
+
+def _career_tags_param(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _career_entry_matches(
+    row: CareerEntryRow,
+    tags: list[str] | None,
+    entry_type: str | None,
+    status: str | None,
+    org: str | None,
+    time_from: str | None,
+    time_to: str | None,
+    q: str | None,
+    selectable_only: bool,
+) -> bool:
+    """筛选在解密后于应用层完成（内容列密文不参与 SQL 过滤）。
+
+    - tags：全部命中（AND）；
+    - time_from/time_to：条目时间区间与筛选区间重叠；无起止时间的条目不算命中；
+    - q：标题/正文/组织/标签/来源说明/文字证据的本地全文包含匹配（忽略大小写）。
+    """
+    if entry_type and row.entry_type != entry_type:
+        return False
+    if status and row.status != status:
+        return False
+    if selectable_only and row.status != "verified":
+        return False
+    entry_tags = json.loads(row.tags) if row.tags else []
+    if tags and not all(tag in entry_tags for tag in tags):
+        return False
+    if org and org.lower() not in (row.org or "").lower():
+        return False
+    if time_from or time_to:
+        if not row.time_start:
+            return False
+        end = row.time_end or "9999-99"
+        if time_to and row.time_start > time_to:
+            return False
+        if time_from and end < time_from:
+            return False
+    if q:
+        needle = q.lower()
+        haystack = " ".join(
+            filter(
+                None,
+                [row.title, row.body, row.org, " ".join(entry_tags), row.source_note, row.evidence],
+            )
+        ).lower()
+        if needle not in haystack:
+            return False
+    return True
+
+
+@app.post("/api/career-profile/entries")
+async def create_career_entry(payload: CareerEntryInput) -> dict[str, Any]:
+    """新建档案条目：默认草稿状态；疑似重复只在响应中提示，绝不自动合并。"""
+    if payload.entry_type not in CAREER_ENTRY_TYPES:
+        raise HTTPException(status_code=400, detail="未知的档案条目类型。")
+    status = payload.status or "draft"
+    if status not in CAREER_ENTRY_STATUSES:
+        raise HTTPException(status_code=400, detail="未知的档案条目状态。")
+    async with SessionFactory() as session:
+        row = CareerEntryRow(
+            entry_type=payload.entry_type,
+            status=status,
+            title=payload.title,
+            body=payload.body,
+            time_start=payload.time_start,
+            time_end=payload.time_end,
+            org=payload.org,
+            tags=json.dumps(payload.tags or [], ensure_ascii=False),
+            source_note=payload.source_note,
+            evidence=payload.evidence,
+        )
+        session.add(row)
+        await session.flush()
+        await record_career_history(session, row, "创建条目")
+        await session.commit()
+        await session.refresh(row)
+        # 疑似重复提示：同类型且（标题相同或组织相同）的既有条目，仅提示
+        candidates = (
+            (
+                await session.execute(
+                    select(CareerEntryRow).where(
+                        CareerEntryRow.entry_type == payload.entry_type,
+                        CareerEntryRow.id != row.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        hints = []
+        for other in candidates:
+            same_title = payload.title and other.title and payload.title.strip().lower() == other.title.strip().lower()
+            same_org = payload.org and other.org and payload.org.strip().lower() == other.org.strip().lower()
+            if same_title or same_org:
+                hints.append({"id": other.id, "title": other.title, "org": other.org, "status": other.status})
+        return {"entry": serialize_career_entry(row), "duplicate_hints": hints}
+
+
+@app.get("/api/career-profile/entries")
+async def list_career_entries(
+    entry_type: str | None = None,
+    status: str | None = None,
+    tags: str | None = None,
+    org: str | None = None,
+    time_from: str | None = None,
+    time_to: str | None = None,
+    q: str | None = None,
+    selectable_only: bool = False,
+) -> dict[str, Any]:
+    """条目列表：类型/标签/时间/组织/状态筛选 + 本地全文搜索，新条目在前。"""
+    wanted_tags = _career_tags_param(tags)
+    async with SessionFactory() as session:
+        rows = (await session.execute(select(CareerEntryRow).order_by(CareerEntryRow.id.desc()))).scalars().all()
+        matched = [
+            row
+            for row in rows
+            if _career_entry_matches(row, wanted_tags, entry_type, status, org, time_from, time_to, q, selectable_only)
+        ]
+        return {"entries": [serialize_career_entry(row) for row in matched]}
+
+
+@app.get("/api/career-profile/entries/{entry_id}")
+async def get_career_entry(entry_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        sources = await career_sources_of(session, row.id)
+        return {"entry": serialize_career_entry(row, sources)}
+
+
+@app.put("/api/career-profile/entries/{entry_id}")
+async def update_career_entry(entry_id: int, payload: CareerEntryInput) -> dict[str, Any]:
+    """编辑条目：已核实条目内容变更后回到待确认；引用方标记来源已修改。
+
+    内容未实际变化时不改写、不生成历史；expected_revision 不匹配返回 409。
+    """
+    if payload.entry_type not in CAREER_ENTRY_TYPES:
+        raise HTTPException(status_code=400, detail="未知的档案条目类型。")
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        if payload.expected_revision is not None and payload.expected_revision != row.revision:
+            raise HTTPException(status_code=409, detail="条目已在其他位置修改，请刷新后重试。")
+        changes: list[str] = []
+        proposed = {
+            "title": payload.title,
+            "body": payload.body,
+            "time_start": payload.time_start,
+            "time_end": payload.time_end,
+            "org": payload.org,
+            "source_note": payload.source_note,
+            "evidence": payload.evidence,
+        }
+        for field, value in proposed.items():
+            if value is not None and value != getattr(row, field):
+                setattr(row, field, value)
+                changes.append(field)
+        if payload.tags is not None:
+            new_tags = json.dumps(payload.tags, ensure_ascii=False)
+            if new_tags != (row.tags or json.dumps([], ensure_ascii=False)):
+                row.tags = new_tags
+                changes.append("tags")
+        if payload.entry_type != row.entry_type:
+            row.entry_type = payload.entry_type
+            changes.append("entry_type")
+        status_before = row.status
+        if payload.status is not None:
+            if payload.status not in CAREER_ENTRY_STATUSES:
+                raise HTTPException(status_code=400, detail="未知的档案条目状态。")
+            if payload.status != row.status:
+                row.status = payload.status
+                changes.append("status")
+        content_changed = any(field != "status" for field in changes)
+        if content_changed and status_before == "verified" and row.status == "verified":
+            # 编辑已核实条目 → 回到待确认，新内容必须重新核实
+            row.status = "pending"
+            if "status" not in changes:
+                changes.append("status")
+        if not changes:
+            payload_out = serialize_career_entry(row)
+            await session.rollback()
+            return {"entry": payload_out, "changed": [], "marked_references": 0}
+        marked = 0
+        if content_changed:
+            marked = await mark_references_source_modified(session, row.id)
+        row.revision += 1
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        summary = "修改" + "、".join(_CAREER_FIELD_LABELS.get(field, field) for field in changes)
+        await record_career_history(session, row, summary)
+        await session.commit()
+        await session.refresh(row)
+        return {
+            "entry": serialize_career_entry(row),
+            "changed": changes,
+            "marked_references": marked,
+        }
+
+
+_CAREER_FIELD_LABELS = {
+    "title": "标题",
+    "body": "正文",
+    "time_start": "开始时间",
+    "time_end": "结束时间",
+    "org": "组织/学校",
+    "tags": "标签",
+    "source_note": "来源说明",
+    "evidence": "文字证据",
+    "entry_type": "类型",
+    "status": "状态",
+    "draft": "草稿",
+    "pending": "待确认",
+    "verified": "已核实",
+}
+
+
+@app.post("/api/career-profile/entries/{entry_id}/status")
+async def set_career_entry_status(entry_id: int, payload: CareerEntryStatusInput) -> dict[str, Any]:
+    """显式状态流转（草稿/待确认/已核实），状态变更写入修改历史。"""
+    if payload.status not in CAREER_ENTRY_STATUSES:
+        raise HTTPException(status_code=400, detail="未知的档案条目状态。")
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        if row.status == payload.status:
+            return {"entry": serialize_career_entry(row), "changed": False}
+        before, row.status = row.status, payload.status
+        row.revision += 1
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await record_career_history(
+            session, row, f"状态 {_CAREER_FIELD_LABELS[before]} → {_CAREER_FIELD_LABELS[row.status]}"
+        )
+        await session.commit()
+        await session.refresh(row)
+        return {"entry": serialize_career_entry(row), "changed": True}
+
+
+@app.get("/api/career-profile/entries/{entry_id}/history")
+async def list_career_entry_history(entry_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        await career_entry_row(session, entry_id)
+        entries = (
+            (
+                await session.execute(
+                    select(CareerEntryHistoryRow)
+                    .where(CareerEntryHistoryRow.entry_id == entry_id)
+                    .order_by(CareerEntryHistoryRow.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {
+            "history": [{"id": entry.id, "summary": entry.summary, "created_at": entry.created_at} for entry in entries]
+        }
+
+
+@app.get("/api/career-profile/entries/{entry_id}/history/{history_id}")
+async def get_career_entry_history(entry_id: int, history_id: int) -> dict[str, Any]:
+    async with SessionFactory() as session:
+        await career_entry_row(session, entry_id)
+        entry = await session.get(CareerEntryHistoryRow, history_id)
+        if entry is None or entry.entry_id != entry_id:
+            raise HTTPException(status_code=404, detail="条目修改历史不存在。")
+        return {
+            "entry": {
+                "id": entry.id,
+                "summary": entry.summary,
+                "created_at": entry.created_at,
+                "state": json.loads(entry.state_json),
+            }
+        }
+
+
+@app.post("/api/career-profile/entries/{entry_id}/history/{history_id}/restore")
+async def restore_career_entry_history(entry_id: int, history_id: int) -> dict[str, Any]:
+    """恢复条目到选定历史状态；恢复本身新增一条历史，可再次恢复。"""
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        entry = await session.get(CareerEntryHistoryRow, history_id)
+        if entry is None or entry.entry_id != entry_id:
+            raise HTTPException(status_code=404, detail="条目修改历史不存在。")
+        state = json.loads(entry.state_json)
+        content_changed = any(
+            state.get(field) != career_state_snapshot(row).get(field) for field in CAREER_CONTENT_FIELDS
+        )
+        apply_career_state(row, state)
+        marked = 0
+        if content_changed:
+            marked = await mark_references_source_modified(session, row.id)
+        row.revision += 1
+        row.updated_at = datetime.now(timezone.utc).isoformat()
+        await record_career_history(session, row, f"恢复历史状态（{entry.created_at}，历史条目 #{entry.id}）")
+        await session.commit()
+        await session.refresh(row)
+        return {"entry": serialize_career_entry(row), "marked_references": marked}
+
+
+@app.post("/api/career-profile/entries/{entry_id}/sources")
+async def add_career_entry_source(entry_id: int, payload: CareerEntrySourceInput) -> dict[str, Any]:
+    """为条目登记来源简历关系（名称快照随关系保存）。"""
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        resume = await session.get(ResumeVersionRow, payload.resume_id)
+        if resume is None:
+            raise HTTPException(status_code=404, detail="来源简历版本不存在。")
+        source = CareerEntrySourceRow(
+            entry_id=row.id,
+            resume_id=resume.id,
+            source_name=resume.name,
+            note=payload.note,
+            source_status="active",
+        )
+        session.add(source)
+        await session.commit()
+        await session.refresh(source)
+        sources = await career_sources_of(session, row.id)
+        return {"entry": serialize_career_entry(row, sources)}
+
+
+@app.get("/api/career-profile/entries/{entry_id}/delete-impact")
+async def career_entry_delete_impact(entry_id: int) -> dict[str, Any]:
+    """删除前影响预览：被哪些简历版本和生成记录引用（含来源关系与历史计数）。"""
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        references = (
+            (
+                await session.execute(
+                    select(CareerEntryReferenceRow)
+                    .where(CareerEntryReferenceRow.entry_id == row.id)
+                    .order_by(CareerEntryReferenceRow.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        sources = await career_sources_of(session, row.id)
+        history_count = (
+            (await session.execute(select(CareerEntryHistoryRow.id).where(CareerEntryHistoryRow.entry_id == row.id)))
+            .scalars()
+            .all()
+        )
+        return {
+            "entry": serialize_career_entry(row),
+            "references": [
+                {
+                    "id": ref.id,
+                    "ref_kind": ref.ref_kind,
+                    "ref_id": ref.ref_id,
+                    "ref_label": ref.ref_label,
+                    "ref_status": ref.ref_status,
+                }
+                for ref in references
+            ],
+            "sources": [
+                {
+                    "id": src.id,
+                    "resume_id": src.resume_id,
+                    "source_name": src.source_name,
+                    "source_status": src.source_status,
+                }
+                for src in sources
+            ],
+            "history_count": len(history_count),
+        }
+
+
+@app.delete("/api/career-profile/entries/{entry_id}")
+async def delete_career_entry(entry_id: int) -> dict[str, Any]:
+    """删除条目及其历史与来源关系；引用成品快照保留并标记来源已删除。"""
+    async with SessionFactory() as session:
+        row = await career_entry_row(session, entry_id)
+        references = (
+            (await session.execute(select(CareerEntryReferenceRow).where(CareerEntryReferenceRow.entry_id == row.id)))
+            .scalars()
+            .all()
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        for ref in references:
+            ref.ref_status = "source_deleted"
+            ref.updated_at = now
+        for history in (
+            (await session.execute(select(CareerEntryHistoryRow).where(CareerEntryHistoryRow.entry_id == row.id)))
+            .scalars()
+            .all()
+        ):
+            await session.delete(history)
+        for source in await career_sources_of(session, row.id):
+            await session.delete(source)
+        await session.delete(row)
+        await session.commit()
+        return {"deleted": True, "marked_references": len(references)}
+
+
+@app.post("/api/career-profile/entries/{entry_id}/merge")
+async def merge_career_entry(entry_id: int, payload: CareerEntryMergeInput) -> dict[str, Any]:
+    """用户驱动合并：内容逐字段、来源整体由用户选择，系统绝不自动裁定。"""
+    if payload.sources is not None and payload.sources not in ("target", "other", "both"):
+        raise HTTPException(status_code=400, detail="来源保留方必须是 target、other 或 both。")
+    async with SessionFactory() as session:
+        target = await career_entry_row(session, entry_id)
+        other = await career_entry_row(session, payload.other_id)
+        if target.id == other.id:
+            raise HTTPException(status_code=400, detail="不能与自身合并。")
+        if target.entry_type != other.entry_type:
+            raise HTTPException(status_code=400, detail="只能合并相同主类型的档案条目。")
+        target_state = career_state_snapshot(target)
+        other_state = career_state_snapshot(other)
+        choices = payload.content or {}
+        for field in CAREER_CONTENT_FIELDS:
+            choice = choices.get(field, "target")
+            if choice not in ("target", "other"):
+                raise HTTPException(status_code=400, detail=f"字段 {field} 的保留方必须是 target 或 other。")
+            if choice == "other":
+                target_state[field] = other_state[field]
+        content_changed = any(
+            target_state[field] != career_state_snapshot(target).get(field) for field in CAREER_CONTENT_FIELDS
+        )
+        apply_career_state(target, target_state)
+        source_mode = payload.sources or "both"
+        other_sources = await career_sources_of(session, other.id)
+        if source_mode == "other":
+            for source in await career_sources_of(session, target.id):
+                await session.delete(source)
+            for source in other_sources:
+                source.entry_id = target.id
+        elif source_mode == "both":
+            existing = {(src.resume_id, src.note) for src in await career_sources_of(session, target.id)}
+            for source in other_sources:
+                if (source.resume_id, source.note) not in existing:
+                    source.entry_id = target.id
+        # other 的引用关系移交 target，并标记来源已修改（内容可能已变）
+        now = datetime.now(timezone.utc).isoformat()
+        for ref in (
+            (await session.execute(select(CareerEntryReferenceRow).where(CareerEntryReferenceRow.entry_id == other.id)))
+            .scalars()
+            .all()
+        ):
+            ref.entry_id = target.id
+            if ref.ref_status == "active":
+                ref.ref_status = "source_modified"
+            ref.updated_at = now
+        # other 及其历史、独有来源关系随合并删除
+        for history in (
+            (await session.execute(select(CareerEntryHistoryRow).where(CareerEntryHistoryRow.entry_id == other.id)))
+            .scalars()
+            .all()
+        ):
+            await session.delete(history)
+        if source_mode == "target":
+            for source in other_sources:
+                await session.delete(source)
+        await session.delete(other)
+        status_before = target.status
+        if content_changed and status_before == "verified":
+            target.status = "pending"
+        target.revision += 1
+        target.updated_at = now
+        await record_career_history(session, target, f"合并条目 #{other.id}")
+        await session.commit()
+        await session.refresh(target)
+        return {"entry": serialize_career_entry(target), "merged_id": other.id, "content_changed": content_changed}
+
+
+@app.post("/api/career-profile/entries/batch")
+async def batch_career_entries(payload: CareerBatchInput) -> dict[str, Any]:
+    """批量状态/标签/删除：逐项返回影响；删除需 confirm 两段式；不改写正文。"""
+    if payload.action not in ("status", "add_tags", "remove_tags", "delete"):
+        raise HTTPException(status_code=400, detail="未知的批量操作。")
+    if payload.action == "status" and (payload.status not in CAREER_ENTRY_STATUSES):
+        raise HTTPException(status_code=400, detail="未知的档案条目状态。")
+    if payload.action in ("add_tags", "remove_tags") and not payload.tags:
+        raise HTTPException(status_code=400, detail="批量标签操作必须提供标签。")
+    async with SessionFactory() as session:
+        items: list[dict[str, Any]] = []
+        rows: list[CareerEntryRow] = []
+        for entry_id in payload.ids:
+            row = await session.get(CareerEntryRow, entry_id)
+            if row is None:
+                items.append({"id": entry_id, "ok": False, "error": "档案条目不存在。"})
+            else:
+                rows.append(row)
+                items.append({"id": entry_id, "ok": True})
+        by_id = {item["id"]: item for item in items}
+
+        if payload.action == "delete" and not payload.confirm:
+            # 预览段：逐项展示引用影响，不删除任何数据
+            for row in rows:
+                ref_count = (
+                    (
+                        await session.execute(
+                            select(CareerEntryReferenceRow.id).where(
+                                CareerEntryReferenceRow.entry_id == row.id,
+                                CareerEntryReferenceRow.ref_status != "source_deleted",
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                history_count = (
+                    (
+                        await session.execute(
+                            select(CareerEntryHistoryRow.id).where(CareerEntryHistoryRow.entry_id == row.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                source_count = (
+                    (
+                        await session.execute(
+                            select(CareerEntrySourceRow.id).where(CareerEntrySourceRow.entry_id == row.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                by_id[row.id]["preview"] = {
+                    "title": row.title,
+                    "status": row.status,
+                    "active_references": len(ref_count),
+                    "history_count": len(history_count),
+                    "sources_count": len(source_count),
+                }
+            return {"action": payload.action, "executed": False, "items": items}
+
+        now = datetime.now(timezone.utc).isoformat()
+        for row in rows:
+            item = by_id[row.id]
+            if payload.action == "status":
+                before = row.status
+                item["before"] = before
+                if before != payload.status:
+                    row.status = payload.status
+                    row.revision += 1
+                    row.updated_at = now
+                    await record_career_history(
+                        session,
+                        row,
+                        f"批量修改状态 {_CAREER_FIELD_LABELS[before]} → {_CAREER_FIELD_LABELS[row.status]}",
+                    )
+                item["after"] = row.status
+            elif payload.action in ("add_tags", "remove_tags"):
+                current = json.loads(row.tags) if row.tags else []
+                item["before"] = current
+                wanted = payload.tags or []
+                if payload.action == "add_tags":
+                    merged = current + [tag for tag in wanted if tag not in current]
+                else:
+                    merged = [tag for tag in current if tag not in wanted]
+                if merged != current:
+                    row.tags = json.dumps(merged, ensure_ascii=False)
+                    row.revision += 1
+                    row.updated_at = now
+                    action_label = "批量添加标签" if payload.action == "add_tags" else "批量移除标签"
+                    await record_career_history(session, row, action_label)
+                item["after"] = merged
+            elif payload.action == "delete":
+                references = (
+                    (
+                        await session.execute(
+                            select(CareerEntryReferenceRow).where(CareerEntryReferenceRow.entry_id == row.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for ref in references:
+                    ref.ref_status = "source_deleted"
+                    ref.updated_at = now
+                for history in (
+                    (
+                        await session.execute(
+                            select(CareerEntryHistoryRow).where(CareerEntryHistoryRow.entry_id == row.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                ):
+                    await session.delete(history)
+                for source in await career_sources_of(session, row.id):
+                    await session.delete(source)
+                await session.delete(row)
+                item["marked_references"] = len(references)
+        await session.commit()
+        return {"action": payload.action, "executed": True, "items": items}
 
 
 class ResumeDocumentExportPayload(BaseModel):

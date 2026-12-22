@@ -8,6 +8,7 @@ import AtsCheckView from './views/AtsCheckView.vue'
 import RiskCheckView from './views/RiskCheckView.vue'
 import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
 import InstanceSettingsView from './views/InstanceSettingsView.vue'
+import CareerProfileView from './views/CareerProfileView.vue'
 import IdentityView from './views/IdentityView.vue'
 import TemplatesView from './views/TemplatesView.vue'
 
@@ -15,6 +16,7 @@ export default createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'resume-intake', component: ResumeIntakeView },
+    { path: '/career-profile', name: 'career-profile', component: CareerProfileView },
     { path: '/identity', name: 'identity-fields', component: IdentityView },
     { path: '/diagnosis', name: 'diagnosis', component: DiagnosisView },
     { path: '/matching', name: 'matching', component: MatchingView },
