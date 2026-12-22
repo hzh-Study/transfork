@@ -413,6 +413,7 @@ function targetJdPreview(target: JobTarget) {
       <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
       <RouterLink to="/settings/templates" data-testid="templates-nav" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模板</RouterLink>
       <RouterLink to="/settings/instance" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">实例设置</RouterLink>
+      <RouterLink to="/settings/backup" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">备份与恢复</RouterLink>
       <div class="ml-auto flex items-center gap-2">
         <el-badge :value="versionsStore.runningTasks.length" :hidden="versionsStore.runningTasks.length === 0" :max="99">
           <el-button size="small" aria-label="跨版本运行任务" data-testid="running-tasks-button" @click="openRunning">
