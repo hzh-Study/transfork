@@ -52,6 +52,7 @@ from httpx import ASGITransport, AsyncClient  # noqa: E402
 
 TABLES = (
     "instance_lock",
+    "custom_templates",
     "generation_tasks",
     "optimization_records",
     "diagnosis_records",
@@ -67,6 +68,7 @@ TABLES = (
     "career_entry_history",
     "career_entry_sources",
     "career_entry_references",
+    "identity_fields",
 )
 
 

@@ -8,17 +8,21 @@ import AtsCheckView from './views/AtsCheckView.vue'
 import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
 import InstanceSettingsView from './views/InstanceSettingsView.vue'
 import CareerProfileView from './views/CareerProfileView.vue'
+import IdentityView from './views/IdentityView.vue'
+import TemplatesView from './views/TemplatesView.vue'
 
 export default createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'resume-intake', component: ResumeIntakeView },
     { path: '/career-profile', name: 'career-profile', component: CareerProfileView },
+    { path: '/identity', name: 'identity-fields', component: IdentityView },
     { path: '/diagnosis', name: 'diagnosis', component: DiagnosisView },
     { path: '/matching', name: 'matching', component: MatchingView },
     { path: '/targeted-optimization', name: 'targeted-optimization', component: TargetedOptimizationView },
     { path: '/ats', name: 'ats-check', component: AtsCheckView },
     { path: '/settings/models', name: 'model-configs', component: ModelConfigsView },
+    { path: '/settings/templates', name: 'templates', component: TemplatesView },
     { path: '/settings/instance', name: 'instance-settings', component: InstanceSettingsView },
     { path: '/results', name: 'results', component: ResultsView },
   ],
