@@ -224,6 +224,14 @@ ENC_TEXT_TARGETS: tuple[tuple[str, str], ...] = (
     ("career_entry_sources", "source_name"),
     ("career_entry_sources", "note"),
     ("career_entry_references", "ref_label"),
+    ("interview_records", "input_snapshot"),
+    ("interview_records", "target_snapshot"),
+    ("interview_records", "generation_params"),
+    ("interview_records", "advice_original"),
+    ("interview_records", "advice_current"),
+    ("interview_question_versions", "content"),
+    ("interview_edit_history", "summary"),
+    ("interview_edit_history", "restore_state"),
 )
 ENC_BYTES_TARGETS: tuple[tuple[str, str], ...] = (("resume_source_files", "content"),)
 
