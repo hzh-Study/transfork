@@ -8,6 +8,7 @@ import AtsCheckView from './views/AtsCheckView.vue'
 import RiskCheckView from './views/RiskCheckView.vue'
 import TargetedOptimizationView from './views/TargetedOptimizationView.vue'
 import InstanceSettingsView from './views/InstanceSettingsView.vue'
+import BackupRestoreView from './views/BackupRestoreView.vue'
 import CareerProfileView from './views/CareerProfileView.vue'
 import IdentityView from './views/IdentityView.vue'
 import TemplatesView from './views/TemplatesView.vue'
@@ -30,6 +31,7 @@ export default createRouter({
     { path: '/settings/models', name: 'model-configs', component: ModelConfigsView },
     { path: '/settings/templates', name: 'templates', component: TemplatesView },
     { path: '/settings/instance', name: 'instance-settings', component: InstanceSettingsView },
+    { path: '/settings/backup', name: 'backup-restore', component: BackupRestoreView },
     { path: '/results', name: 'results', component: ResultsView },
   ],
 })
