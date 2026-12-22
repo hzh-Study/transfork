@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useResumeStore } from '../stores/resume'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
 import { useJobTargetsStore } from '../stores/jobTargets'
@@ -80,6 +81,26 @@ onMounted(async () => {
   if (versionsStore.selectedId !== null) await jobTargetsStore.load(versionsStore.selectedId)
   await refreshSourceFile()
 })
+
+// 风险检测跳转（工单 07）：?section=<类型>&entry=<序号> 时滚动到对应简历条目
+const route = useRoute()
+watch(
+  () => [route.query.section, route.query.entry, store.resume, store.loading] as const,
+  async () => {
+    const sectionType = typeof route.query.section === 'string' ? route.query.section : ''
+    if (!sectionType || store.loading || !store.resume) return
+    await nextTick()
+    const entryRaw = route.query.entry
+    const entryIndex = typeof entryRaw === 'string' && entryRaw !== '' ? Number(entryRaw) : null
+    const entryEl =
+      entryIndex !== null && Number.isInteger(entryIndex)
+        ? document.getElementById(`resume-entry-${sectionType}-${entryIndex}`)
+        : null
+    const target = entryEl ?? document.getElementById(`resume-section-${sectionType}`)
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  },
+  { immediate: true },
+)
 
 // 切换简历版本后重载该版本的岗位目标（选择状态随版本从本地恢复）
 watch(
@@ -634,7 +655,7 @@ async function confirmClearAll() {
       <section aria-labelledby="structured-resume-heading">
         <el-card shadow="never" class="min-h-full !rounded-2xl !border-slate-200">
           <template #header><div class="flex items-center justify-between gap-3"><div><h2 id="structured-resume-heading" class="text-lg font-semibold text-slate-900">结构化简历</h2><p class="mt-1 text-sm text-slate-500">模块按原始简历中的出现顺序展示。</p></div><div class="flex items-center gap-2"><el-button v-if="hasResume" size="small" data-testid="history-button" aria-label="打开修改历史" @click="historyOpen = true">修改历史</el-button><span v-if="hasResume && !stale" role="status" class="text-sm text-emerald-700">{{ store.saveStatus === 'saving' ? '保存中…' : store.saveStatus === 'unsaved' ? '未保存' : '已保存' }}</span></div></div></template>
-          <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div><div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">尚未保存简历。录入非空内容后即可查看解析结果。</div><div v-else class="space-y-6"><section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" class="border-l-2 border-teal-500 pl-4"><h3 class="font-semibold text-slate-900">{{ section.title }}</h3><template v-if="section.type === 'work_experience' || section.type === 'project_experience'"><ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700"><li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" class="whitespace-pre-wrap"><el-input v-if="!stale" :model-value="entry" type="textarea" :rows="Math.min(6, Math.max(2, entry.split('\n').length))" :aria-label="`${section.title}条目 ${entryIndex + 1}`" @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)" /><span v-else>{{ entry }}</span><div v-if="!stale" class="mt-1 flex gap-2"><el-button size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button><el-button size="small" text type="primary" @click="beginOptimization(sectionIndex, entryIndex, section.type, entry)">优化此条经历</el-button></div></li></ol><el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button></template><template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'"><el-input v-if="!stale" :model-value="section.entries.join('\n\n')" type="textarea" :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))" :aria-label="`${section.title}内容`" @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)" /><p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p><el-button v-if="section.type === 'self_evaluation' && !stale && section.entries.join('').trim()" size="small" type="primary" aria-label="优化自我评价" data-testid="optimize-self-evaluation" @click="beginOptimization(sectionIndex, 0, 'self_evaluation', section.entries.join('\n\n'))">优化自我评价</el-button></template></section><section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading"><h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3><p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原始简历文本后重新解析。</p><div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950"><p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p></div><p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p></section></div>
+          <div v-if="store.loading" class="py-12 text-center text-slate-500">正在读取本地简历…</div><div v-else-if="!store.resume" class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-5 py-12 text-center text-slate-500">尚未保存简历。录入非空内容后即可查看解析结果。</div><div v-else class="space-y-6"><section v-for="(section, sectionIndex) in store.resume.sections" :key="`${section.order}-${section.type}`" :id="`resume-section-${section.type}`" class="border-l-2 border-teal-500 pl-4"><h3 class="font-semibold text-slate-900">{{ section.title }}</h3><template v-if="section.type === 'work_experience' || section.type === 'project_experience'"><ol class="mt-3 list-decimal space-y-3 pl-5 text-sm leading-6 text-slate-700"><li v-for="(entry, entryIndex) in section.entries" :key="entryIndex" :id="`resume-entry-${section.type}-${entryIndex}`" class="whitespace-pre-wrap"><el-input v-if="!stale" :model-value="entry" type="textarea" :rows="Math.min(6, Math.max(2, entry.split('\n').length))" :aria-label="`${section.title}条目 ${entryIndex + 1}`" @update:model-value="(value: string) => updateEntry(sectionIndex, entryIndex, value)" /><span v-else>{{ entry }}</span><div v-if="!stale" class="mt-1 flex gap-2"><el-button size="small" text type="danger" :aria-label="`删除${section.title}条目 ${entryIndex + 1}`" @click="deleteEntry(sectionIndex, entryIndex)">删除条目</el-button><el-button size="small" text type="primary" @click="beginOptimization(sectionIndex, entryIndex, section.type, entry)">优化此条经历</el-button></div></li></ol><el-button v-if="!stale" class="mt-3" size="small" :aria-label="`新增${section.title}条目`" @click="addEntry(sectionIndex)">新增条目</el-button></template><template v-else-if="section.type === 'personal_info' || section.type === 'education' || section.type === 'skills' || section.type === 'self_evaluation'"><el-input v-if="!stale" :model-value="section.entries.join('\n\n')" type="textarea" :rows="Math.min(8, Math.max(2, section.entries.join('\n').split('\n').length))" :aria-label="`${section.title}内容`" @input="(event: Event) => updateSection(sectionIndex, (event.target as HTMLTextAreaElement).value)" /><p v-else class="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-700">{{ section.entries.join('\n\n') || '暂无条目' }}</p><el-button v-if="section.type === 'self_evaluation' && !stale && section.entries.join('').trim()" size="small" type="primary" aria-label="优化自我评价" data-testid="optimize-self-evaluation" @click="beginOptimization(sectionIndex, 0, 'self_evaluation', section.entries.join('\n\n'))">优化自我评价</el-button></template></section><section class="rounded-xl border border-amber-200 bg-amber-50 p-4" aria-labelledby="unrecognized-heading"><h3 id="unrecognized-heading" class="font-semibold text-amber-950">未识别内容</h3><p class="mt-1 text-xs text-amber-800">此内容保留自原始简历；如需归类，请修改原始简历文本后重新解析。</p><div v-if="store.resume.unrecognizedSegments.length" class="mt-3 space-y-3 text-sm leading-6 text-amber-950"><p v-for="(segment, index) in store.resume.unrecognizedSegments" :key="index" class="whitespace-pre-wrap">{{ segment }}</p></div><p v-else class="mt-3 text-sm text-amber-800">没有未识别内容</p></section></div>
         </el-card>
       </section>
     </section>

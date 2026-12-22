@@ -57,6 +57,7 @@ TABLES = (
     "diagnosis_records",
     "matching_records",
     "ats_records",
+    "risk_records",
     "model_configs",
     "current_resume",
     "resume_versions",
