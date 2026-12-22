@@ -203,7 +203,10 @@ async def test_preview_generic_cover_letter_returns_outbound_service_and_identit
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["service"] == "http://preview-model.example/v1"
+    # 工单 11 AC4：预览始终展示配置名称、Base URL 与模型名称（统一服务视图）
+    assert body["service"]["base_url"] == "http://preview-model.example/v1"
+    assert body["service"]["name"]
+    assert body["service"]["model_name"]
     assert body["scope"] == "job_document"
     snapshot = body["input_snapshot"]
     assert snapshot["doc_type"] == "cover_letter"

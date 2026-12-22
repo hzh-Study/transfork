@@ -5255,6 +5255,8 @@ class JobDocumentInput(BaseModel):
     channel: str | None = Field(default=None, max_length=200)
     intro_duration: str | None = None
     user_context: str | None = Field(default=None, max_length=4000)
+    # 一次任务最多一个模板：标量字段结构上只接受一个；内容快照在创建时钉入参数
+    template_id: int | None = None
 
 
 class JobDocumentRequestContext(NamedTuple):
@@ -5264,6 +5266,7 @@ class JobDocumentRequestContext(NamedTuple):
     resume: ResumeVersionRow | None
     snapshot: dict[str, Any]
     target: JobTargetRow | None
+    params: dict[str, Any]
 
 
 async def job_document_request_context(
@@ -5372,20 +5375,33 @@ async def job_document_request_context(
         allowed_identity_ids=payload.allow_identity_ids,
         user_context=payload.user_context,
     )
-    return JobDocumentRequestContext(config, resume, snapshot, target)
+    # 模板内容快照（工单 11 AC2）：创建时钉入任务参数，模板后续编辑/删除不改历史任务
+    template_snapshot = None
+    if payload.template_id is not None:
+        template_row = await _get_template_row(session, payload.template_id)
+        if not template_row.enabled:
+            raise HTTPException(status_code=409, detail="模板未启用，无法用于新的生成任务。")
+        template_snapshot = template_content_snapshot(template_row)
+    params = job_document_operation_params(payload, scenario)
+    params["template_snapshot"] = template_snapshot
+    return JobDocumentRequestContext(config, resume, snapshot, target, params)
 
 
 @app.post("/api/job-documents/preview")
 async def preview_job_document(payload: JobDocumentInput) -> dict[str, Any]:
-    """求职文档发送前预览：最终外发文本、接收服务与身份信息过滤结果；预览不要求外发确认。"""
+    """求职文档发送前预览（AC3/AC4）：最终外发文本、接收服务（配置名称/Base URL/模型）、
+    身份过滤结果、生成参数与事实约束摘要；预览不要求外发确认。"""
     async with SessionFactory() as session:
         context = await job_document_request_context(session, payload, require_outbound_confirmation=False)
         resume = context.resume
         return {
             "input_snapshot": context.snapshot,
-            "service": context.config.base_url,
+            "service": model_service_view(context.config),
             "config_id": context.config.id,
             "config_revision": context.config.config_revision,
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "raw_revision": resume.raw_revision if resume else None,
             "structure_revision": resume.structure_revision if resume else None,
             "scope": "job_document",
@@ -5443,10 +5459,13 @@ async def run_job_document_task(task_id: str) -> None:
         operation_params = json.loads(task.operation_params or "{}")
         doc_type = operation_params.get("doc_type") or snapshot.get("doc_type") or "cover_letter"
         scenario = operation_params.get("scenario") or snapshot.get("scenario") or {}
+        system_content = job_document_system_instruction(doc_type, scenario)
+        # 模板（工单 11 AC2）只追加表达偏好；事实与隐私约束优先于模板规则
+        system_content += "".join(render_template_prompt_lines(operation_params.get("template_snapshot")))
         request_body = {
             "model": model_name,
             "messages": [
-                {"role": "system", "content": job_document_system_instruction(doc_type, scenario)},
+                {"role": "system", "content": system_content},
                 {"role": "user", "content": snapshot.get("outbound_text") or ""},
             ],
             "stream": True,
@@ -5595,10 +5614,9 @@ async def run_job_document_task(task_id: str) -> None:
 
 @app.post("/api/job-documents/tasks")
 async def create_job_document_task(payload: JobDocumentInput) -> dict[str, Any]:
-    """创建求职文档任务（需外发确认）：固定输入快照与参数，返回 task_id。"""
+    """创建求职文档任务（需外发确认）：固定输入快照与参数（含模板快照），返回 task_id。"""
     async with SessionFactory() as session:
         context = await job_document_request_context(session, payload)
-        scenario = context.snapshot.get("scenario") or {}
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -5609,14 +5627,18 @@ async def create_job_document_task(payload: JobDocumentInput) -> dict[str, Any]:
             config_id=context.config.id,
             config_revision=context.config.config_revision,
             input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
-            operation_params=json.dumps(job_document_operation_params(payload, scenario), ensure_ascii=False),
+            # 任务参数在请求上下文中统一构建（含模板内容快照，工单 11 AC2）
+            operation_params=json.dumps(context.params, ensure_ascii=False),
         )
         session.add(task)
         await session.commit()
         return {
             "task_id": task_id,
             "input_snapshot": context.snapshot,
-            "service": context.config.base_url,
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "config_revision": context.config.config_revision,
             "status": "created",
         }
@@ -5635,6 +5657,7 @@ async def get_job_document_task(task_id: str) -> dict[str, Any]:
             "record": json.loads(task.record_json) if task.record_json else None,
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "params": json.loads(task.operation_params) if task.operation_params else None,
             "service": config.base_url if config else None,
             "config_revision": task.config_revision,
         }
@@ -5706,7 +5729,7 @@ async def cancel_job_document_task(task_id: str) -> dict[str, str]:
 async def retry_job_document_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        return await _retry_failed_task(
+        result = await _retry_failed_task(
             session,
             previous,
             task_types=frozenset({"job_document"}),
@@ -5714,6 +5737,14 @@ async def retry_job_document_task(task_id: str) -> dict[str, Any]:
             not_retryable_detail="只有失败的求职文档任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试求职文档生成。",
         )
+        # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
+        new_task = await session.get(GenerationTaskRow, result["task_id"])
+        config = await session.get(ModelConfigRow, new_task.config_id) if new_task else None
+        if new_task is not None and config is not None:
+            params = json.loads(new_task.operation_params or "{}")
+            result["params"] = params
+            result["preview"] = task_preview_view(result["input_snapshot"], config, params)
+        return result
 
 
 def job_document_markers(record: JobDocumentRow) -> list[dict[str, Any]]:
@@ -9741,7 +9772,7 @@ INTERVIEW_VERSION_SOURCES = ("model", "user_edit")
 
 class InterviewInput(BaseModel):
     """面试准备任务输入（AC1/AC2）：选定简历版本、可选岗位目标、显式已核实档案条目、
-    问题类别与数量上限、用户补充上下文、按次身份放行与未识别内容勾选。"""
+    问题类别与数量上限、用户补充上下文、按次身份放行与未识别内容勾选、可选模板。"""
 
     resume_id: int | None = None
     raw_revision: int
@@ -9754,6 +9785,8 @@ class InterviewInput(BaseModel):
     categories: list[str] = Field(min_length=1)
     question_count: int = Field(ge=1, le=50)
     supplementary_context: str = Field(default="", max_length=5_000)
+    # 一次任务最多一个模板：标量字段结构上只接受一个；内容快照在创建时钉入参数
+    template_id: int | None = None
 
 
 class InterviewPreviewInput(InterviewInput):
@@ -9768,6 +9801,7 @@ class InterviewRequestContext(NamedTuple):
     snapshot: dict[str, Any]
     final_text: str
     identity: dict[str, Any]
+    params: dict[str, Any]
 
 
 def render_interview_final_text(snapshot: dict[str, Any]) -> str:
@@ -10000,11 +10034,31 @@ async def interview_request_context(
         "filtered": sorted(filtered),
         "fields": identity_report_fields,
     }
-    return InterviewRequestContext(config, resume, snapshot, final_text, identity_report)
+    # 模板内容快照（工单 11 AC2）：创建时钉入任务参数，模板后续编辑/删除不改历史任务
+    template_snapshot = None
+    if payload.template_id is not None:
+        template_row = await _get_template_row(session, payload.template_id)
+        if not template_row.enabled:
+            raise HTTPException(status_code=409, detail="模板未启用，无法用于新的生成任务。")
+        template_snapshot = template_content_snapshot(template_row)
+    params: dict[str, Any] = {
+        # mode=full：成功创建新面试记录；单题重生成走 mode=single_question
+        "mode": "full",
+        "structure_revision": resume.structure_revision,
+        "categories": list(payload.categories),
+        "question_count": payload.question_count,
+        "supplementary_context": payload.supplementary_context,
+        "include_unrecognized": payload.include_unrecognized,
+        "allowed_identity_ids": sorted(set(payload.allowed_identity_ids)),
+        "career_entry_ids": list(payload.career_entry_ids),
+        "job_target_id": payload.job_target_id,
+        "template_snapshot": template_snapshot,
+    }
+    return InterviewRequestContext(config, resume, snapshot, final_text, identity_report, params)
 
 
-def interview_service_view(config: ModelConfigRow) -> dict[str, Any]:
-    """预览/创建响应中的接收服务视图（AC4：配置名称 + Base URL + 模型名称）。"""
+def model_service_view(config: ModelConfigRow) -> dict[str, Any]:
+    """预览/创建/重试响应中的接收服务视图（AC4：配置名称 + Base URL + 模型名称）。"""
     return {
         "config_id": config.id,
         "name": config.name,
@@ -10014,16 +10068,65 @@ def interview_service_view(config: ModelConfigRow) -> dict[str, Any]:
     }
 
 
+def fact_constraint_summary() -> list[str]:
+    """统一事实与隐私约束摘要（AC3）：预览与重试展示；约束优先于模板规则。"""
+    return [
+        "只依据输入资料生成，不补造事实、数字、时间、职责、技能或成果",
+        "无法对应输入资料的表述将标记为需核实或待补充，用户确认不代表系统验证",
+        "直接身份信息默认过滤，仅放行用户按次选择的字段",
+        "模板只影响表达偏好，不能扩大外发范围或要求补造事实",
+    ]
+
+
+def task_preview_view(snapshot: dict[str, Any], config: ModelConfigRow, params: dict[str, Any]) -> dict[str, Any]:
+    """统一发送前预览视图（AC3/AC4/AC7）：最终文本、接收服务、身份过滤结果、
+    生成参数、模板快照与事实约束摘要。预览、创建与主动重试共用同一视图语义，
+    重试从固定快照重建展示，不读取模板当前值。
+
+    快照形态兼容 08（identity.final_text）与 09（identity_filter/outbound_text）。
+    """
+    identity_block = snapshot.get("identity") or {}
+    filter_block = snapshot.get("identity_filter") or {}
+    released = sorted(identity_block.get("released") or filter_block.get("released") or [])
+    filtered = sorted(identity_block.get("filtered") or filter_block.get("filtered") or [])
+    fields = identity_block.get("fields")
+    if fields is None:
+        entries = identity_block.get("selected") or snapshot.get("identity_fields") or []
+        released_set = set(released)
+        filtered_set = set(filtered)
+        fields = [
+            {
+                "id": entry.get("field_id"),
+                "kind": entry.get("kind"),
+                "label": entry.get("label"),
+                "released": entry.get("field_id") in released_set,
+                "filtered": entry.get("field_id") in filtered_set,
+            }
+            for entry in entries
+        ]
+    return {
+        "final_text": str(snapshot.get("final_text") or snapshot.get("outbound_text") or ""),
+        "service": model_service_view(config),
+        "identity": {"released": released, "filtered": filtered, "fields": fields},
+        "params": params,
+        "template": params.get("template_snapshot"),
+        "fact_constraints": fact_constraint_summary(),
+    }
+
+
 @app.post("/api/interview-preview")
 async def preview_interview(payload: InterviewPreviewInput) -> dict[str, Any]:
-    """生成前预览（AC4）：实际资料、身份字段过滤结果、接收服务与最终文本。"""
+    """生成前预览（AC3/AC4）：最终文本、接收服务、身份过滤、生成参数与事实约束摘要。"""
     async with SessionFactory() as session:
         context = await interview_request_context(session, payload, require_outbound_confirmation=False)
         return {
             "input_snapshot": context.snapshot,
             "final_text": context.final_text,
             "identity": context.identity,
-            "service": interview_service_view(context.config),
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "raw_revision": context.resume.raw_revision,
             "structure_revision": context.resume.structure_revision,
         }
@@ -10043,23 +10146,8 @@ async def create_interview_task(payload: InterviewInput) -> dict[str, Any]:
             config_id=context.config.id,
             config_revision=context.config.config_revision,
             input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
-            operation_params=json.dumps(
-                {
-                    # mode=full：成功创建新面试记录；单题重生成走 mode=single_question
-                    "mode": "full",
-                    "structure_revision": context.resume.structure_revision,
-                    "categories": list(payload.categories),
-                    "question_count": payload.question_count,
-                    "supplementary_context": payload.supplementary_context,
-                    "include_unrecognized": payload.include_unrecognized,
-                    "allowed_identity_ids": sorted(set(payload.allowed_identity_ids)),
-                    "career_entry_ids": list(payload.career_entry_ids),
-                    "job_target_id": payload.job_target_id,
-                    # 工单 11 模板快照挂点：默认无模板，后续在本参数附加 template_snapshot
-                    "template_snapshot": None,
-                },
-                ensure_ascii=False,
-            ),
+            # 任务参数在请求上下文中统一构建（含模板内容快照，工单 11 AC2）
+            operation_params=json.dumps(context.params, ensure_ascii=False),
             # 绑定岗位目标：目标删除时取消/清理在途任务（工单 07 动态级联按列发现）；
             # 已完成面试记录存于 interview_records（无绑定列），按规格保留并标记基于旧目标
             job_target_id=payload.job_target_id,
@@ -10071,7 +10159,10 @@ async def create_interview_task(payload: InterviewInput) -> dict[str, Any]:
             "input_snapshot": context.snapshot,
             "final_text": context.final_text,
             "identity": context.identity,
-            "service": interview_service_view(context.config),
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "config_revision": context.config.config_revision,
             "status": "created",
         }
@@ -10163,9 +10254,12 @@ class InterviewEditHistoryRow(Base):
     )
 
 
-def interview_system_prompt() -> str:
-    """面试准备系统提示词：事实边界 + 四类问题 + 固定 JSON 输出形状。"""
-    return (
+def interview_system_prompt(template_snapshot: dict[str, Any] | None = None) -> str:
+    """面试准备系统提示词：事实边界 + 四类问题 + 固定 JSON 输出形状。
+
+    模板（工单 11 AC2）只追加表达偏好；事实准确性与隐私约束始终优先于模板规则。
+    """
+    prompt = (
         "你是面试准备教练。只根据用户提供的输入资料（结构化简历、已核实职业档案条目、"
         "岗位目标、用户补充上下文）生成面试准备内容。"
         "严禁编造输入中没有依据的事实、数字、时间、职责、技能或成果；"
@@ -10178,6 +10272,33 @@ def interview_system_prompt() -> str:
         "star_points 按 STAR（情境、任务、行动、结果）给出可在输入资料中核对的要点；"
         "只生成用户所选类别与数量上限内的问题。"
     )
+    template_lines = render_template_prompt_lines(template_snapshot)
+    if template_lines:
+        prompt += "".join(template_lines)
+    return prompt
+
+
+def render_template_prompt_lines(template_snapshot: dict[str, Any] | None) -> list[str]:
+    """把模板内容快照渲染为系统提示追加行；无模板返回空列表。
+
+    模板只表达生成偏好（优化规则/关键词/风格），事实约束与隐私约束优先，
+    因此这里只描述表达要求，不引入新的事实来源或外发范围。
+    """
+    if not template_snapshot:
+        return []
+    lines = ["用户选择的自定义模板（只影响表达与措辞偏好，事实准确性与隐私约束优先）："]
+    rules = [str(rule) for rule in template_snapshot.get("optimization_rules") or [] if str(rule).strip()]
+    if rules:
+        lines.append("优化规则：" + "；".join(rules) + "。")
+    keywords = [str(k) for k in template_snapshot.get("keyword_preferences") or [] if str(k).strip()]
+    if keywords:
+        lines.append("关键词偏好：" + "、".join(keywords) + "。")
+    style = str(template_snapshot.get("expression_style") or "").strip()
+    if style:
+        lines.append("表达风格：" + style + "。")
+    if len(lines) == 1:
+        return []
+    return ["\n" + "\n".join(lines)]
 
 
 def extract_json_interview(content: str) -> dict[str, Any]:
@@ -10420,6 +10541,7 @@ async def get_interview_task(task_id: str) -> dict[str, Any]:
             "record": json.loads(task.record_json) if task.record_json else None,
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
+            "params": json.loads(task.operation_params) if task.operation_params else None,
             "service": config.base_url if config else None,
             "config_revision": task.config_revision,
         }
@@ -10491,7 +10613,7 @@ async def cancel_interview_task(task_id: str) -> dict[str, str]:
 async def retry_interview_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        return await _retry_failed_task(
+        result = await _retry_failed_task(
             session,
             previous,
             task_types=frozenset({"interview_preparation"}),
@@ -10499,6 +10621,14 @@ async def retry_interview_task(task_id: str) -> dict[str, Any]:
             not_retryable_detail="只有失败的面试准备任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试面试准备。",
         )
+        # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
+        new_task = await session.get(GenerationTaskRow, result["task_id"])
+        config = await session.get(ModelConfigRow, new_task.config_id) if new_task else None
+        if new_task is not None and config is not None:
+            params = json.loads(new_task.operation_params or "{}")
+            result["params"] = params
+            result["preview"] = task_preview_view(result["input_snapshot"], config, params)
+        return result
 
 
 async def _persist_interview_success(
@@ -10628,7 +10758,7 @@ async def run_interview_task(task_id: str) -> None:
         request_body = {
             "model": model_name,
             "messages": [
-                {"role": "system", "content": interview_system_prompt()},
+                {"role": "system", "content": interview_system_prompt(operation_params.get("template_snapshot"))},
                 {"role": "user", "content": final_text},
             ],
             "stream": True,
