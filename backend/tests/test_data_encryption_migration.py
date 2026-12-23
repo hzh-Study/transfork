@@ -480,3 +480,53 @@ async def test_password_change_rewraps_key_and_data_stays_readable(client):
     finally:
         conn.close()
     assert all(SENTINEL_RESUME not in (r[0] or "") for r in rows)
+
+
+async def test_password_change_rewrap_failure_preserves_old_state(client, monkeypatch):
+    """重封装中途失败（注入异常）：单行事务回滚，旧密码与数据保持完全可用。"""
+    from fastapi import HTTPException
+
+    from app import data_crypto
+
+    resp = await client.put(
+        "/api/resume/current",
+        json={"raw_text": f"换密中断简历。{SENTINEL_RESUME}", "version_name": "换密中断"},
+    )
+    assert resp.status_code == 200, resp.text
+    resp = await client.post(
+        "/api/instance/password",
+        json={"password": PASSWORD, "confirmation": PASSWORD},
+    )
+    assert resp.status_code == 200, resp.text
+
+    # 注入点：信封重封装读取字段密钥时失败（密码材料已暂存、尚未提交）
+    real_get_key = data_crypto.get_data_key
+
+    def boom() -> bytes:
+        raise HTTPException(status_code=500, detail="注入的重封装失败")
+
+    monkeypatch.setattr(data_crypto, "get_data_key", boom)
+    resp = await client.put(
+        "/api/instance/password",
+        json={
+            "current_password": PASSWORD,
+            "new_password": "another-strong-pass-7",
+            "confirmation": "another-strong-pass-7",
+        },
+    )
+    monkeypatch.setattr(data_crypto, "get_data_key", real_get_key)
+    assert resp.status_code == 500, resp.text
+    assert "注入的重封装失败" in resp.text
+
+    # 旧状态完整：旧密码可解锁、数据可读
+    await client.post("/api/instance/lock")
+    old = await client.post("/api/instance/unlock", json={"password": PASSWORD})
+    assert old.status_code == 200, "重封装失败后旧密码必须仍可解锁"
+    fresh = await client.get("/api/resume/current")
+    assert fresh.status_code == 200
+    assert "换密中断简历" in fresh.json()["resume"]["rawText"]
+
+    # 新密码未生效
+    await client.post("/api/instance/lock")
+    new = await client.post("/api/instance/unlock", json={"password": "another-strong-pass-7"})
+    assert new.status_code == 401, "失败的更换不得启用新密码"
