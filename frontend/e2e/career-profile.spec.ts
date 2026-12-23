@@ -11,7 +11,17 @@ test.describe('职业档案管理', () => {
 
   test.setTimeout(FILE_WALL_TIMEOUT)
 
-  test('列表、创建、编辑、状态流转、搜索筛选、删除影响与历史恢复', async ({ page }) => {
+  test('列表、创建、编辑、状态流转、搜索筛选、删除影响与历史恢复', async ({ page, request }) => {
+    // 全套串行前置自持：前面的 spec（工单 05/06）会留下档案条目，
+    // 本旅程从空列表开始——逐条删除而不是 clear-all，避免波及简历等其他数据。
+    const listed = await request.get('/api/career-profile/entries')
+    expect(listed.ok()).toBeTruthy()
+    const { entries } = (await listed.json()) as { entries: Array<{ id: number }> }
+    for (const entry of entries) {
+      const removed = await request.delete(`/api/career-profile/entries/${entry.id}`)
+      expect(removed.ok()).toBeTruthy()
+    }
+
     await page.goto('/')
     await page.getByRole('link', { name: '职业档案' }).click()
     await expect(page.getByRole('heading', { name: '职业档案' })).toBeVisible({

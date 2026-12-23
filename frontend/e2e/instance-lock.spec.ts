@@ -9,10 +9,21 @@ import { NETWORK_ASSERT_TIMEOUT } from './helpers'
  */
 const MOCK_SKIP = 'mock-api 不模拟实例密码与锁定，需要真实后端'
 
-test('实例密码初始化、锁定解锁与销毁并重置旅程', async ({ page }) => {
+test('实例密码初始化、锁定解锁与销毁并重置旅程', async ({ page, request }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
   // 单测串行约 7 段「跟随网络」断言；墙 = 7 × 45s（宿主最坏往返 25–35s，见 docs/e2e.md）
   test.setTimeout(7 * NETWORK_ASSERT_TIMEOUT)
+
+  // 全套串行前置自持：前面的 spec（如备份恢复）可能已设置实例密码。
+  // 本旅程从「未设置密码」开始——已初始化则经公开 destroy 端点重置
+  // （无需旧密码，与「忘记密码销毁并重置」同一路径）。
+  const status = await (await request.get('/api/instance/status')).json() as { initialized: boolean }
+  if (status.initialized) {
+    const destroyed = await request.post('/api/instance/destroy', {
+      data: { confirmation: '销毁并重置' },
+    })
+    expect(destroyed.ok()).toBeTruthy()
+  }
 
   const password = `实例密码-${Date.now()}-a`
 
