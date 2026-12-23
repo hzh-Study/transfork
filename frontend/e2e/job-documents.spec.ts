@@ -1,7 +1,13 @@
-import { createServer, type Server } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
-import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT, handleFirstVersionDialog } from './helpers'
+import {
+  FILE_WALL_TIMEOUT,
+  NETWORK_ASSERT_TIMEOUT,
+  handleFirstVersionDialog,
+  openAiCompletionJson,
+  startControlledModelServer,
+  writeSseCompletion,
+} from './helpers'
 
 /**
  * 工单 09 求职配套文档旅程（真后端 + 受控模型服务）：
@@ -39,12 +45,10 @@ const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
   controlledModel: async ({}, use) => {
     let requests = 0
     let failuresLeft = 0
-    const server: Server = createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk: Buffer) => chunks.push(chunk))
-      request.on('end', () => {
+    const server = await startControlledModelServer(
+      (request, response, rawBody) => {
         requests += 1
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        const body = JSON.parse(rawBody) as Record<string, unknown>
         if (failuresLeft > 0) {
           failuresLeft -= 1
           response.statusCode = 500
@@ -56,41 +60,23 @@ const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
         if (!body.stream) {
           response.statusCode = 200
           response.setHeader('Content-Type', 'application/json')
-          response.end(
-            JSON.stringify({
-              id: 'chatcmpl-jobdoc-nonstream',
-              object: 'chat.completion',
-              created: 1,
-              model: 'controlled-model',
-              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
-            }),
-          )
+          response.end(openAiCompletionJson({ id: 'chatcmpl-jobdoc-nonstream', content: 'OK' }))
           return
         }
         // 受控模型服务：流式返回求职文档 JSON + [DONE]（与 mock_openai job_document_ok 同形）
-        response.setHeader('Content-Type', 'text/event-stream')
-        response.setHeader('Cache-Control', 'no-cache')
         const payload = JSON.stringify({ document: DOCUMENT_TEXT, unverified: [{ quote: UNVERIFIED_QUOTE, reason: '输入资料未包含该申请结论' }] })
-        const step = Math.max(1, Math.floor(payload.length / 3))
-        for (let index = 0; index < payload.length; index += step) {
-          const chunk = JSON.stringify({ choices: [{ delta: { content: payload.slice(index, index + step) } }] })
-          response.write(`data: ${chunk}\n\n`)
-        }
-        response.write('data: [DONE]\n\n')
-        response.end()
-      })
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('无法启动受控模型服务')
+        writeSseCompletion(response, payload, 3)
+      },
+      '无法启动受控模型服务',
+    )
     await use({
-      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      baseUrl: server.baseUrl,
       requestCount: () => requests,
       failFirst: (count: number) => {
         failuresLeft = count
       },
     })
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+    await server.close()
   },
 })
 

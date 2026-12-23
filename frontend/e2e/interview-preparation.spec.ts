@@ -1,6 +1,11 @@
-import { createServer, type Server } from 'node:http'
 import { expect, test, type Page } from '@playwright/test'
-import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
+import {
+  FILE_WALL_TIMEOUT,
+  NETWORK_ASSERT_TIMEOUT,
+  openAiCompletionJson,
+  startControlledModelServer,
+  writeSseCompletion,
+} from './helpers'
 
 // 工单 08：面试准备用户旅程（真后端 + 可控 OpenAI 兼容服务）。
 // 覆盖：配置/输入选择 → 预览（实际资料、身份过滤、接收服务、最终文本）→
@@ -62,11 +67,9 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
     const requests: CapturedRequest[] = []
     let failNext = false
 
-    const server: Server = createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk) => chunks.push(chunk))
-      request.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+    const server = await startControlledModelServer(
+      (request, response, rawBody) => {
+        const body = JSON.parse(rawBody) as Record<string, unknown>
         requests.push({
           authorization: request.headers.authorization,
           body,
@@ -82,39 +85,27 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
         if (!body.stream) {
           response.setHeader('Content-Type', 'application/json')
           response.end(
-            JSON.stringify({
+            openAiCompletionJson({
               id: 'chatcmpl-interview-nonstream',
-              object: 'chat.completion',
-              created: 1,
+              content: 'OK',
               model: 'controlled-interview-model',
-              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
             }),
           )
           return
         }
-        response.setHeader('Content-Type', 'text/event-stream')
-        response.setHeader('Cache-Control', 'no-cache')
-        const step = Math.max(1, Math.floor(INTERVIEW_CONTENT.length / 6))
-        for (let index = 0; index < INTERVIEW_CONTENT.length; index += step) {
-          const chunk = JSON.stringify({ choices: [{ delta: { content: INTERVIEW_CONTENT.slice(index, index + step) } }] })
-          response.write(`data: ${chunk}\n\n`)
-        }
-        response.write('data: [DONE]\n\n')
-        response.end()
-      })
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('无法启动可控 OpenAI-compatible 服务')
+        writeSseCompletion(response, INTERVIEW_CONTENT)
+      },
+      '无法启动可控 OpenAI-compatible 服务',
+    )
 
     await use({
-      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      baseUrl: server.baseUrl,
       requests,
       setFailNext: (value: boolean) => {
         failNext = value
       },
     })
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+    await server.close()
   },
 })
 
