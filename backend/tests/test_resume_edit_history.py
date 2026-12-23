@@ -37,19 +37,12 @@ Python
 
 @pytest_asyncio.fixture
 async def client():
+    from conftest import TABLES
+
     from app.main import app, engine
 
     async with engine.begin() as conn:
-        for table in (
-            "instance_lock",
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "resume_edit_history",
-        ):
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
     async with app.router.lifespan_context(app):

@@ -59,29 +59,12 @@ SIX_TYPES = {"work_experience", "project_experience", "skill", "certificate", "a
 
 @pytest_asyncio.fixture
 async def client():
+    from conftest import TABLES
+
     from app.main import app, engine
 
     async with engine.begin() as conn:
-        for table in (
-            "instance_lock",
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "matching_records",
-            "ats_records",
-            "risk_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "job_targets",
-            "resume_edit_history",
-            "resume_source_files",
-            "career_entries",
-            "career_entry_history",
-            "career_entry_sources",
-            "career_entry_references",
-            "career_extract_candidates",
-        ):
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
     async with app.router.lifespan_context(app):

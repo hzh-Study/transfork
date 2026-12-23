@@ -37,25 +37,17 @@ MVP_DDL = (
     "parsed_from_raw_revision INT NOT NULL DEFAULT 0)",
 )
 
-ALL_TABLES = (
-    "instance_lock",
-    "generation_tasks",
-    "optimization_records",
-    "diagnosis_records",
-    "model_configs",
-    "current_resume",
-    "resume_versions",
-    "resume_source_files",
-)
-
 SEED_RAW = "# 教育经历\n\n- 某大学 计算机科学与技术\n\n# 技能清单\n\n- Python"
 SEED_OPT_CREATED_AT = "2026-01-01T00:00:00+00:00"
 SEED_DX_CREATED_AT = "2026-01-02T00:00:00+00:00"
 
 
 async def _drop_all(engine) -> None:
+    """清库走 conftest.TABLES（唯一事实源），不在此复制表名清单。"""
+    from conftest import TABLES
+
     async with engine.begin() as conn:
-        for table in ALL_TABLES:
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
 
