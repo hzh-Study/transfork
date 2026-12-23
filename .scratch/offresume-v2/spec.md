@@ -1,6 +1,6 @@
 # OffResume V2 规格
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -385,3 +385,9 @@ V2 只有六组能力分别完成验收，并通过 MVP/V1 回归后，才标记
 - 职业档案、面试准备、求职文档、风险检测记录和模板都应在后续切片中明确对象归属、输入快照、旧内容标记、编辑历史、删除范围和运行任务处理方式。
 - V2 的“生成结果”和“用户确认”均不代表事实已由系统验证。用户仍需自行核实经历、时间、数字、技能、联系方式、隐私内容和外发范围。
 - 用户已确认的测试切口是：主要用户旅程使用 Playwright、真实 FastAPI/MySQL 和可控 OpenAI 兼容服务；加密迁移、备份恢复原子性、风险规则和本地文件格式使用后端契约测试验证。
+
+## Comments
+
+- 13/13 工单全部实现并合入 feat/offresume-v2（merge(v2-01)…merge(v2-13)，终态 75162ab 含双轴评审整改）。
+- 集成验收五门禁全绿、AC8 性能三项达标，证据落账于 issues/13-v2-integration-acceptance.md 的 Comments。
+- 双轴评审（Standards/Spec）发现已全部整改；spec 仅一处措辞消歧（实例密码对 API Key 的额外封装限定于备份/恢复上下文），无语义变更。
