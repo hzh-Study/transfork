@@ -1,3 +1,132 @@
+<template>
+  <div class="stack" data-od-id="page-diagnosis">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / FULL DIAGNOSIS</div>
+      <h1>全文诊断</h1>
+      <p class="page-lead">
+        诊断当前结构化简历和未识别内容。评分、优先级和建议基于发送内容，是辅助判断，不是招聘结果预测。
+      </p>
+      <p class="page-note">
+        评分依据：结构完整性、内容量化程度、语言专业性；实际缺少内容按可观察标准评估，只有无法判断时标为“信息不足”，任一维度信息不足时不计算综合分。
+      </p>
+    </header>
+
+    <div v-if="status" role="status" class="status-bar status-ok">{{ status }}</div>
+    <div v-if="error" role="alert" class="status-bar status-err">{{ error }}</div>
+
+    <section v-if="!store.loading" class="panel" data-od-id="panel-diagnosis-start">
+      <div class="panel-head">
+        <h2>发起全文诊断</h2>
+        <el-button type="primary" :disabled="!canStart" @click="begin">全文诊断</el-button>
+      </div>
+      <div class="panel-body stack-sm">
+        <dl class="kv">
+          <dt>接收服务</dt>
+          <dd class="mono">{{ selectedConfig?.base_url || '尚未选择模型配置' }}</dd>
+          <dt>发送范围</dt>
+          <dd>当前结构化简历、未识别内容，以及按本次请求选择的直接身份信息。</dd>
+        </dl>
+        <p v-if="records.length" class="xs muted">
+          已有 {{ records.length }} 条独立诊断记录；诊断不自动覆盖当前简历。
+        </p>
+      </div>
+    </section>
+
+    <section v-if="task?.record?.diagnosis" aria-label="诊断结果" class="stack" data-od-id="panel-diagnosis-result">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>诊断结果</h2>
+          <el-button size="small" @click="recover">恢复最近诊断任务</el-button>
+        </div>
+        <div class="panel-body stack">
+          <div class="hero-score">
+            <template v-if="overallIsValid && expectedOverall !== null">
+              <span class="label">综合分：</span><span class="value">{{ expectedOverall }}</span>
+            </template>
+            <span v-else class="value text-val">综合分：{{ overallIsValid ? '信息不足，不计算' : '诊断结果不符合既定规则，不显示' }}</span>
+          </div>
+          <p class="xs muted">综合分是三个维度分数的算术平均值；任一维度信息不足时不计算。</p>
+          <div class="grid-3">
+            <article v-for="dimension in task.record.diagnosis.dimensions" :key="dimension.key" class="stat">
+              <div class="stat-name"><span>{{ dimension.name }}</span></div>
+              <p v-if="dimension.status === 'insufficient' || dimension.score === null" class="stat-value text-val">信息不足</p>
+              <p v-else class="stat-value">{{ dimension.score }}<span class="unit">/100</span></p>
+              <div class="field-label">证据</div>
+              <ul class="stat-evidence">
+                <li v-for="(item, index) in dimension.evidence" :key="index">{{ item }}</li>
+              </ul>
+              <div class="field-label">判断依据</div>
+              <p class="xs muted">{{ dimension.basis }}</p>
+            </article>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" data-od-id="panel-diagnosis-problems">
+        <div class="panel-head"><h2>问题与建议</h2></div>
+        <div class="panel-body stack-sm">
+          <p class="small dim">按高、中、低优先级排序；每条标明位置、判定理由和基础优化建议。</p>
+          <article
+            v-for="issue in sortedIssues"
+            :key="`${issue.location}-${issue.problem}`"
+            class="list-row"
+            data-od-id="diag-problem"
+          >
+            <div class="grow">
+              <div class="list-title">
+                <span class="prio" :class="prioClass[issue.priority]">{{ priorityLabels[issue.priority] }}优先级</span>
+                <span>{{ issue.location }}</span>
+              </div>
+              <p class="small dim mt-2"><strong>{{ issue.problem }}</strong></p>
+              <p class="xs muted">判定理由：{{ issue.reason }}</p>
+              <p class="xs" style="color: var(--accent)">建议：{{ issue.suggestion }}</p>
+            </div>
+          </article>
+          <p class="xs muted mt-4">{{ task.record.diagnosis.disclaimer }}</p>
+        </div>
+      </div>
+    </section>
+
+    <el-dialog v-model="open" title="确认全文诊断" width="min(760px, 92vw)" :close-on-click-modal="false">
+      <template v-if="!task?.record && retryPreview">
+        <p class="small dim">重试将创建新的诊断任务，原任务状态保留不变。</p>
+        <p class="mt-3 small dim">重试使用的输入（来自原任务快照）：</p>
+        <pre class="pre mt-2">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
+        <p class="mt-3 small dim">重试使用的模型配置（当前选定）：</p>
+        <p class="mt-1 small dim">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
+        <p class="mt-3 small dim">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文诊断”。</p>
+      </template>
+      <template v-else-if="!task?.record">
+        <p class="small dim">本次将发送当前结构化简历和未识别内容，接收服务：{{ selectedConfig?.base_url }}</p>
+        <p class="mt-2 small muted">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前简历诊断，不会写回当前简历。</p>
+        <p class="mt-4 field-label">实际发送文本预览：</p>
+        <pre class="pre cn mt-2">{{ refreshSnapshotPreview() }}</pre>
+        <el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox>
+        <p v-if="task?.status" class="mt-3 small dim">任务状态：{{ task.status }}</p>
+        <p v-if="task?.error_category" role="alert" class="mt-3 small" style="color: var(--danger)">{{ task.error_category }}</p>
+      </template>
+      <template v-else>
+        <p class="small dim">诊断记录已保存，独立于当前简历保存；当前简历不会被自动覆盖。</p>
+        <p class="mt-3 small dim">三维证据、问题位置、优先级理由和建议已显示在页面下方。</p>
+      </template>
+      <template #footer>
+        <template v-if="retryPreview && !task?.record">
+          <el-button @click="cancelRetryPreview">返回</el-button>
+          <el-button type="primary" @click="confirmRetry">确认重试</el-button>
+        </template>
+        <template v-else-if="!task?.record && task">
+          <el-button v-if="task.status === 'failed'" type="primary" @click="openRetryPreview">重试</el-button>
+          <el-button @click="cancelTask">取消任务</el-button>
+        </template>
+        <template v-else>
+          <el-button @click="cancel">关闭</el-button>
+        </template>
+        <el-button v-if="!task?.record && !task && !retryPreview" type="primary" @click="confirm">确认并发送</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useResumeStore } from '../stores/resume'
@@ -39,6 +168,7 @@ const sortedIssues = computed(() => {
   return [...(task.value?.record?.diagnosis.issues ?? [])].sort((a, b) => order[a.priority] - order[b.priority])
 })
 const priorityLabels = { high: '高', medium: '中', low: '低' } as const
+const prioClass = { high: 'prio-high', medium: 'prio-medium', low: 'prio-low' } as const
 
 function filterIdentityInfo(text: string): string {
   if (allowIdentityInfo.value) return text
@@ -186,109 +316,3 @@ async function cancelTask() {
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '取消任务失败。' }
 }
 </script>
-
-<template>
-  <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-8 border-b border-slate-200 pb-6">
-      <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-      <h1 class="text-3xl font-semibold tracking-tight text-slate-900">全文诊断</h1>
-      <p class="mt-2 max-w-3xl text-slate-600">诊断当前结构化简历和未识别内容。评分、优先级和建议基于发送内容，是辅助判断，不是招聘结果预测。</p>
-      <p class="mt-4 text-sm text-slate-500">评分依据：结构完整性、内容量化程度、语言专业性；实际缺少内容按可观察标准评估，只有无法判断时标为“信息不足”，任一维度信息不足时不计算综合分。</p>
-    </header>
-
-    <p v-if="status" role="status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{{ status }}</p>
-    <p v-if="error" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">{{ error }}</p>
-
-    <section v-if="!store.loading" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 class="text-lg font-semibold text-slate-900">发起全文诊断</h2>
-          <p class="mt-1 text-sm text-slate-600">接收服务：{{ selectedConfig?.base_url || '尚未选择模型配置' }}</p>
-          <p class="mt-1 text-sm text-slate-600">发送范围：当前结构化简历、未识别内容，以及按本次请求选择的直接身份信息。</p>
-        </div>
-        <el-button type="primary" :disabled="!canStart" @click="begin">全文诊断</el-button>
-      </div>
-      <p v-if="records.length" class="mt-4 text-sm text-slate-500">已有 {{ records.length }} 条独立诊断记录；诊断不自动覆盖当前简历。</p>
-    </section>
-
-    <section v-if="task?.record?.diagnosis" aria-label="诊断结果" class="space-y-6">
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <h2 class="text-lg font-semibold text-slate-900">诊断结果</h2>
-          <el-button size="small" @click="recover">恢复最近诊断任务</el-button>
-        </div>
-        <p v-if="overallIsValid && expectedOverall !== null" class="mt-4 text-2xl font-semibold text-teal-800">综合分：{{ expectedOverall }}</p>
-        <p v-else class="mt-4 text-lg font-semibold text-slate-800">{{ overallIsValid ? '综合分：信息不足，不计算' : '综合分：诊断结果不符合既定规则，不显示' }}</p>
-        <p class="mt-1 text-sm text-slate-500">综合分是三个维度分数的算术平均值；任一维度信息不足时不计算。</p>
-        <div class="mt-5 grid gap-4 md:grid-cols-3">
-          <article v-for="dimension in task.record.diagnosis.dimensions" :key="dimension.key" class="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <h3 class="font-semibold text-slate-900">{{ dimension.name }}</h3>
-            <p v-if="dimension.status === 'insufficient' || dimension.score === null" class="mt-2 font-medium text-amber-800">信息不足</p>
-            <p v-else class="mt-2 text-2xl font-semibold text-teal-800">{{ dimension.score }}</p>
-            <h4 class="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">证据</h4>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm leading-6 text-slate-700">
-              <li v-for="(item, index) in dimension.evidence" :key="index">{{ item }}</li>
-            </ul>
-            <h4 class="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">判断依据</h4>
-            <p class="mt-1 text-sm leading-6 text-slate-600">{{ dimension.basis }}</p>
-          </article>
-        </div>
-      </article>
-
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 class="text-lg font-semibold text-slate-900">问题与建议</h2>
-        <p class="mt-1 text-sm text-slate-500">按高、中、低优先级排序；每条标明位置、判定理由和基础优化建议。</p>
-        <ol class="mt-4 space-y-4">
-          <li v-for="issue in sortedIssues" :key="`${issue.location}-${issue.problem}`" class="rounded-xl border border-slate-200 p-4">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold text-white">{{ priorityLabels[issue.priority] }}优先级</span>
-              <span class="text-sm font-medium text-slate-700">{{ issue.location }}</span>
-            </div>
-            <p class="mt-2 font-medium text-slate-900">{{ issue.problem }}</p>
-            <p class="mt-2 text-sm leading-6 text-slate-600"><strong>判定理由：</strong>{{ issue.reason }}</p>
-            <p class="mt-2 text-sm leading-6 text-slate-600"><strong>建议：</strong>{{ issue.suggestion }}</p>
-          </li>
-        </ol>
-        <p class="mt-4 text-sm text-slate-500">{{ task.record.diagnosis.disclaimer }}</p>
-      </article>
-    </section>
-
-    <el-dialog v-model="open" title="确认全文诊断" width="min(760px, 92vw)" :close-on-click-modal="false">
-      <template v-if="!task?.record && retryPreview">
-        <p class="text-sm font-medium text-slate-700">重试将创建新的诊断任务，原任务状态保留不变。</p>
-        <p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p>
-        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
-        <p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p>
-        <p class="mt-1 text-sm text-slate-700">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
-        <p class="mt-3 text-sm text-slate-600">重试不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后使用“全文诊断”。</p>
-      </template>
-      <template v-else-if="!task?.record">
-        <p class="leading-6 text-slate-700">本次将发送当前结构化简历和未识别内容，接收服务：{{ selectedConfig?.base_url }}</p>
-        <p class="mt-2 text-sm leading-6 text-slate-600">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前简历诊断，不会写回当前简历。</p>
-        <p class="mt-4 text-sm font-medium text-slate-700">实际发送文本预览：</p>
-        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ refreshSnapshotPreview() }}</pre>
-        <el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox>
-        <p v-if="task?.status" class="mt-3 text-sm text-slate-600">任务状态：{{ task.status }}</p>
-        <p v-if="task?.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ task.error_category }}</p>
-      </template>
-      <template v-else>
-        <p class="text-sm text-slate-600">诊断记录已保存，独立于当前简历保存；当前简历不会被自动覆盖。</p>
-        <p class="mt-3 text-sm text-slate-700">三维证据、问题位置、优先级理由和建议已显示在页面下方。</p>
-      </template>
-      <template #footer>
-        <template v-if="retryPreview && !task?.record">
-          <el-button @click="cancelRetryPreview">返回</el-button>
-          <el-button type="primary" @click="confirmRetry">确认重试</el-button>
-        </template>
-        <template v-else-if="!task?.record && task">
-          <el-button v-if="task.status === 'failed'" type="primary" @click="openRetryPreview">重试</el-button>
-          <el-button @click="cancelTask">取消任务</el-button>
-        </template>
-        <template v-else>
-          <el-button @click="cancel">关闭</el-button>
-        </template>
-        <el-button v-if="!task?.record && !task && !retryPreview" type="primary" @click="confirm">确认并发送</el-button>
-      </template>
-    </el-dialog>
-  </main>
-</template>

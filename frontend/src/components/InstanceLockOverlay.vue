@@ -37,50 +37,53 @@ async function submitUnlock() {
 
 <template>
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+    class="lock-overlay"
     role="dialog"
     aria-modal="true"
     aria-labelledby="instance-lock-title"
     data-testid="instance-lock-overlay"
   >
-    <div class="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
-      <h2 id="instance-lock-title" class="text-lg font-semibold text-slate-800" data-testid="instance-lock-title">
-        实例已锁定
-      </h2>
-      <p class="mt-1 text-sm text-slate-500">
-        输入实例密码重新解锁。手动锁定、闲置超时和服务重启后，所有会话都需要重新解锁。
-      </p>
-      <form class="mt-4" @submit.prevent="submitUnlock">
-        <label class="block text-sm text-slate-700">
-          实例密码
-          <input
-            v-model="password"
-            type="password"
-            class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-slate-500 focus:outline-none"
-            autocomplete="current-password"
-            data-testid="unlock-password-input"
-            required
-          />
-        </label>
-        <p
-          v-if="error"
-          role="alert"
-          class="mt-2 text-sm text-red-600"
-          data-testid="unlock-error"
-        >
-          {{ error }}
+    <div class="dialog narrow" data-od-id="lock-overlay">
+      <div class="dialog-titlebar">
+        <h3 id="instance-lock-title" data-testid="instance-lock-title">实例已锁定</h3>
+      </div>
+      <div class="dialog-body">
+        <p class="small dim">
+          输入实例密码重新解锁。手动锁定、闲置超时和服务重启后，所有会话都需要重新解锁。
         </p>
+        <form id="instance-unlock-form" class="stack-sm" @submit.prevent="submitUnlock">
+          <label class="field field-label">
+            实例密码
+            <input
+              v-model="password"
+              type="password"
+              class="input"
+              autocomplete="current-password"
+              data-testid="unlock-password-input"
+              required
+            />
+          </label>
+          <p
+            v-if="error"
+            role="alert"
+            class="status-bar status-err"
+            data-testid="unlock-error"
+          >
+            {{ error }}
+          </p>
+        </form>
+        <DestroyInstancePanel @destroyed="password = ''; error = ''" />
+      </div>
+      <div class="dialog-foot">
         <button
           type="submit"
-          class="mt-3 w-full rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+          form="instance-unlock-form"
+          class="btn btn-primary btn-block"
           :disabled="busy || !password"
           data-testid="unlock-button"
         >
           {{ busy ? '解锁中…' : '解锁' }}
         </button>
-      </form>
-      <div class="mt-4 border-t border-slate-100 pt-3">
-        <DestroyInstancePanel @destroyed="password = ''; error = ''" />
       </div>
     </div>
   </div>

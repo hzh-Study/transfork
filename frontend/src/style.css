@@ -2,35 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #0f172a;
-  background: #f7faf9;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-body {
-  margin: 0;
-  min-width: 360px;
-  min-height: 100vh;
-}
+/* 全局基础由 design-system（tokens/components/overlays）承担，
+   在 main.ts 中于本文件之后加载并覆盖 Tailwind preflight。
+   此处仅保留少量应用级补充。 */
 
 #app {
   min-height: 100vh;
-}
-
-.el-card__header {
-  padding: 20px 22px !important;
-  border-bottom-color: #e2e8f0 !important;
-}
-
-.el-card__body {
-  padding: 22px !important;
-}
-
-.el-textarea__inner {
-  line-height: 1.7;
 }

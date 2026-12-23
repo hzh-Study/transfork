@@ -296,19 +296,19 @@ async function confirmDelete() {
 </script>
 
 <template>
-  <main data-testid="templates-view" class="mx-auto min-h-screen max-w-5xl px-5 py-12 sm:px-8">
-    <header class="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6">
-      <div>
-        <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-        <h1 class="text-3xl font-semibold tracking-tight text-slate-900">自定义模板</h1>
-        <p class="mt-2 max-w-3xl text-slate-600">
-          模板只保存优化规则、关键词偏好和表达风格，可被单个生成任务选择（一次任务最多一个）。模板不能执行脚本、访问网络或本地文件，也不影响诊断、匹配、ATS、风险检测与加密备份。
-        </p>
+  <div class="stack" data-testid="templates-view" data-od-id="page-templates">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / TEMPLATES</div>
+      <div class="row-between">
+        <h1>自定义模板</h1>
+        <div class="row">
+          <el-button data-testid="template-import-button" @click="pickImportFile">导入模板</el-button>
+          <el-button type="primary" data-testid="template-create-button" @click="beginCreate">新建模板</el-button>
+        </div>
       </div>
-      <div class="flex gap-2">
-        <el-button data-testid="template-import-button" @click="pickImportFile">导入模板</el-button>
-        <el-button type="primary" data-testid="template-create-button" @click="beginCreate">新建模板</el-button>
-      </div>
+      <p class="page-lead">
+        模板只保存优化规则、关键词偏好和表达风格，可被单个生成任务选择（一次任务最多一个）。模板不能执行脚本、访问网络或本地文件，也不影响诊断、匹配、ATS、风险检测与加密备份。
+      </p>
     </header>
 
     <input
@@ -320,54 +320,50 @@ async function confirmDelete() {
       @change="onFileSelected"
     />
 
-    <p v-if="status" role="status" data-testid="template-status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-      {{ status }}
-    </p>
-    <p v-if="error && !dialog" role="alert" data-testid="template-error" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+    <p v-if="status" role="status" class="status-bar status-ok" data-testid="template-status">{{ status }}</p>
+    <p v-if="error && !dialog" role="alert" class="status-bar status-err" data-testid="template-error">
       {{ error }}
     </p>
 
-    <section v-if="loading" class="py-12 text-center text-slate-500">正在读取模板…</section>
-    <section v-else-if="templates.length === 0" data-testid="template-empty" class="rounded-2xl border border-dashed border-slate-300 px-6 py-14 text-center text-slate-600">
+    <section v-if="loading" class="loading">正在读取模板</section>
+    <section v-else-if="templates.length === 0" class="empty" data-testid="template-empty">
       还没有自定义模板。新建或导入模板后，可在生成任务中选择应用。
     </section>
-    <section v-else class="space-y-4">
+    <section v-else class="stack-sm" data-od-id="list-templates">
       <article
         v-for="template in templates"
         :key="template.id"
         data-testid="template-card"
+        data-od-id="template-card"
         :aria-label="template.name"
-        class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+        class="list-row"
       >
-        <div class="flex flex-wrap items-start justify-between gap-4">
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <h2 class="text-lg font-semibold text-slate-900">{{ template.name }}</h2>
-              <span
-                data-testid="template-enabled-badge"
-                class="rounded-full px-3 py-1 text-xs font-medium"
-                :class="template.enabled ? 'bg-teal-50 text-teal-800' : 'bg-slate-100 text-slate-600'"
-              >
-                {{ template.enabled ? '已启用' : '未启用' }}
-              </span>
-              <span class="rounded-full bg-slate-50 px-3 py-1 text-xs text-slate-500">格式版本 {{ template.format_version }}</span>
-            </div>
-            <p class="mt-2 text-sm text-slate-600">
-              优化规则：{{ template.optimization_rules.length ? template.optimization_rules.join('；') : '（无）' }}
-            </p>
-            <p class="mt-1 text-sm text-slate-600">
-              关键词：{{ template.keyword_preferences.length ? template.keyword_preferences.join('、') : '（无）' }}
-            </p>
-            <p class="mt-1 text-sm text-slate-600">表达风格：{{ template.expression_style || '（无）' }}</p>
+        <div class="grow">
+          <div class="list-title">
+            <h2 style="font-size: var(--text-base); font-weight: 600; letter-spacing: -0.01em">
+              {{ template.name }}
+            </h2>
+            <span class="tag" data-testid="template-enabled-badge" :class="template.enabled ? 'tag-ok' : 'tag-noicon'">
+              {{ template.enabled ? '已启用' : '未启用' }}
+            </span>
+            <span class="xs muted mono">格式版本 {{ template.format_version }}</span>
           </div>
-          <div class="flex flex-wrap gap-2">
-            <el-button size="small" data-testid="template-toggle-button" @click="toggleEnabled(template)">
-              {{ template.enabled ? '禁用' : '启用' }}
-            </el-button>
-            <el-button size="small" data-testid="template-export-button" @click="beginExport(template)">导出</el-button>
-            <el-button size="small" data-testid="template-edit-button" @click="beginEdit(template)">编辑</el-button>
-            <el-button size="small" type="danger" plain data-testid="template-delete-button" @click="beginDelete(template)">删除</el-button>
-          </div>
+          <dl class="kv mt-2">
+            <dt>优化规则</dt>
+            <dd>{{ template.optimization_rules.length ? template.optimization_rules.join('；') : '（无）' }}</dd>
+            <dt>关键词</dt>
+            <dd>{{ template.keyword_preferences.length ? template.keyword_preferences.join('、') : '（无）' }}</dd>
+            <dt>表达风格</dt>
+            <dd>{{ template.expression_style || '（无）' }}</dd>
+          </dl>
+        </div>
+        <div class="list-actions">
+          <el-button size="small" data-testid="template-toggle-button" @click="toggleEnabled(template)">
+            {{ template.enabled ? '禁用' : '启用' }}
+          </el-button>
+          <el-button size="small" data-testid="template-export-button" @click="beginExport(template)">导出</el-button>
+          <el-button size="small" data-testid="template-edit-button" @click="beginEdit(template)">编辑</el-button>
+          <el-button size="small" type="danger" plain data-testid="template-delete-button" @click="beginDelete(template)">删除</el-button>
         </div>
       </article>
     </section>
@@ -379,74 +375,92 @@ async function confirmDelete() {
       :close-on-click-modal="false"
     >
       <template v-if="dialog === 'form'">
-        <label class="mb-1 block text-sm font-medium">模板名称</label>
-        <el-input v-model="form.name" data-testid="template-name-input" aria-label="模板名称" class="mb-4" placeholder="例如：互联网简洁风" />
-        <label class="mb-1 block text-sm font-medium">优化规则（每行一条）</label>
-        <el-input
-          v-model="rulesText"
-          data-testid="template-rules-input"
-          aria-label="优化规则"
-          type="textarea"
-          :rows="4"
-          class="mb-4"
-          placeholder="例如：&#10;保持要点简洁&#10;优先用动词开头"
-        />
-        <label class="mb-1 block text-sm font-medium">关键词偏好（每行一个）</label>
-        <el-input
-          v-model="keywordsText"
-          data-testid="template-keywords-input"
-          aria-label="关键词偏好"
-          type="textarea"
-          :rows="3"
-          class="mb-4"
-          placeholder="例如：用户增长"
-        />
-        <label class="mb-1 block text-sm font-medium">表达风格</label>
-        <el-input
-          v-model="form.expression_style"
-          data-testid="template-style-input"
-          aria-label="表达风格"
-          class="mb-2"
-          placeholder="例如：专业、简洁，避免夸张措辞"
-        />
-        <p class="text-xs text-slate-500">模板是纯数据：不能包含动态字段引用、脚本、网络地址或本地文件路径，也不能要求补造事实。</p>
+        <div class="field mb-4">
+          <label>模板名称</label>
+          <el-input v-model="form.name" data-testid="template-name-input" aria-label="模板名称" placeholder="例如：互联网简洁风" />
+        </div>
+        <div class="field mb-4">
+          <label>优化规则（每行一条）</label>
+          <el-input
+            v-model="rulesText"
+            data-testid="template-rules-input"
+            aria-label="优化规则"
+            type="textarea"
+            :rows="4"
+            placeholder="例如：&#10;保持要点简洁&#10;优先用动词开头"
+          />
+        </div>
+        <div class="field mb-4">
+          <label>关键词偏好（每行一个）</label>
+          <el-input
+            v-model="keywordsText"
+            data-testid="template-keywords-input"
+            aria-label="关键词偏好"
+            type="textarea"
+            :rows="3"
+            placeholder="例如：用户增长"
+          />
+        </div>
+        <div class="field">
+          <label>表达风格</label>
+          <el-input
+            v-model="form.expression_style"
+            data-testid="template-style-input"
+            aria-label="表达风格"
+            placeholder="例如：专业、简洁，避免夸张措辞"
+          />
+        </div>
+        <p class="xs muted mt-3">
+          模板是纯数据：不能包含动态字段引用、脚本、网络地址或本地文件路径，也不能要求补造事实。
+        </p>
       </template>
 
       <template v-else-if="dialog === 'sensitive'">
-        <p data-testid="template-sensitive-message" class="leading-6 text-slate-700">模板内容包含疑似敏感信息。模板可能被导出分享，请确认是否继续保存：</p>
-        <ul data-testid="template-sensitive-list" class="mt-3 list-disc space-y-2 pl-6 text-sm text-rose-800">
-          <li v-for="warning in pendingWarnings" :key="warning.code">{{ warning.message }}</li>
+        <p class="small" data-testid="template-sensitive-message">
+          模板内容包含疑似敏感信息。模板可能被导出分享，请确认是否继续保存：
+        </p>
+        <ul class="stack-sm mt-3" data-testid="template-sensitive-list">
+          <li v-for="warning in pendingWarnings" :key="warning.code" class="small" style="color: var(--danger)">
+            {{ warning.message }}
+          </li>
         </ul>
-        <p class="mt-3 text-xs text-slate-500">确认即表示你已知晓这些内容会随模板保存并可能进入导出文件。</p>
+        <p class="xs muted mt-3">确认即表示你已知晓这些内容会随模板保存并可能进入导出文件。</p>
       </template>
 
       <template v-else-if="dialog === 'conflict'">
-        <p data-testid="template-conflict-message" class="leading-6 text-slate-700">{{ conflictMessage }}</p>
-        <div data-testid="template-conflict-diff" class="mt-3 space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
+        <p class="small" data-testid="template-conflict-message">{{ conflictMessage }}</p>
+        <div class="panel-inner mt-3 stack-sm" data-testid="template-conflict-diff">
           <div v-for="entry in diffEntries(conflictDiff ?? {})" :key="entry.field">
-            <p class="font-medium text-amber-900">{{ entry.field }}</p>
-            <p class="text-slate-700">现有：{{ entry.oldValue }}</p>
-            <p class="text-slate-700">导入：{{ entry.newValue }}</p>
+            <p class="field-label">{{ entry.field }}</p>
+            <p class="small">现有：{{ entry.oldValue }}</p>
+            <p class="small">导入：{{ entry.newValue }}</p>
           </div>
         </div>
-        <label class="mb-1 mt-4 block text-sm font-medium">另存为的新名称</label>
-        <el-input v-model="newName" data-testid="template-new-name-input" aria-label="另存为的新名称" placeholder="输入一个不重复的名称" />
+        <div class="field mt-4">
+          <label>另存为的新名称</label>
+          <el-input
+            v-model="newName"
+            data-testid="template-new-name-input"
+            aria-label="另存为的新名称"
+            placeholder="输入一个不重复的名称"
+          />
+        </div>
       </template>
 
       <template v-else-if="dialog === 'export'">
-        <p data-testid="template-export-warning" class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+        <div class="status-bar status-warn" data-testid="template-export-warning">
           导出文件是外部文件，保存到本地后可能被其他人读取；请确认内容并自行保管。导出只包含模板定义，不含简历、职业档案、任务历史、模型地址或 API Key。
-        </p>
-        <pre data-testid="template-export-content" class="mt-3 max-h-72 overflow-auto rounded-xl bg-slate-50 p-4 text-xs text-slate-700">{{ exportPreview?.content }}</pre>
+        </div>
+        <pre class="pre mt-3" data-testid="template-export-content">{{ exportPreview?.content }}</pre>
       </template>
 
       <template v-else-if="dialog === 'delete'">
-        <p class="leading-6 text-slate-700">
-          确认永久删除模板“{{ pendingTemplate?.name }}”吗？已保存的模板快照不受影响，但该模板本身无法在应用内恢复。
-        </p>
+        <p class="small">确认永久删除模板“{{ pendingTemplate?.name }}”吗？已保存的模板快照不受影响，但该模板本身无法在应用内恢复。</p>
       </template>
 
-      <p v-if="error" role="alert" data-testid="template-dialog-error" class="mt-4 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{{ error }}</p>
+      <p v-if="error" role="alert" class="status-bar status-err mt-4" data-testid="template-dialog-error">
+        {{ error }}
+      </p>
       <template #footer>
         <template v-if="dialog === 'form'">
           <el-button @click="dialog = null">取消</el-button>
@@ -471,5 +485,5 @@ async function confirmDelete() {
         </template>
       </template>
     </el-dialog>
-  </main>
+  </div>
 </template>

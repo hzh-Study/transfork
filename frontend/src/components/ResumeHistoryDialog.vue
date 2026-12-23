@@ -52,87 +52,89 @@ async function confirmRestore() {
     :close-on-click-modal="false"
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <p class="mb-3 text-sm text-slate-600">
+    <p class="small dim mb-3">
       每次结构化简历实际写入（手动编辑、确认重解析、恢复）都会保存完整状态、时间和变更摘要；仅修改原始文本或版本元数据不会新增。恢复只替换结构化内容，不修改原始简历文本。
     </p>
-    <p v-if="historyStore.error" role="alert" class="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+    <p v-if="historyStore.error" role="alert" class="status-bar status-err mb-3">
       {{ historyStore.error }}
     </p>
-    <p v-if="historyStore.success" role="status" class="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+    <p v-if="historyStore.success" role="status" class="status-bar status-ok mb-3">
       {{ historyStore.success }}
     </p>
 
     <!-- 完整状态查看 -->
     <div v-if="historyStore.detail" data-testid="history-detail">
-      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p class="font-semibold text-slate-900">{{ historyStore.detail.summary }}</p>
-          <p class="mt-0.5 text-xs text-slate-500">
+      <div class="row-between mb-3">
+        <div class="grow">
+          <p class="small font-semibold">{{ historyStore.detail.summary }}</p>
+          <p class="xs muted mt-1">
             保存时间：{{ formatTime(historyStore.detail.created_at) }} · 结构版本 {{ historyStore.detail.structure_revision }}
           </p>
         </div>
         <el-button size="small" data-testid="history-back" @click="historyStore.backToList()">返回列表</el-button>
       </div>
-      <div class="max-h-[46vh] space-y-4 overflow-y-auto rounded-xl bg-slate-50 p-4">
-        <section v-for="section in historyStore.detail.state.sections" :key="`${section.order}-${section.type}`">
-          <h3 class="font-semibold text-slate-900">{{ section.title }}</h3>
-          <p v-for="(entry, index) in section.entries" :key="index" class="mt-1 whitespace-pre-wrap text-sm text-slate-700">
-            {{ entry }}
-          </p>
-          <p v-if="!section.entries.length" class="mt-1 text-sm text-slate-400">暂无条目</p>
-        </section>
-        <section v-for="(segment, index) in historyStore.detail.state.unrecognizedSegments" :key="`unrecognized-${index}`">
-          <h3 class="font-semibold text-amber-950">未识别内容</h3>
-          <p class="mt-1 whitespace-pre-wrap text-sm text-amber-950">{{ segment }}</p>
-        </section>
-      </div>
-      <div v-if="confirmingRestore" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-        恢复会用此历史状态整体替换当前结构化简历（模块、条目与未识别内容），不修改原始简历文本；恢复本身会新增一条修改历史。
-        <div class="mt-2 flex gap-2">
-          <el-button size="small" @click="confirmingRestore = false">取消</el-button>
-          <el-button
-            size="small"
-            type="primary"
-            data-testid="confirm-restore-history"
-            :loading="historyStore.restoring"
-            @click="confirmRestore"
-          >
-            确认恢复
-          </el-button>
+      <div class="panel-inner max-h-[46vh] overflow-y-auto">
+        <div class="stack-sm">
+          <section v-for="section in historyStore.detail.state.sections" :key="`${section.order}-${section.type}`">
+            <h3 class="small font-semibold">{{ section.title }}</h3>
+            <p v-for="(entry, index) in section.entries" :key="index" class="mt-1 small whitespace-pre-wrap">
+              {{ entry }}
+            </p>
+            <p v-if="!section.entries.length" class="mt-1 xs muted">暂无条目</p>
+          </section>
+          <section v-for="(segment, index) in historyStore.detail.state.unrecognizedSegments" :key="`unrecognized-${index}`">
+            <h3 class="small font-semibold">未识别内容</h3>
+            <p class="mt-1 small whitespace-pre-wrap">{{ segment }}</p>
+          </section>
         </div>
       </div>
-      <p v-else-if="restoreDisabled" role="status" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+      <div v-if="confirmingRestore" class="status-bar status-warn mt-3">
+        <div class="grow">
+          恢复会用此历史状态整体替换当前结构化简历（模块、条目与未识别内容），不修改原始简历文本；恢复本身会新增一条修改历史。
+          <div class="row mt-2">
+            <el-button size="small" @click="confirmingRestore = false">取消</el-button>
+            <el-button
+              size="small"
+              type="primary"
+              data-testid="confirm-restore-history"
+              :loading="historyStore.restoring"
+              @click="confirmRestore"
+            >
+              确认恢复
+            </el-button>
+          </div>
+        </div>
+      </div>
+      <p v-else-if="restoreDisabled" role="status" class="status-bar status-warn mt-3">
         {{ restoreHint || '当前不满足恢复条件。' }}
       </p>
     </div>
 
     <!-- 历史列表 -->
-    <div v-else-if="historyStore.loading" class="py-8 text-center text-sm text-slate-500">正在读取修改历史…</div>
-    <ul v-else-if="historyStore.entries.length" class="space-y-3" aria-label="修改历史列表" data-testid="history-list">
+    <div v-else-if="historyStore.loading" class="py-8 text-center xs muted">正在读取修改历史…</div>
+    <ul v-else-if="historyStore.entries.length" class="stack-sm" aria-label="修改历史列表" data-testid="history-list">
       <li
         v-for="entry in historyStore.entries"
         :key="entry.id"
-        class="rounded-xl border border-slate-200 p-3"
+        class="list-row"
         :data-testid="`history-item-${entry.id}`"
       >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-slate-900">{{ entry.summary }}</p>
-            <p class="mt-0.5 text-xs text-slate-500">
-              保存时间：{{ formatTime(entry.created_at) }} · 结构版本 {{ entry.structure_revision }}
-            </p>
-          </div>
-          <el-button
-            size="small"
-            :data-testid="`history-inspect-${entry.id}`"
-            @click="historyStore.inspect(entry.id)"
-          >
-            查看完整状态
-          </el-button>
+        <div class="grow">
+          <p class="small font-semibold">{{ entry.summary }}</p>
+          <p class="xs muted mt-1">
+            保存时间：{{ formatTime(entry.created_at) }} · 结构版本 {{ entry.structure_revision }}
+          </p>
         </div>
+        <el-button
+          size="small"
+          :data-testid="`history-inspect-${entry.id}`"
+          @click="historyStore.inspect(entry.id)"
+        >
+          查看完整状态
+        </el-button>
       </li>
     </ul>
-    <p v-else class="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+    <p v-else class="empty">
       暂无修改历史。手动编辑结构化简历、确认重解析或恢复历史后会出现。
     </p>
 

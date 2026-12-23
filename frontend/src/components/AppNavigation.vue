@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
 import { useJobTargetsStore } from '../stores/jobTargets'
 import type {
@@ -16,6 +16,16 @@ import { JOB_CATEGORIES } from '../domain/role-rules'
 const versionsStore = useResumeVersionsStore()
 const jobTargetsStore = useJobTargetsStore()
 const router = useRouter()
+const route = useRoute()
+
+/** 移动端侧边导航开合（<900px 时由顶栏 ≡ 按钮切换） */
+const sideOpen = ref(false)
+watch(
+  () => route.fullPath,
+  () => {
+    sideOpen.value = false
+  },
+)
 
 const versionsOpen = ref(false)
 const runningOpen = ref(false)
@@ -379,69 +389,93 @@ function targetJdPreview(target: JobTarget) {
 </script>
 
 <template>
-  <nav aria-label="主要导航" class="border-b border-slate-200 bg-white">
-    <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-5 py-3 sm:px-8">
-      <RouterLink to="/" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">简历</RouterLink>
-      <RouterLink
-        to="/career-profile"
-        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
-        data-testid="nav-career-profile"
+  <div class="app">
+    <!-- 顶栏：Apple 深色导航条 -->
+    <header class="topbar">
+      <button
+        class="btn btn-sm menu-toggle"
+        aria-label="打开导航菜单"
+        :aria-expanded="sideOpen"
+        @click="sideOpen = !sideOpen"
       >
-        职业档案
-      </RouterLink>
-      <RouterLink to="/diagnosis" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">全文诊断</RouterLink>
-      <RouterLink to="/matching" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位匹配</RouterLink>
-      <RouterLink to="/targeted-optimization" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">岗位定向优化</RouterLink>
-      <RouterLink
-        to="/job-documents"
-        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
-        data-testid="nav-job-documents"
-      >
-        求职文档
-      </RouterLink>
-      <RouterLink to="/ats" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">ATS 检测</RouterLink>
-      <RouterLink to="/risk" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-risk-check">风险检测</RouterLink>
-      <RouterLink to="/interview" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100" data-testid="nav-interview">面试准备</RouterLink>
-      <RouterLink to="/results" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">结果记录</RouterLink>
-      <RouterLink
-        to="/identity"
-        class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100"
-        data-testid="nav-identity"
-      >
-        身份资料
-      </RouterLink>
-      <RouterLink to="/settings/models" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模型配置</RouterLink>
-      <RouterLink to="/settings/templates" data-testid="templates-nav" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">模板</RouterLink>
-      <RouterLink to="/settings/instance" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">实例设置</RouterLink>
-      <RouterLink to="/settings/backup" class="rounded-lg px-3 py-2 text-sm text-slate-700 hover:bg-slate-100">备份与恢复</RouterLink>
-      <div class="ml-auto flex items-center gap-2">
-        <el-badge :value="versionsStore.runningTasks.length" :hidden="versionsStore.runningTasks.length === 0" :max="99">
-          <el-button size="small" aria-label="跨版本运行任务" data-testid="running-tasks-button" @click="openRunning">
-            运行中任务
-          </el-button>
-        </el-badge>
-        <el-button
-          size="small"
+        ≡
+      </button>
+      <div class="brand">
+        <span class="brand-logo">OFFRESUME</span>
+        <span class="brand-sub">离简AI</span>
+      </div>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-pills">
+        <button
+          class="btn btn-sm pill-optional"
+          aria-label="跨版本运行任务"
+          data-testid="running-tasks-button"
+          @click="openRunning"
+        >
+          运行中任务 <span class="mono">{{ versionsStore.runningTasks.length }}</span>
+        </button>
+        <button
+          class="btn btn-sm pill-optional"
           aria-label="打开岗位目标管理"
           data-testid="job-targets-button"
           @click="openJobTargets"
         >
           岗位目标
-        </el-button>
-        <el-button
-          size="small"
+        </button>
+        <button
+          class="btn btn-sm"
           aria-label="打开简历版本管理"
           data-testid="versions-button"
           @click="openVersions"
         >
           当前版本：{{ selectedName }}
-        </el-button>
+        </button>
       </div>
+    </header>
+
+    <div class="layout">
+      <!-- 侧边导航 -->
+      <nav class="side" aria-label="页面导航" :class="{ open: sideOpen }">
+        <div class="nav-group">
+          <div class="nav-group-title">QUEST / 求职流程</div>
+          <RouterLink class="nav-item" to="/" data-testid="nav-resume" exact-active-class="active">简历<span class="nav-key">01</span></RouterLink>
+          <RouterLink class="nav-item" to="/career-profile" data-testid="nav-career-profile" exact-active-class="active">职业档案<span class="nav-key">02</span></RouterLink>
+          <RouterLink class="nav-item" to="/identity" data-testid="nav-identity" exact-active-class="active">身份资料<span class="nav-key">03</span></RouterLink>
+          <RouterLink class="nav-item" to="/diagnosis" data-testid="nav-diagnosis" exact-active-class="active">全文诊断<span class="nav-key">04</span></RouterLink>
+          <RouterLink class="nav-item" to="/matching" data-testid="nav-matching" exact-active-class="active">岗位匹配<span class="nav-key">05</span></RouterLink>
+          <RouterLink class="nav-item" to="/targeted-optimization" data-testid="nav-targeted-optimization" exact-active-class="active">岗位定向优化<span class="nav-key">06</span></RouterLink>
+          <RouterLink class="nav-item" to="/interview" data-testid="nav-interview" exact-active-class="active">面试准备<span class="nav-key">07</span></RouterLink>
+          <RouterLink class="nav-item" to="/job-documents" data-testid="nav-job-documents" exact-active-class="active">求职文档<span class="nav-key">08</span></RouterLink>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-title">CHECK / 检查</div>
+          <RouterLink class="nav-item" to="/ats" data-testid="nav-ats" exact-active-class="active">ATS 检测<span class="nav-key">09</span></RouterLink>
+          <RouterLink class="nav-item" to="/risk" data-testid="nav-risk-check" exact-active-class="active">风险检测<span class="nav-key">10</span></RouterLink>
+          <RouterLink class="nav-item" to="/results" data-testid="nav-results" exact-active-class="active">结果记录<span class="nav-key">11</span></RouterLink>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-title">SYSTEM / 设置</div>
+          <RouterLink class="nav-item" to="/settings/models" data-testid="nav-models" exact-active-class="active">模型配置<span class="nav-key">12</span></RouterLink>
+          <RouterLink class="nav-item" to="/settings/templates" data-testid="templates-nav" exact-active-class="active">自定义模板<span class="nav-key">13</span></RouterLink>
+          <RouterLink class="nav-item" to="/settings/instance" data-testid="nav-instance" exact-active-class="active">实例设置<span class="nav-key">14</span></RouterLink>
+          <RouterLink class="nav-item" to="/settings/backup" data-testid="nav-backup" exact-active-class="active">备份与恢复<span class="nav-key">15</span></RouterLink>
+        </div>
+
+        <p class="xs muted" style="margin-top: 24px; padding: 0 8px; line-height: 1.7">
+          OffResume · 本地结构化简历工作台<br />数据保存在本机实例数据库
+        </p>
+      </nav>
+      <div v-if="sideOpen" class="side-backdrop" @click="sideOpen = false"></div>
+
+      <!-- 页面内容 -->
+      <main class="main">
+        <p v-if="versionsStore.error" role="alert" class="status-bar status-err mb-4">
+          {{ versionsStore.error }}
+        </p>
+        <slot />
+      </main>
     </div>
-    <p v-if="versionsStore.error" role="alert" class="mx-auto max-w-6xl px-5 pb-2 text-xs text-rose-600 sm:px-8">
-      {{ versionsStore.error }}
-    </p>
-  </nav>
+  </div>
 
   <el-dialog v-model="versionsOpen" title="简历版本" width="min(760px, 94vw)" :close-on-click-modal="false">
     <p class="mb-3 text-sm text-slate-600">版本按最近更新时间倒序。切换只影响后续操作，既有任务和记录仍归属创建时的版本。</p>

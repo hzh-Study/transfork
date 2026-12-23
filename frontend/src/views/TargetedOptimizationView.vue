@@ -251,74 +251,88 @@ function staleLabel(record: TargetedRecord): string {
 </script>
 
 <template>
-  <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-8 border-b border-slate-200 pb-6">
-      <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-      <h1 class="text-3xl font-semibold tracking-tight text-slate-900">岗位定向优化</h1>
-      <p class="mt-2 max-w-3xl text-slate-600">
+  <div class="stack" data-od-id="page-targeted-optimization">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / TARGETED OPTIMIZATION</div>
+      <h1>岗位定向优化</h1>
+      <p class="page-lead">
         针对已保存岗位目标（JD）生成定向优化建议：发送当前结构化简历、未识别内容与所选 JD，优先按 JD 调整经历展示与内容重点。无需先做匹配；建议必须逐条确认后才写入当前简历版本。
       </p>
-      <p class="mt-4 text-sm text-slate-500">
+      <p class="page-note">
         缺失关键词与技能只作为待核实建议出现，不会直接写入简历；不同岗位目标的记录相互独立，可按目标筛选。
       </p>
     </header>
 
-    <p v-if="status" role="status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{{ status }}</p>
-    <p v-if="error" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ error }}</p>
+    <div v-if="status" role="status" class="status-bar status-ok">{{ status }}</div>
+    <div v-if="error" role="alert" class="status-bar status-err">{{ error }}</div>
 
-    <section v-if="!store.loading" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 class="text-lg font-semibold text-slate-900">发起岗位定向优化</h2>
-          <p class="mt-1 text-sm text-slate-600">接收服务：{{ selectedConfig?.base_url || '尚未选择模型配置' }}</p>
-          <p class="mt-1 text-sm text-slate-600">发送范围：当前结构化简历、未识别内容、所选岗位目标（JD），以及按本次请求选择的直接身份信息。</p>
-          <p class="mt-1 text-sm text-slate-600">
-            已选岗位目标：{{ selectedTarget ? `${selectedTarget.position_name}${selectedTarget.company ? `（${selectedTarget.company}）` : ''}` : '尚未选择' }}
-          </p>
-          <p class="mt-1 text-sm text-slate-600">岗位类别：{{ optimizationCategory }} · 优化强度：{{ optimizationStrength }}（发起对话框中可单次覆盖）</p>
-        </div>
-        <el-button type="primary" data-testid="start-targeted-button" :disabled="!canStart" @click="begin">发起定向优化</el-button>
+    <section v-if="!store.loading" class="panel" data-od-id="panel-targeted-start">
+      <div class="panel-head">
+        <h2>发起岗位定向优化</h2>
       </div>
-      <p v-if="startHint" class="mt-3 text-sm text-slate-500">{{ startHint }}</p>
-      <p class="mt-3 text-sm text-slate-500">匹配分析是可选辅助；直接发起定向优化不要求已有匹配记录。</p>
-      <p v-if="records.length" class="mt-2 text-sm text-slate-500">已有 {{ records.length }} 条独立定向优化记录；不同岗位目标的结果互不覆盖。</p>
+      <div class="panel-body stack-sm">
+        <dl class="kv">
+          <dt>接收服务</dt><dd class="mono">{{ selectedConfig?.base_url || '尚未选择模型配置' }}</dd>
+          <dt>发送范围</dt><dd>当前结构化简历、未识别内容、所选岗位目标（JD），以及按本次请求选择的直接身份信息。</dd>
+          <dt>已选岗位目标：</dt><dd><span v-if="selectedTarget" class="tag tag-accent">{{ `${selectedTarget.position_name}${selectedTarget.company ? `（${selectedTarget.company}）` : ''}` }}</span><span v-else>尚未选择</span></dd>
+          <dt>参数</dt><dd>岗位类别：{{ optimizationCategory }} · 优化强度：{{ optimizationStrength }}（发起对话框中可单次覆盖）</dd>
+        </dl>
+        <p v-if="startHint" class="xs muted">{{ startHint }}</p>
+        <p class="xs muted">匹配分析是可选辅助；直接发起定向优化不要求已有匹配记录。</p>
+        <div class="row-between">
+          <span v-if="records.length" class="xs muted">已有 {{ records.length }} 条独立定向优化记录；不同岗位目标的结果互不覆盖。</span>
+          <el-button type="primary" data-testid="start-targeted-button" :disabled="!canStart" @click="begin">发起定向优化</el-button>
+        </div>
+      </div>
     </section>
 
-    <section v-if="task?.record" aria-label="定向优化结果" class="mb-8 space-y-6">
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <h2 class="text-lg font-semibold text-slate-900">定向优化结果 · {{ task.record.target_snapshot.position_name }}</h2>
+    <section v-if="task?.record" aria-label="定向优化结果" class="stack" data-od-id="panel-targeted-result">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>定向优化结果 · {{ task.record.target_snapshot.position_name }}</h2>
           <el-button size="small" @click="recover">恢复最近任务</el-button>
         </div>
-        <p class="mt-2 text-sm text-slate-600">建议已进入逐条确认流程；只有接受或编辑后的内容才会写入当前简历版本并生成修改历史。</p>
-        <h3 class="mt-4 text-sm font-semibold text-slate-700">缺失关键词（仅作建议，需核实后经确认流程写入）</h3>
-        <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-          <li v-for="item in task.record.output.missing_keywords" :key="`kw-${item}`" data-testid="targeted-missing-keyword">{{ item }}</li>
-          <li v-if="!task.record.output.missing_keywords.length" class="text-slate-400">无</li>
-        </ul>
-        <h3 class="mt-3 text-sm font-semibold text-slate-700">缺失硬技能（仅作建议）</h3>
-        <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-          <li v-for="item in task.record.output.missing_skills" :key="`skill-${item}`">{{ item }}</li>
-          <li v-if="!task.record.output.missing_skills.length" class="text-slate-400">无</li>
-        </ul>
-        <pre class="mt-4 max-h-80 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap" data-testid="targeted-output-text">{{ task.record.output.resume_text }}</pre>
-        <div class="mt-4">
-          <el-button type="primary" data-testid="open-suggestion-review" @click="showSuggestionReview = true">
-            确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）
-          </el-button>
+        <div class="panel-body stack">
+          <p class="small dim">建议已进入逐条确认流程；只有接受或编辑后的内容才会写入当前简历版本并生成修改历史。</p>
+          <div class="grid-2">
+            <div class="panel-inner">
+              <div class="field-label mb-2">缺失关键词（仅作建议，需核实后经确认流程写入）</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.output.missing_keywords" :key="`kw-${item}`" class="warn-bullet" data-testid="targeted-missing-keyword">{{ item }}</li>
+                <li v-if="!task.record.output.missing_keywords.length" class="muted">无</li>
+              </ul>
+            </div>
+            <div class="panel-inner">
+              <div class="field-label mb-2">缺失硬技能（仅作建议）</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.output.missing_skills" :key="`skill-${item}`" class="warn-bullet">{{ item }}</li>
+                <li v-if="!task.record.output.missing_skills.length" class="muted">无</li>
+              </ul>
+            </div>
+          </div>
+          <div>
+            <div class="field-label mb-2">优化后全文</div>
+            <pre class="pre cn" data-testid="targeted-output-text">{{ task.record.output.resume_text }}</pre>
+          </div>
+          <div class="row">
+            <el-button type="primary" data-testid="open-suggestion-review" @click="showSuggestionReview = true">
+              确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）
+            </el-button>
+          </div>
         </div>
-      </article>
+      </div>
     </section>
 
-    <section class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <h2 class="text-lg font-semibold text-slate-900">定向优化记录</h2>
-        <div class="flex items-center gap-2">
-          <label class="text-sm text-slate-600" for="targeted-target-filter">按岗位目标筛选</label>
+    <section class="panel" data-od-id="panel-targeted-records">
+      <div class="panel-head">
+        <h2>定向优化记录</h2>
+        <div class="row">
+          <label class="xs muted" for="targeted-target-filter">按岗位目标筛选</label>
           <select
             id="targeted-target-filter"
             v-model="targetFilter"
-            class="rounded-lg border border-slate-300 px-2 py-1 text-sm"
+            class="select"
+            style="width: auto; min-height: 36px"
             aria-label="按岗位目标筛选定向优化记录"
             data-testid="targeted-target-filter"
             @change="refreshRecords"
@@ -328,73 +342,63 @@ function staleLabel(record: TargetedRecord): string {
           </select>
         </div>
       </div>
-      <p v-if="!filteredRecords.length" class="mt-4 text-sm text-slate-500">尚无定向优化记录。</p>
-      <ul v-else class="mt-4 space-y-3" aria-label="定向优化记录列表">
-        <li v-for="record in filteredRecords" :key="record.id" class="rounded-xl border border-slate-200 p-4" data-testid="targeted-record-item">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p class="text-xs font-medium text-slate-500">
-                {{ record.created_at.slice(0, 19).replace('T', ' ') }}
-                <span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span>
-              </p>
-              <h3 class="mt-1 font-semibold text-slate-900">{{ record.target_snapshot.position_name }}</h3>
-              <p class="mt-1 text-sm text-slate-600">
-                原始文本版本 {{ record.raw_revision }} · 缺失关键词 {{ record.output.missing_keywords.length }} 个
-                · 待确认建议 {{ record.suggestions.filter((item) => item.state === 'pending').length }} 条
-              </p>
+      <div class="panel-body">
+        <p v-if="!filteredRecords.length" class="empty">尚无定向优化记录。</p>
+        <ul v-else aria-label="定向优化记录列表">
+          <li v-for="record in filteredRecords" :key="record.id" class="list-row" data-testid="targeted-record-item">
+            <div class="grow">
+              <div class="list-meta">{{ record.created_at.slice(0, 19).replace('T', ' ') }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></div>
+              <div class="list-title">
+                <span>{{ record.target_snapshot.position_name }}</span>
+                <span v-if="staleLabel(record)" class="tag tag-warn" data-testid="targeted-record-stale">{{ staleLabel(record) }}</span>
+              </div>
+              <div class="small dim">原始文本版本 {{ record.raw_revision }} · 缺失关键词 {{ record.output.missing_keywords.length }} 个 · 待确认建议 {{ record.suggestions.filter((item) => item.state === 'pending').length }} 条</div>
             </div>
-            <span
-              v-if="staleLabel(record)"
-              class="rounded-full bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800"
-              data-testid="targeted-record-stale"
-            >{{ staleLabel(record) }}</span>
-          </div>
-        </li>
-      </ul>
-      <p class="mt-4 text-sm text-slate-500">定向优化记录与匹配记录相互独立；不提供跳过建议确认的「一键套用」。</p>
+          </li>
+        </ul>
+        <p class="xs muted mt-3">定向优化记录与匹配记录相互独立；不提供跳过建议确认的「一键套用」。</p>
+      </div>
     </section>
 
     <el-dialog v-model="open" title="确认岗位定向优化" width="min(760px, 92vw)" :close-on-click-modal="false">
       <template v-if="!task?.record && retryPreview">
-        <p class="text-sm font-medium text-slate-700">重试将创建新的定向优化任务，原任务状态保留不变。</p>
-        <p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p>
-        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
-        <p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p>
-        <p class="mt-1 text-sm text-slate-700">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
-        <p class="mt-3 text-sm text-slate-600">重试继续绑定原简历版本、岗位目标与类别/强度参数，不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后重新发起定向优化。</p>
+        <p class="small dim">重试将创建新的定向优化任务，原任务状态保留不变。</p>
+        <p class="mt-3 small dim">重试使用的输入（来自原任务快照）：</p>
+        <pre class="pre mt-2">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
+        <p class="mt-3 small dim">重试使用的模型配置（当前选定）：</p>
+        <p class="mt-1 small dim">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
+        <p class="mt-3 small dim">重试继续绑定原简历版本、岗位目标与类别/强度参数，不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后重新发起定向优化。</p>
       </template>
       <template v-else-if="!task?.record">
-        <p class="leading-6 text-slate-700">
-          本次将发送当前结构化简历、未识别内容与所选岗位目标（{{ selectedTarget?.position_name }}），接收服务：{{ selectedConfig?.base_url }}
-        </p>
-        <p class="mt-2 text-sm leading-6 text-slate-600">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前岗位定向优化，不会自动写回当前简历；结果需逐条确认。</p>
-        <div class="mt-4 grid gap-3 sm:grid-cols-2" data-testid="targeted-rules">
-          <div>
-            <label class="mb-1 block text-sm font-medium" for="targeted-category">岗位类别</label>
+        <p class="small dim">本次将发送当前结构化简历、未识别内容与所选岗位目标（{{ selectedTarget?.position_name }}），接收服务：{{ selectedConfig?.base_url }}</p>
+        <p class="mt-2 small muted">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前岗位定向优化，不会自动写回当前简历；结果需逐条确认。</p>
+        <div class="grid-2 mt-3" data-testid="targeted-rules">
+          <div class="field">
+            <label for="targeted-category">岗位类别</label>
             <el-select id="targeted-category" v-model="optimizationCategory" class="w-full" aria-label="岗位类别" data-testid="targeted-category">
               <el-option v-for="category in JOB_CATEGORIES" :key="category" :label="category" :value="category" />
             </el-select>
-            <p class="mt-1 text-xs text-slate-500">默认取版本默认类别（当前：{{ versionDefaultCategory }}）；本次选择只作用于该任务，不改版本默认值。</p>
+            <p class="field-hint">默认取版本默认类别（当前：{{ versionDefaultCategory }}）；本次选择只作用于该任务，不改版本默认值。</p>
           </div>
-          <div>
-            <label class="mb-1 block text-sm font-medium" for="targeted-strength">优化强度</label>
+          <div class="field">
+            <label for="targeted-strength">优化强度</label>
             <el-select id="targeted-strength" v-model="optimizationStrength" class="w-full" aria-label="优化强度" data-testid="targeted-strength">
               <el-option v-for="item in OPTIMIZATION_STRENGTHS" :key="item" :label="item" :value="item" />
             </el-select>
-            <p class="mt-1 text-xs text-slate-500">{{ strengthHint(optimizationStrength) }}；默认中度。</p>
+            <p class="field-hint">{{ strengthHint(optimizationStrength) }}；默认中度。</p>
           </div>
         </div>
-        <p class="mt-2 text-xs text-slate-500" data-testid="targeted-role-rule-scope-note">{{ ROLE_RULE_SCOPE_NOTE }}</p>
-        <p class="mt-4 text-sm font-medium text-slate-700">实际发送文本预览：</p>
-        <p v-if="previewLoading" class="mt-2 text-sm text-slate-500">正在读取最终发送预览…</p>
-        <pre v-else class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ finalPreview }}</pre>
+        <p class="mt-2 xs muted" data-testid="targeted-role-rule-scope-note">{{ ROLE_RULE_SCOPE_NOTE }}</p>
+        <p class="mt-3 field-label">实际发送文本预览：</p>
+        <p v-if="previewLoading" class="mt-2 small muted">正在读取最终发送预览…</p>
+        <pre v-else class="pre mt-2">{{ finalPreview }}</pre>
         <el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox>
-        <p v-if="task?.status" class="mt-3 text-sm text-slate-600">任务状态：{{ task.status }}</p>
-        <p v-if="task?.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ task.error_category }}</p>
+        <p v-if="task?.status" class="mt-3 small dim">任务状态：{{ task.status }}</p>
+        <p v-if="task?.error_category" role="alert" class="mt-3 small" style="color: var(--danger)">{{ task.error_category }}</p>
       </template>
       <template v-else>
-        <p class="text-sm text-slate-600">岗位定向优化记录已保存，独立于当前简历内容与匹配记录；当前简历不会被自动覆盖。</p>
-        <p class="mt-3 text-sm text-slate-700">优化后的简历文本与缺失关键词建议已显示在页面上方；请在「确认 AI 建议」中逐条接受、编辑或拒绝后才会写入。</p>
+        <p class="small dim">岗位定向优化记录已保存，独立于当前简历内容与匹配记录；当前简历不会被自动覆盖。</p>
+        <p class="mt-3 small dim">优化后的简历文本与缺失关键词建议已显示在页面上方；请在「确认 AI 建议」中逐条接受、编辑或拒绝后才会写入。</p>
       </template>
       <template #footer>
         <template v-if="retryPreview && !task?.record">
@@ -421,5 +425,5 @@ function staleLabel(record: TargetedRecord): string {
     </el-dialog>
 
     <SuggestionReviewDialog v-model="showSuggestionReview" />
-  </main>
+  </div>
 </template>

@@ -239,113 +239,131 @@ function staleLabel(record: MatchingRecord): string {
 </script>
 
 <template>
-  <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-8 border-b border-slate-200 pb-6">
-      <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-      <h1 class="text-3xl font-semibold tracking-tight text-slate-900">岗位匹配</h1>
-      <p class="mt-2 max-w-3xl text-slate-600">
+  <div class="stack" data-od-id="page-matching">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / JD MATCHING</div>
+      <h1>岗位匹配</h1>
+      <p class="page-lead">
         使用你配置的模型服务，比较当前结构化简历与所选岗位目标（JD）。匹配是辅助判断，不预测招聘或录用结果；匹配分析可选，不使用其他功能前无需先匹配。
       </p>
-      <p class="mt-4 text-sm text-slate-500">
+      <p class="page-note">
         评分维度：关键词匹配、经历匹配、技能匹配，各 0–100 分，综合分为算术平均；任一维信息不足时不计算综合分，缺少岗位要求列为未匹配。
       </p>
     </header>
 
-    <p v-if="status" role="status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{{ status }}</p>
-    <p v-if="error" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ error }}</p>
+    <div v-if="status" role="status" class="status-bar status-ok">{{ status }}</div>
+    <div v-if="error" role="alert" class="status-bar status-err">{{ error }}</div>
 
-    <section v-if="!store.loading" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 class="text-lg font-semibold text-slate-900">发起岗位匹配</h2>
-          <p class="mt-1 text-sm text-slate-600">接收服务：{{ selectedConfig?.base_url || '尚未选择模型配置' }}</p>
-          <p class="mt-1 text-sm text-slate-600">发送范围：当前结构化简历、未识别内容、所选岗位目标（JD），以及按本次请求选择的直接身份信息。</p>
-          <p class="mt-1 text-sm text-slate-600">
-            已选岗位目标：{{ selectedTarget ? `${selectedTarget.position_name}${selectedTarget.company ? `（${selectedTarget.company}）` : ''}` : '尚未选择' }}
-          </p>
-        </div>
-        <el-button type="primary" data-testid="start-matching-button" :disabled="!canStart" @click="begin">发起匹配分析</el-button>
+    <section v-if="!store.loading" class="panel" data-od-id="panel-matching-start">
+      <div class="panel-head">
+        <h2>发起岗位匹配</h2>
       </div>
-      <p v-if="startHint" class="mt-3 text-sm text-slate-500">{{ startHint }}</p>
-      <p v-if="records.length" class="mt-4 text-sm text-slate-500">已有 {{ records.length }} 条独立匹配记录；匹配记录不会覆盖当前简历或其他岗位的结果。</p>
+      <div class="panel-body stack-sm">
+        <dl class="kv">
+          <dt>接收服务</dt><dd class="mono">{{ selectedConfig?.base_url || '尚未选择模型配置' }}</dd>
+          <dt>发送范围</dt><dd>当前结构化简历、未识别内容、所选岗位目标（JD），以及按本次请求选择的直接身份信息。</dd>
+          <dt>已选岗位目标：</dt><dd><span v-if="selectedTarget" class="tag tag-accent">{{ `${selectedTarget.position_name}${selectedTarget.company ? `（${selectedTarget.company}）` : ''}` }}</span><span v-else>尚未选择</span></dd>
+        </dl>
+        <p v-if="startHint" class="xs muted">{{ startHint }}</p>
+        <div class="row-between">
+          <span v-if="records.length" class="xs muted">已有 {{ records.length }} 条独立匹配记录；匹配记录不会覆盖当前简历或其他岗位的结果。</span>
+          <el-button type="primary" data-testid="start-matching-button" :disabled="!canStart" @click="begin">发起匹配分析</el-button>
+        </div>
+      </div>
     </section>
 
-    <section v-if="task?.record?.matching" aria-label="匹配结果" class="space-y-6">
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <h2 class="text-lg font-semibold text-slate-900">匹配结果</h2>
+    <section v-if="task?.record?.matching" aria-label="匹配结果" class="stack" data-od-id="panel-matching-result">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>匹配结果</h2>
           <el-button size="small" @click="recover">恢复最近匹配任务</el-button>
         </div>
-        <p v-if="overallIsValid && expectedOverall !== null" class="mt-4 text-2xl font-semibold text-teal-800">综合分：{{ expectedOverall }}</p>
-        <p v-else class="mt-4 text-lg font-semibold text-slate-800">{{ overallIsValid ? '综合分：信息不足，不计算' : '综合分：匹配结果不符合既定规则，不显示' }}</p>
-        <p class="mt-1 text-sm text-slate-500">综合分是三个维度分数的算术平均值；任一维度信息不足时不计算。</p>
-        <div class="mt-5 grid gap-4 md:grid-cols-3">
-          <article v-for="dimension in task.record.matching.dimensions" :key="dimension.key" class="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <h3 class="font-semibold text-slate-900">{{ dimension.name }}</h3>
-            <p v-if="dimension.status === 'insufficient' || dimension.score === null" class="mt-2 font-medium text-amber-800">信息不足</p>
-            <p v-else class="mt-2 text-2xl font-semibold text-teal-800">{{ dimension.score }}</p>
-            <h4 class="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">JD 证据</h4>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm leading-6 text-slate-700">
-              <li v-for="(item, index) in dimension.jd_evidence" :key="`jd-${index}`">{{ item }}</li>
-              <li v-if="!dimension.jd_evidence.length" class="text-slate-400">无</li>
-            </ul>
-            <h4 class="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">简历证据</h4>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm leading-6 text-slate-700">
-              <li v-for="(item, index) in dimension.resume_evidence" :key="`resume-${index}`">{{ item }}</li>
-              <li v-if="!dimension.resume_evidence.length" class="text-slate-400">无</li>
-            </ul>
-            <h4 class="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">判断依据</h4>
-            <p class="mt-1 text-sm leading-6 text-slate-600">{{ dimension.basis }}</p>
-          </article>
+        <div class="panel-body stack">
+          <div class="row-between">
+            <div class="hero-score">
+              <template v-if="overallIsValid && expectedOverall !== null">
+                <span class="label">综合分：</span><span class="value">{{ expectedOverall }}</span>
+              </template>
+              <span v-else class="value text-val">{{ overallIsValid ? '综合分：信息不足，不计算' : '综合分：匹配结果不符合既定规则，不显示' }}</span>
+            </div>
+            <span class="tag tag-accent">{{ task.record.target_snapshot.position_name }}</span>
+          </div>
+          <p class="xs muted">综合分是三个维度分数的算术平均值；任一维度信息不足时不计算。</p>
+          <div class="grid-3">
+            <article v-for="dimension in task.record.matching.dimensions" :key="dimension.key" class="stat">
+              <div class="stat-name"><span>{{ dimension.name }}</span></div>
+              <p v-if="dimension.status === 'insufficient' || dimension.score === null" class="stat-value text-val">信息不足</p>
+              <p v-else class="stat-value">{{ dimension.score }}</p>
+              <div class="field-label">JD 证据</div>
+              <ul class="stat-evidence">
+                <li v-for="(item, index) in dimension.jd_evidence" :key="`jd-${index}`">{{ item }}</li>
+                <li v-if="!dimension.jd_evidence.length" class="muted">无</li>
+              </ul>
+              <div class="field-label">简历证据</div>
+              <ul class="stat-evidence">
+                <li v-for="(item, index) in dimension.resume_evidence" :key="`resume-${index}`">{{ item }}</li>
+                <li v-if="!dimension.resume_evidence.length" class="muted">无</li>
+              </ul>
+              <div class="field-label">判断依据</div>
+              <p class="xs muted">{{ dimension.basis }}</p>
+            </article>
+          </div>
         </div>
-      </article>
+      </div>
 
-      <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 class="text-lg font-semibold text-slate-900">关键词与硬技能</h2>
-        <div class="mt-4 grid gap-4 md:grid-cols-2">
-          <div>
-            <h3 class="text-sm font-semibold text-slate-700">已匹配关键词</h3>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-              <li v-for="item in task.record.matching.matched_keywords" :key="item.term">{{ item.term }} — 简历证据：{{ item.resume_evidence }}</li>
-              <li v-if="!task.record.matching.matched_keywords.length" class="text-slate-400">无</li>
-            </ul>
-            <h3 class="mt-4 text-sm font-semibold text-slate-700">缺失关键词</h3>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-              <li v-for="item in task.record.matching.missing_keywords" :key="item">{{ item }}</li>
-              <li v-if="!task.record.matching.missing_keywords.length" class="text-slate-400">无</li>
-            </ul>
-          </div>
-          <div>
-            <h3 class="text-sm font-semibold text-slate-700">已匹配硬技能</h3>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-              <li v-for="item in task.record.matching.matched_skills" :key="item.term">{{ item.term }} — 简历证据：{{ item.resume_evidence }}</li>
-              <li v-if="!task.record.matching.matched_skills.length" class="text-slate-400">无</li>
-            </ul>
-            <h3 class="mt-4 text-sm font-semibold text-slate-700">缺失硬技能</h3>
-            <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-              <li v-for="item in task.record.matching.missing_skills" :key="item">{{ item }}</li>
-              <li v-if="!task.record.matching.missing_skills.length" class="text-slate-400">无</li>
-            </ul>
-          </div>
+      <div class="panel" data-od-id="panel-matching-keywords">
+        <div class="panel-head">
+          <h2>关键词与硬技能</h2>
         </div>
-        <h3 class="mt-4 text-sm font-semibold text-slate-700">未匹配的岗位要求</h3>
-        <ul class="mt-1 list-disc space-y-1 pl-4 text-sm text-slate-700">
-          <li v-for="item in task.record.matching.missing_requirements" :key="item">{{ item }}</li>
-          <li v-if="!task.record.matching.missing_requirements.length" class="text-slate-400">无</li>
-        </ul>
-        <p class="mt-4 text-sm text-slate-500">{{ task.record.matching.disclaimer || '匹配分析是辅助判断，不预测招聘或录用结果。' }}</p>
-      </article>
+        <div class="panel-body">
+          <div class="grid-2">
+            <div class="panel-inner">
+              <div class="field-label mb-2">已匹配关键词</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.matching.matched_keywords" :key="item.term">{{ item.term }} — 简历证据：{{ item.resume_evidence }}</li>
+                <li v-if="!task.record.matching.matched_keywords.length" class="muted">无</li>
+              </ul>
+              <div class="field-label mb-2 mt-3">缺失关键词</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.matching.missing_keywords" :key="item" class="warn-bullet">{{ item }}</li>
+                <li v-if="!task.record.matching.missing_keywords.length" class="muted">无</li>
+              </ul>
+            </div>
+            <div class="panel-inner">
+              <div class="field-label mb-2">已匹配硬技能</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.matching.matched_skills" :key="item.term">{{ item.term }} — 简历证据：{{ item.resume_evidence }}</li>
+                <li v-if="!task.record.matching.matched_skills.length" class="muted">无</li>
+              </ul>
+              <div class="field-label mb-2 mt-3">缺失硬技能</div>
+              <ul class="bullets">
+                <li v-for="item in task.record.matching.missing_skills" :key="item" class="warn-bullet">{{ item }}</li>
+                <li v-if="!task.record.matching.missing_skills.length" class="muted">无</li>
+              </ul>
+            </div>
+          </div>
+          <div class="panel-inner mt-3">
+            <div class="field-label mb-2">未匹配的岗位要求</div>
+            <ul class="bullets">
+              <li v-for="item in task.record.matching.missing_requirements" :key="item" class="warn-bullet">{{ item }}</li>
+              <li v-if="!task.record.matching.missing_requirements.length" class="muted">无</li>
+            </ul>
+          </div>
+          <p class="xs muted mt-3">{{ task.record.matching.disclaimer || '匹配分析是辅助判断，不预测招聘或录用结果。' }}</p>
+        </div>
+      </div>
     </section>
 
-    <section class="mt-10 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <h2 class="text-lg font-semibold text-slate-900">匹配记录</h2>
-        <div class="flex items-center gap-2">
-          <label class="text-sm text-slate-600" for="matching-target-filter">按岗位目标筛选</label>
+    <section class="panel" data-od-id="panel-matching-records">
+      <div class="panel-head">
+        <h2>匹配记录</h2>
+        <div class="row">
+          <label class="xs muted" for="matching-target-filter">按岗位目标筛选</label>
           <select
             id="matching-target-filter"
             v-model="targetFilter"
-            class="rounded-lg border border-slate-300 px-2 py-1 text-sm"
+            class="select"
+            style="width: auto; min-height: 36px"
             aria-label="按岗位目标筛选匹配记录"
             data-testid="matching-target-filter"
             @change="refreshRecords"
@@ -355,54 +373,44 @@ function staleLabel(record: MatchingRecord): string {
           </select>
         </div>
       </div>
-      <p v-if="!filteredRecords.length" class="mt-4 text-sm text-slate-500">尚无匹配记录。</p>
-      <ul v-else class="mt-4 space-y-3" aria-label="匹配记录列表">
-        <li v-for="record in filteredRecords" :key="record.id" class="rounded-xl border border-slate-200 p-4" data-testid="matching-record-item">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p class="text-xs font-medium text-slate-500">
-                {{ record.created_at.slice(0, 19).replace('T', ' ') }}
-                <span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span>
-              </p>
-              <h3 class="mt-1 font-semibold text-slate-900">{{ record.target_snapshot.position_name }}</h3>
-              <p class="mt-1 text-sm text-slate-600">
-                综合分：{{ record.matching.overall_score === null ? '信息不足，不计算' : Math.round(record.matching.overall_score) }}
-                · 原始文本版本 {{ record.raw_revision }}
-              </p>
+      <div class="panel-body">
+        <p v-if="!filteredRecords.length" class="empty">尚无匹配记录。</p>
+        <ul v-else aria-label="匹配记录列表">
+          <li v-for="record in filteredRecords" :key="record.id" class="list-row" data-testid="matching-record-item">
+            <div class="grow">
+              <div class="list-meta">{{ record.created_at.slice(0, 19).replace('T', ' ') }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></div>
+              <div class="list-title">
+                <span>{{ record.target_snapshot.position_name }}</span>
+                <span v-if="staleLabel(record)" class="tag tag-warn" data-testid="matching-record-stale">{{ staleLabel(record) }}</span>
+              </div>
+              <div class="small dim">综合分：{{ record.matching.overall_score === null ? '信息不足，不计算' : Math.round(record.matching.overall_score) }} · 原始文本版本 {{ record.raw_revision }}</div>
             </div>
-            <span
-              v-if="staleLabel(record)"
-              class="rounded-full bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800"
-              data-testid="matching-record-stale"
-            >{{ staleLabel(record) }}</span>
-          </div>
-        </li>
-      </ul>
+          </li>
+        </ul>
+      </div>
     </section>
 
     <el-dialog v-model="open" title="确认岗位匹配分析" width="min(760px, 92vw)" :close-on-click-modal="false">
       <template v-if="!task?.record && retryPreview">
-        <p class="text-sm font-medium text-slate-700">重试将创建新的匹配任务，原任务状态保留不变。</p>
-        <p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p>
-        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
-        <p class="mt-3 text-sm text-slate-600">重试使用的模型配置（当前选定）：</p>
-        <p class="mt-1 text-sm text-slate-700">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
-        <p class="mt-3 text-sm text-slate-600">重试继续绑定原简历版本与岗位目标，不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后重新发起匹配分析。</p>
+        <p class="small dim">重试将创建新的匹配任务，原任务状态保留不变。</p>
+        <p class="mt-3 small dim">重试使用的输入（来自原任务快照）：</p>
+        <pre class="pre mt-2">{{ retrySnapshotText(task?.input_snapshot) }}</pre>
+        <p class="mt-3 small dim">重试使用的模型配置（当前选定）：</p>
+        <p class="mt-1 small dim">{{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）</p>
+        <p class="mt-3 small dim">重试继续绑定原简历版本与岗位目标，不会使用当前简历内容重新生成；如需按当前简历重新运行，请关闭后重新发起匹配分析。</p>
       </template>
       <template v-else-if="!task?.record">
-        <p class="leading-6 text-slate-700">
-          本次将发送当前结构化简历、未识别内容与所选岗位目标（{{ selectedTarget?.position_name }}），接收服务：{{ selectedConfig?.base_url }}
-        </p>
-        <p class="mt-2 text-sm leading-6 text-slate-600">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前岗位匹配分析，不会写回当前简历。</p>
-        <p class="mt-4 text-sm font-medium text-slate-700">实际发送文本预览：</p>
-        <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap">{{ finalPreview }}</pre>
+        <p class="small dim">本次将发送当前结构化简历、未识别内容与所选岗位目标（{{ selectedTarget?.position_name }}），接收服务：{{ selectedConfig?.base_url }}</p>
+        <p class="mt-2 small muted">模型服务政策和潜在费用由配置服务方决定。发送内容只用于当前岗位匹配分析，不会写回当前简历。</p>
+        <p class="mt-4 field-label">实际发送文本预览：</p>
+        <pre class="pre mt-2">{{ finalPreview }}</pre>
         <el-checkbox v-model="allowIdentityInfo" class="mt-4">本次明确允许发送姓名、电话、邮箱或住址等直接身份信息</el-checkbox>
-        <p v-if="task?.status" class="mt-3 text-sm text-slate-600">任务状态：{{ task.status }}</p>
-        <p v-if="task?.error_category" role="alert" class="mt-3 text-sm text-rose-700">{{ task.error_category }}</p>
+        <p v-if="task?.status" class="mt-3 small dim">任务状态：{{ task.status }}</p>
+        <p v-if="task?.error_category" role="alert" class="mt-3 small" style="color: var(--danger)">{{ task.error_category }}</p>
       </template>
       <template v-else>
-        <p class="text-sm text-slate-600">匹配记录已保存，独立于当前简历与其他岗位结果；当前简历不会被自动覆盖。</p>
-        <p class="mt-3 text-sm text-slate-700">三维评分、JD 与简历证据、关键词与硬技能清单已显示在页面下方。</p>
+        <p class="small dim">匹配记录已保存，独立于当前简历与其他岗位结果；当前简历不会被自动覆盖。</p>
+        <p class="mt-3 small dim">三维评分、JD 与简历证据、关键词与硬技能清单已显示在页面下方。</p>
       </template>
       <template #footer>
         <template v-if="retryPreview && !task?.record">
@@ -419,5 +427,5 @@ function staleLabel(record: MatchingRecord): string {
         <el-button v-if="!task?.record && !task && !retryPreview" type="primary" data-testid="confirm-matching-send" @click="confirm">确认并发送</el-button>
       </template>
     </el-dialog>
-  </main>
+  </div>
 </template>
