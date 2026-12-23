@@ -476,3 +476,37 @@ test(`工单11：求职文档模板选择生成与预览契约`, async ({ page }
     await server.close()
   }
 })
+
+// AC5（工单 13）：从未配置任何模型时，模型入口显示不可用并说明原因，
+// 本地功能（模板管理）继续可用，且不产生排队任务、不外发。
+test(`工单13：未配置模型 → 模型入口显示不可用、本地功能可用、零排队`, async ({ page }) => {
+  test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
+  await clearAll(page)
+  await seedResumeIdentityTemplate(page, `无配置模板-${Date.now()}`)
+
+  // 模型入口不可用：发起按钮禁用 + 提示说明需要模型配置
+  await page.goto('/interview')
+  await expect(page.getByRole('heading', { name: '面试准备', level: 1 })).toBeVisible({
+    timeout: NETWORK_ASSERT_TIMEOUT,
+  })
+  await expect(page.getByText('请先选择模型配置。')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
+  await expect(page.getByTestId('start-interview-button')).toBeDisabled()
+
+  // 零排队：没有任何任务被创建或挂起
+  const running = await page.evaluate(async () => {
+    const response = await fetch('/api/running-tasks')
+    return (await response.json()) as { tasks: unknown[] }
+  })
+  expect(running.tasks).toHaveLength(0)
+
+  // 本地功能继续可用：模板页可读可写（不依赖模型服务与模型配置）
+  await page.goto('/settings/templates')
+  await expect(page.getByTestId('templates-view')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
+  await page.getByTestId('template-create-button').click()
+  await page.getByTestId('template-name-input').fill(`无配置新建-${Date.now()}`)
+  await page.getByTestId('template-rules-input').fill('本地规则')
+  await page.getByTestId('template-save-button').click()
+  await expect(page.getByTestId('template-status')).toContainText('模板已保存', {
+    timeout: NETWORK_ASSERT_TIMEOUT,
+  })
+})
