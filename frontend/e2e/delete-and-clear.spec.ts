@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import { createServer, type Server } from 'node:http'
+import { expect, test, type Page } from '@playwright/test'
 import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 
@@ -7,22 +8,135 @@ import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
 // （墙 ≥ 各断言预算之和），真实挂起依旧有界。
 test.describe.configure({ timeout: FILE_WALL_TIMEOUT })
 
+/** 任意请求都回固定优化结果（与 resume-versions 的受控服务同形）。 */
+async function startControlledModel(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server: Server = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk) => chunks.push(chunk))
+    request.on('end', () => {
+      response.setHeader('Content-Type', 'application/json')
+      response.end(
+        JSON.stringify({
+          id: 'chatcmpl-delete-record-seed',
+          object: 'chat.completion',
+          created: 1,
+          model: 'controlled-model',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: '星河科技｜资深工程师\n• 负责服务开发（优化结果）' },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('无法启动可控模型服务')
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+  }
+}
+
+/**
+ * 确保结果页至少有一条优化记录（工单 13：本用例原先依赖套件顺序留下的数据，
+ * 两套件都静默跳过 → 覆盖缺口）。空则经 API 播种：建简历 → 建配置并选定/确认外发
+ * → 起优化任务 → 轮询记录落库。真实后端由受控模型服务供稿；mock 任务即成即落记录。
+ */
+async function ensureOptimizationRecord(page: Page): Promise<void> {
+  const server = await startControlledModel()
+  try {
+    // 先导航到应用源：about:blank 上相对 URL 的 fetch 无法解析
+    await page.goto('/')
+    const outcome = await page.evaluate(async (baseUrl) => {
+      const bad = (action: string, status: number, detail?: string) => ({ action, status, detail })
+      const gate = await fetch('/api/results')
+      if (!gate.ok) return bad('gate', gate.status)
+      const existing = ((await gate.json()).records ?? []) as unknown[]
+      if (existing.length > 0) return { action: 'exists', status: 200 }
+
+      const put = await fetch('/api/resume/current', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          raw_text: '## 工作经历\n\n星河科技｜工程师\n- 负责服务开发\n\n## 技能清单\n\nPython、FastAPI',
+          version_name: `删除旅程版本-${Date.now()}`,
+        }),
+      })
+      if (!put.ok) return bad('resume', put.status, await put.text())
+      const rawRevision = ((await put.json()).resume as { rawRevision: number }).rawRevision
+
+      const configResp = await fetch('/api/model-configs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `删除旅程配置-${Date.now()}`,
+          base_url: baseUrl,
+          model_name: 'controlled-model',
+          api_key: 'sk-delete-record-seed',
+        }),
+      })
+      if (!configResp.ok) return bad('config', configResp.status, await configResp.text())
+      const configId = ((await configResp.json()).config as { id: number }).id
+      await fetch(`/api/model-configs/${configId}/select`, { method: 'POST' })
+      await fetch(`/api/model-configs/${configId}/confirm-resume-outbound`, { method: 'POST' })
+
+      const taskResp = await fetch('/api/optimization-tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          raw_revision: rawRevision,
+          section_type: 'work_experience',
+          entry_index: 0,
+          entry_text: '星河科技｜工程师\n- 负责服务开发',
+          config_id: configId,
+        }),
+      })
+      if (!taskResp.ok) return bad('task', taskResp.status, await taskResp.text())
+      const taskId = ((await taskResp.json()).task_id ?? null) as string | null
+      if (!taskId) return bad('task-id', 0)
+      const startResp = await fetch(`/api/optimization-tasks/${taskId}/start`, { method: 'POST' })
+      if (!startResp.ok) return bad('start', startResp.status, await startResp.text())
+
+      // 真实后端 worker 异步落记录；mock 即时。45s（90×500ms）≈ NETWORK_ASSERT_TIMEOUT。
+      for (let i = 0; i < 90; i += 1) {
+        const results = await fetch('/api/results')
+        if (results.ok) {
+          const records = ((await results.json()).records ?? []) as unknown[]
+          if (records.length > 0) return { action: 'seeded', status: 200 }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      return bad('timeout', 0)
+    }, server.baseUrl)
+
+    if (outcome.status === 423) {
+      test.skip(true, '实例已锁定，无法播种优化记录（需先解锁）')
+      return
+    }
+    expect(outcome, `优化记录播种失败：${JSON.stringify(outcome)}`).toMatchObject({
+      action: expect.stringMatching(/^(exists|seeded)$/),
+    })
+  } finally {
+    await server.close()
+  }
+}
+
 test('用户可删除单条优化记录，删除后对应任务标记结果已删除', async ({ page }) => {
+  await ensureOptimizationRecord(page)
   await page.goto('/results')
 
   const initial = await page.evaluate(async () => {
-    try {
-      const r = await fetch('/api/results')
-      if (!r.ok) return { status: r.status, body: { records: [] as Array<{ id: string; type: string }> } }
-      return { status: r.status, body: await r.json() as { records?: Array<{ id: string; type: string }> } }
-    } catch { return { status: 0, body: { records: [] as Array<{ id: string; type: string }> } } }
+    const r = await fetch('/api/results')
+    return { status: r.status, body: await r.json() as { records?: Array<{ id: string; type: string }> } }
   })
-  if (initial.status !== 200 || !initial.body.records?.length) {
-    test.skip(true, 'no records to delete; requires running FastAPI + MySQL')
-    return
-  }
+  expect(initial.status).toBe(200)
+  expect(initial.body.records?.length ?? 0).toBeGreaterThan(0)
 
-  const firstRecord = initial.body.records[0]
+  const firstRecord = initial.body.records![0]
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除' })
   await page.getByRole('button', { name: '删除', exact: true }).first().click()
   await expect(confirmDialog).toBeVisible()

@@ -411,7 +411,26 @@ const server = http.createServer((req, res) => {
     } else if (path.match(/^\/api\/optimization-tasks\/[^/]+\/start$/) && method === 'POST') {
       const taskId = path.split('/')[3]
       const task = tasks.find((t) => t.task_id === taskId)
-      if (task) { task.status = 'succeeded'; task.output = '优化后的文本' }
+      if (task) {
+        task.status = 'succeeded'
+        task.output = '优化后的文本'
+        // 与真实后端一致：任务成功才落记录（工单 13——否则结果页删除旅程在 mock 下无数据可删）
+        const snap = task.input_snapshot ?? {}
+        optimizationRecords.unshift({
+          id: `orec-${nextId++}`,
+          task_id: taskId,
+          type: task.task_type === 'full_resume_polish' ? 'full_resume_polish' : 'entry_optimization',
+          title: task.task_type === 'full_resume_polish' ? '全文润色 · 全部模块' : '单条经历优化 · 工作经历 · 条目 1',
+          created_at: new Date().toISOString(),
+          raw_revision: snap.raw_revision ?? 1,
+          structure_revision: snap.structure_revision ?? 1,
+          scope: task.task_type === 'full_resume_polish' ? '当前结构化简历全文' : '工作经历 · 条目 1',
+          resume_id: task.resume_id,
+          input_snapshot: snap,
+          output: task.output,
+          config_revision: 1,
+        })
+      }
       res.end(JSON.stringify({ task_id: taskId, status: 'running' }))
     } else if (path.match(/^\/api\/optimization-tasks\/[^/]+\/events$/) && method === 'GET') {
       const taskId = path.split('/')[3]
