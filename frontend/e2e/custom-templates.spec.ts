@@ -19,7 +19,7 @@ test('模板创建、导入提示与同名处理、导出预览与删除旅程',
   const importName = `社区模板-${stamp}`
 
   await page.goto('/settings/templates')
-  await expect(page.getByTestId('templates-view')).toBeVisible(NETWORK_ASSERT_TIMEOUT)
+  await expect(page.getByTestId('templates-view')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   // —— 创建模板：默认已启用 ——
   await page.getByTestId('template-create-button').click()

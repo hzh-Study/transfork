@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { expect, test } from '@playwright/test'
-import { handleFirstVersionDialog } from './helpers'
+import { handleFirstVersionDialog, NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 type ControlledModel = {
   baseUrl: string
@@ -94,7 +94,7 @@ controlledModelTest(
     // 已知瞬时抖动（2026-12-20 CI 一次，重跑即绿）：首轮偶发走传输层异常分支，
     // 类别显示「模型服务未返回完整结果」而非本行断言的「模型服务错误」。
     // 若复现：先查 httpx 与本 fixture 的500交互，禁止直接放宽本断言。
-    await expect(dialog).toContainText('任务状态：failed', { timeout: 20000 })
+    await expect(dialog).toContainText('任务状态：failed', { timeout: NETWORK_ASSERT_TIMEOUT })
     await expect(dialog).toContainText('模型服务错误')
 
     // 失败后出现重试入口
@@ -111,7 +111,7 @@ controlledModelTest(
     await dialog.getByRole('button', { name: '确认重试' }).click()
 
     // 重试创建新任务，第二次模型请求成功
-    await expect(dialog).toContainText('任务状态：succeeded', { timeout: 20000 })
+    await expect(dialog).toContainText('任务状态：succeeded', { timeout: NETWORK_ASSERT_TIMEOUT })
     await expect(dialog).toContainText('重试后成功')
 
     expect(controlledModel.requestCount()).toBe(2)

@@ -472,7 +472,7 @@ controlledModelTest('编辑目标岗位后发起自我评价优化携带修改�
 
 controlledModelTest('删除前展示影响预览，确认后删除目标且不影响其他目标与简历内容', async ({ page }) => {
   await preparePage(page, '删除目标版本', RAW_WITH_SELF_EVAL)
-  await page.evaluate(async (jd) => {
+  await page.evaluate(async () => {
     const list = (await (await fetch('/api/resume-versions')).json()) as { selected_id: number }
     for (const name of ['前端工程师', '产品经理']) {
       await fetch(`/api/resume-versions/${list.selected_id}/job-targets`, {
@@ -481,7 +481,7 @@ controlledModelTest('删除前展示影响预览，确认后删除目标且不�
         body: JSON.stringify({ jd: `${name}\n描述`, position_name: name }),
       })
     }
-  }, JD_TEXT)
+  })
   await openTargets(page)
   const dialog = targetsDialog(page)
 

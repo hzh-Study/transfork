@@ -124,7 +124,7 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
   await expect(confirmDialog).toBeVisible()
   await confirmDialog.getByRole('button', { name: '确认删除' }).click()
   // 状态提示在 DELETE 响应返回后才渲染；主仓停滞实测达 ~35s——等待30s（≈2×最坏）
-  await expect(page.getByText(/已永久删除记录/)).toBeVisible({ timeout: 30000 })
+  await expect(page.getByText(/已永久删除记录/)).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   const afterDelete = await page.evaluate(async () => {
     const r = await fetch('/api/results')
@@ -169,7 +169,7 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
   // 因此可能 >15s 才渲染「永久删除」文案——断言不变，等待放宽到30s（≈2×实测最坏）。
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '永久删除' })
   await page.getByRole('button', { name: '删除当前简历' }).click()
-  await expect(confirmDialog).toBeVisible({ timeout: 30000 })
+  await expect(confirmDialog).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
   await expect(confirmDialog).toContainText('待删除版本')
   await expect(confirmDialog).toContainText('优化记录')
   await expect(confirmDialog).toContainText('生成任务')

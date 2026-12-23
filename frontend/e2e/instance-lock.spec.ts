@@ -29,7 +29,7 @@ test('实例密码初始化、锁定解锁与销毁并重置旅程', async ({ pa
 
   // —— 首次初始化：设置并确认实例密码 ——
   await page.goto('/settings/instance')
-  await expect(page.getByTestId('instance-settings-view')).toBeVisible(NETWORK_ASSERT_TIMEOUT)
+  await expect(page.getByTestId('instance-settings-view')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
   await expect(page.getByTestId('instance-status-badge')).toHaveText('未设置密码', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   await page.getByTestId('setup-password-input').fill(password)

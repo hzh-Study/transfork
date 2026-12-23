@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import type { Page, Route } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 
@@ -140,7 +141,7 @@ const recordList = (page: Page) => page.getByRole('region', { name: '结果记�
 // 不含它，expect 默认 5s 可能早于挂载完成。统一先等导出面板挂载再断言。
 async function gotoResults(page: Page) {
   await page.goto('/results')
-  await expect(exportPanel(page)).toBeVisible({ timeout: 20000 })
+  await expect(exportPanel(page)).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 }
 
 test('当前结构化简历导出纯文本：下载结果含来源与版本，模块与未识别内容保序', async ({ page }) => {
@@ -334,7 +335,7 @@ test('未保存草稿可导出且明确标注未保存状态与版本', async ({
   // 修改一个条目触发防抖自动保存并失败
   const entry = page.getByRole('textbox', { name: '工作经历条目 1' })
   await entry.fill('星河科技｜工程师（未保存的修改）')
-  await expect(page.getByText('编辑草稿尚未保存')).toBeVisible({ timeout: 5000 })
+  await expect(page.getByText('编辑草稿尚未保存')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   await page.getByLabel('草稿导出格式').selectOption('text')
   const { name, body } = await readDownload(page, () => page.getByRole('button', { name: '导出草稿' }).click())

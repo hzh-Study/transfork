@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
-    "lint": "eslint frontend/src --ext .ts,.vue --fix",
+    "lint": "eslint frontend/src frontend/e2e --ext .ts,.vue",
+    "lint:fix": "eslint frontend/src frontend/e2e --ext .ts,.vue --fix",
     "test:e2e": "playwright test",
     "test:e2e:isolated": "node scripts/run-isolated-e2e.mjs",
     "test:e2e:mock": "node scripts/run-mock-e2e.mjs"

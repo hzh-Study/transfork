@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import type { Page, Route } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 
@@ -166,7 +167,7 @@ const reportPanel = (page: Page) => page.getByRole('region', { name: '完整优�
 
 async function gotoResults(page: Page) {
   await page.goto('/results')
-  await expect(reportPanel(page)).toBeVisible({ timeout: 20000 })
+  await expect(reportPanel(page)).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 }
 
 test('选择全文优化记录并附带诊断导出报告：请求只带所选记录，下载文件为 PDF', async ({ page }) => {

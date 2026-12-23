@@ -21,7 +21,7 @@ echo "pre-push: GLOSSARY Avoid 词条检查"
 "$PY" scripts/check-glossary-avoid.py
 
 echo "pre-push: eslint + vue-tsc"
-npx eslint frontend/src --ext .ts,.vue
+npm run lint
 npx vue-tsc --noEmit
 
 # 冲突标记残留（<<<<<<< / >>>>>>>；======= 单独行因 Markdown setext 标题而跳过）

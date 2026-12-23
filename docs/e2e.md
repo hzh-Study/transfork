@@ -22,15 +22,20 @@
 
 - `NETWORK_ASSERT_TIMEOUT = 45_000`：点击/提交等**跟随网络**的动作之后的状态断言一律引用它。依据：主仓实测浏览器→vite→后端往返在宿主扫描窗可达 25–35s，默认 5s 必然误报。
 - `FILE_WALL_TIMEOUT = 300_000`：单文件 `describe` 聚合墙，须 ≥ 文件内各断言预算之和。
-- 新 spec 不自造预算字面量；确需第三档（如等待自有请求完成的 60s）在 spec 内注释实测依据。
+- 新 spec 不自造预算字面量——`timeout:` 后接数字由 eslint 机械拦截（`eslint.config.mjs` 的 `no-restricted-syntax`，CODING_STANDARDS 规则 6 的机械面）。确需第三档（如等待自有请求完成的 60s）用具名常量：helpers.ts 导出，或 spec 顶部 `const` 并注实测依据（例：ats-check 的 `DETECT_DONE_TIMEOUT`）。
+
+## 可控模型服务桩（`frontend/e2e/mock-model.ts`）
+
+`createServer` 形样板（任务生命周期、JSON 信封、SSE 写入）已收敛在 `mock-model.ts`，经 `helpers.ts` re-export。新 spec 一律从 `./helpers` 导入，勿复制粘贴（CODING_STANDARDS 规则 4）；只有 handler 存在实质差异（failFirst、内容路由、交替输出等）时才把变体留在 spec 内。
 
 ## 私有 e2e 库
 
 共享 `offresume_e2e` 会被前序 spec 的 clear-all/并发互踩。定向复跑用私库：
 
 ```sh
-# 例（portable mysql.exe 建库后）
-E2E_DATABASE_URL=...offresume_v1_0N_e2e npm run test:e2e:isolated -- frontend/e2e/<file>.spec.ts
+# 例（portable mysql.exe 建库后）。必须传完整 DATABASE_URL——runner 原样透传给后端，
+# 裸库名会让后端起不来；省略号前缀即 mysql+aiomysql://offresume:offresume@127.0.0.1:3306/
+E2E_DATABASE_URL=mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume_v1_0N_e2e?charset=utf8mb4 npm run test:e2e:isolated -- frontend/e2e/<file>.spec.ts
 ```
 
 ## Worktree（子代理/分支开发）

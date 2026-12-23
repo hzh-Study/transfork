@@ -48,7 +48,7 @@ test('备份创建、文件落盘、恢复往返与重新解锁旅程', async ({
 
   try {
     // —— 备份清单可见（AC1） ——
-    await expect(page.getByTestId('backup-restore-view')).toBeVisible(NETWORK_ASSERT_TIMEOUT)
+    await expect(page.getByTestId('backup-restore-view')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
     await expect(page.getByTestId('inventory-list')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
     await expect(page.getByTestId('inventory-list')).toContainText('resume_versions', {
       timeout: NETWORK_ASSERT_TIMEOUT,

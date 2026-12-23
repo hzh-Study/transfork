@@ -68,6 +68,22 @@ export default tseslint.config(
     },
   },
   {
+    // 断言预算字面量（CODING_STANDARDS 规则 6 的机械面）：timeout: 后只接受命名常量
+    files: ['frontend/e2e/**/*.ts'],
+    rules: {
+      // Playwright 夹具签名 `async ({}, use)` 是框架惯用形（无依赖夹具），不算坏味道
+      'no-empty-pattern': ['error', { allowObjectPatternsAsParameters: true }],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'Property[key.name="timeout"] > Literal',
+          message:
+            '预算用 helpers 命名常量（NETWORK_ASSERT_TIMEOUT / FILE_WALL_TIMEOUT）或 spec 顶部具名常量；内联字面量违反 CODING_STANDARDS 规则 6。',
+        },
+      ],
+    },
+  },
+  {
     ignores: ['node_modules/**', 'dist/**', 'test-results/**', '.scratch/**'],
   },
 )

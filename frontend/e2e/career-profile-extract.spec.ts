@@ -69,7 +69,8 @@ async function resetToVersion(request: APIRequestContext, page: Page, name: stri
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause)
       errors.push(`attempt ${attempt + 1}: ${detail}`)
-      if (attempt === 4) throw new Error(`初始化测试简历版本失败（多次重试后仍不可用）: ${errors.join(' | ')}`)
+      if (attempt === 4)
+        throw new Error(`初始化测试简历版本失败（多次重试后仍不可用）: ${errors.join(' | ')}`, { cause })
       await sleep(500)
     }
   }

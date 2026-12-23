@@ -17,7 +17,7 @@ test('身份资料手动 CRUD 与按次放行过滤预览旅程', async ({ page 
   await page.goto('/identity')
   await page.evaluate(() => fetch('/api/clear-all', { method: 'DELETE' }))
   await page.reload()
-  await expect(page.getByTestId('identity-empty')).toBeVisible(NETWORK_ASSERT_TIMEOUT)
+  await expect(page.getByTestId('identity-empty')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
 
   // —— 手动创建：姓名 ——
   await page.getByTestId('identity-create-button').click()

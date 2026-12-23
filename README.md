@@ -89,4 +89,4 @@ export OFFRESUME_ENCRYPTION_KEY=$(cat ../offresume-env/enc.key)
 .venv/Scripts/python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-约定：pytest 默认库 `offresume_test_a`（并行套件用 `_b`），验收子进程用 `offresume_acc`，E2E 用 `offresume_e2e`；端口 8001 留给重启持久化测试、8002 给验收 E2E、18080 给 mock。**重装依赖/改 requirements 前先停 dev 后端（8000）**——运行中的 uvicorn 会锁住 .pyd 文件导致 pip 报 WinError5。Windows 怪癖：GBK 控制台跑 pip/pytest 前设 `PYTHONIOENCODING=utf-8` 可消编码报错；Git Bash 的 `/tmp` 路径 Windows Python 看不见。验收报告与代码地图存放在仓库外 `offresume-impl-notes/`（exploration.md、acceptance-api.md、acceptance-e2e.md）。
+约定：pytest 默认库 `offresume_test_a`（并行套件用 `_b`），验收子进程用 `offresume_acc`，E2E 用 `offresume_e2e`；**建新库/授权一律用 root**（`offresume` 用户无 GRANT/CREATE DATABASE 权限，实测 ERROR 1044）；端口 8001 留给重启持久化测试、8002 给验收 E2E、18080 给 mock。**重装依赖/改 requirements 前先停 dev 后端（8000）**——运行中的 uvicorn 会锁住 .pyd 文件导致 pip 报 WinError5。Windows 怪癖：GBK 控制台跑 pip/pytest 前设 `PYTHONIOENCODING=utf-8` 可消编码报错；Git Bash 的 `/tmp` 路径 Windows Python 看不见。验收报告与代码地图存放在仓库外 `offresume-impl-notes/`（exploration.md、acceptance-api.md、acceptance-e2e.md）。

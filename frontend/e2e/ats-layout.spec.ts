@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { expect, test, type Page } from '@playwright/test'
@@ -87,7 +88,7 @@ async function importWithSource(page: Page, fixturePath: string, versionName: st
 async function runDetection(page: Page) {
   await page.goto('/ats')
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
 }
 
 async function historyCount(page: Page): Promise<number> {
@@ -116,7 +117,7 @@ test('临时文件来源：选择、隐私提示、版式发现与内容核对�
   await expect(page.getByTestId('ats-source-label')).toContainText('仅本次读取、不保存')
 
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 记录显示本次实际来源：临时文件 + 文件名 + 隐私说明
   await expect(page.getByTestId('ats-record-source')).toContainText('本次临时文件：layout_image.pdf')
@@ -146,7 +147,7 @@ test('保留源文件默认来源：导入保留后默认检测并显示来源�
   await expect(page.getByTestId('ats-retained-filename')).toContainText('layout_table.docx')
 
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 记录显示来源类型与名称
   await expect(page.getByTestId('ats-record-source')).toContainText('保留源文件：layout_table.docx')
@@ -160,7 +161,7 @@ test('保留源文件默认来源：导入保留后默认检测并显示来源�
   // 显式切纯文本：来源回到纯文本且版式项无法检测
   await page.getByTestId('ats-source-text').click()
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
   await expect(page.getByTestId('ats-record-source')).toContainText('当前结构化简历 + 未识别内容')
   await expect(page.getByTestId('ats-item-special_elements-images')).toContainText('无法检测')
 })
@@ -173,7 +174,7 @@ test('版式整改只给修正说明；文本整改仍可逐条确认写入', as
   await page.getByTestId('ats-source-temp').click()
   await page.getByTestId('ats-temp-file-input').setInputFiles(LAYOUT_IMAGE_PDF)
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 纯版式问题：检测项有 0 分 + 修正说明，但没有接受/拒绝/编辑按钮
   const images = page.getByTestId('ats-item-special_elements-images')
@@ -231,7 +232,7 @@ test('记录列表、单条删除与源文件删除后的旧内容标记', async
 
   // 源文件已删除 → 下一次默认检测回退纯文本
   await page.getByTestId('start-ats-check').click()
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 15000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
   await expect(page.getByTestId('ats-record-source')).toContainText('当前结构化简历 + 未识别内容')
 })
 
