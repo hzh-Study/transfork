@@ -433,6 +433,55 @@ async def test_password_change_replaces_old_password(client):
     assert new.status_code == 200
 
 
+async def test_rejected_password_change_keeps_old_password_and_data_usable(client):
+    """更换被拒（错当前密码/不一致/过弱）后：旧密码仍可解锁，数据保持可读。"""
+    resp = await client.put(
+        "/api/resume/current",
+        json={"raw_text": "更换失败前的简历正文。", "version_name": "换密失败前"},
+    )
+    assert resp.status_code == 200, resp.text
+    await _setup_password(client)
+
+    wrong = await client.put(
+        "/api/instance/password",
+        json={
+            "current_password": "not-the-password",
+            "new_password": "another-pass-2",
+            "confirmation": "another-pass-2",
+        },
+    )
+    assert wrong.status_code == 401
+
+    mismatch = await client.put(
+        "/api/instance/password",
+        json={
+            "current_password": "correct-horse-1",
+            "new_password": "another-pass-2",
+            "confirmation": "different-pass",
+        },
+    )
+    assert mismatch.status_code == 400
+
+    weak = await client.put(
+        "/api/instance/password",
+        json={"current_password": "correct-horse-1", "new_password": "short", "confirmation": "short"},
+    )
+    assert weak.status_code == 400
+
+    # 被拒的更换不得改动密码材料：旧密码仍可锁定/解锁，数据可读
+    await client.post("/api/instance/lock")
+    old = await client.post("/api/instance/unlock", json={"password": "correct-horse-1"})
+    assert old.status_code == 200, "失败的更换后旧密码必须仍可解锁"
+    current = await client.get("/api/resume/current")
+    assert current.status_code == 200
+    assert "更换失败前的简历正文" in current.json()["resume"]["rawText"]
+
+    # 新密码未生效
+    await client.post("/api/instance/lock")
+    new = await client.post("/api/instance/unlock", json={"password": "another-pass-2"})
+    assert new.status_code == 401, "被拒的更换不得启用新密码"
+
+
 # ---------------------------------------------------------------------------
 # 锁定结束进行中操作：按安全取消规则丢弃部分输出
 # ---------------------------------------------------------------------------
