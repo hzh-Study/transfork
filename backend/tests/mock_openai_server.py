@@ -11,6 +11,9 @@
 - matching_ok          ：流式返回完整岗位匹配 JSON + [DONE]（三维均评分）
 - matching_insufficient：流式返回岗位匹配 JSON，技能维 score=null（信息不足，不算综合分）
 - targeted_optimization_ok：流式返回岗位定向优化 JSON（resume_text + 缺失关键词/技能）+ [DONE]
+- interview_ok         ：流式返回完整面试准备 JSON（四类问题 + STAR 要点 + 参考回答 + 准备建议）+ [DONE]
+- interview_stream_slow：慢速流式返回完整面试准备 JSON（chunk_interval/chunk_count 可调）+ [DONE]
+- job_document_ok：流式返回求职文档 JSON（document + unverified 需核实引用）+ [DONE]
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -141,6 +144,51 @@ TARGETED_OK: dict[str, Any] = {
     "missing_skills": ["React"],
 }
 
+# 面试准备（工单 08）：四类问题 + 每题 STAR 要点与参考回答 + 准备建议
+INTERVIEW_OK: dict[str, Any] = {
+    "questions": [
+        {
+            "category": "resume_followup",
+            "question": "请介绍你在星河科技负责的核心服务开发工作。",
+            "star_points": ["任务：负责服务开发", "行动：设计并实现核心接口", "结果：服务按期上线"],
+            "reference_answer": "我在星河科技负责服务开发，按期完成核心接口交付。",
+            "needs_more_info": False,
+        },
+        {
+            "category": "behavioral",
+            "question": "请分享一次你解决复杂技术难题的经历。",
+            "star_points": ["任务：定位线上不稳定问题", "行动：梳理链路并补充监控", "结果：故障率下降"],
+            "reference_answer": "我曾定位一次线上不稳定问题，通过链路梳理与监控补充解决了它。",
+            "needs_more_info": True,
+        },
+        {
+            "category": "professional",
+            "question": "FastAPI 的依赖注入在实际项目中如何使用？",
+            "star_points": ["概念：Depends 组合依赖", "实践：共享校验与会话", "注意：作用域与缓存"],
+            "reference_answer": "FastAPI 通过 Depends 组合可复用的依赖函数，例如数据库会话与权限校验。",
+            "needs_more_info": False,
+        },
+        {
+            "category": "general",
+            "question": "你为什么想加入我们公司？",
+            "star_points": ["动机：方向匹配", "依据：岗位职责与经历重合", "补充：长期成长诉求"],
+            "reference_answer": "我的经历与岗位职责重合，希望在该方向持续深入。",
+            "needs_more_info": False,
+        },
+    ],
+    "advice": "面试前请按 STAR 结构完整演练每道题，并核对简历中的时间线与数字。",
+}
+
+# 求职文档（工单 09）：document 正文 + 无法对应输入资料的需核实事实引用
+JOB_DOCUMENT_OK: dict[str, Any] = {
+    "document": (
+        "尊敬的招聘经理：\n\n"
+        "我目前在星河科技担任工程师，负责服务开发，与贵司高级前端工程师的岗位要求方向一致，"
+        "希望申请该职位。\n\n此致\n敬礼"
+    ),
+    "unverified": [{"quote": "与贵司高级前端工程师的岗位要求方向一致", "reason": "输入资料未包含与该岗位的匹配结论"}],
+}
+
 
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:  # 静默访问日志
@@ -229,6 +277,33 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if mode == "targeted_optimization_ok":
             full = json.dumps(TARGETED_OK, ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "interview_ok":
+            full = json.dumps(INTERVIEW_OK, ensure_ascii=False)
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "interview_stream_slow":
+            # 工单 11：慢速完整面试流——给断线恢复/取消/锁定留出在途窗口
+            full = json.dumps(INTERVIEW_OK, ensure_ascii=False)
+            step = max(1, len(full) // max(1, server.chunk_count))
+            parts = [full[i : i + step] for i in range(0, len(full), step)]
+            for part in parts:
+                emit(part)
+                time.sleep(server.chunk_interval)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode == "job_document_ok":
+            full = json.dumps(JOB_DOCUMENT_OK, ensure_ascii=False)
             step = max(1, len(full) // 6)
             for i in range(0, len(full), step):
                 emit(full[i : i + step])

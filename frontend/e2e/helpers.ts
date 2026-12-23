@@ -1,5 +1,9 @@
 import type { Page } from '@playwright/test'
 
+// 可控模型服务共享样板（见 mock-model.ts 注释）；re-export 供各 spec 统一从 helpers 导入。
+export { openAiCompletionJson, startControlledModelServer, writeSseCompletion } from './mock-model'
+export type { ControlledModelHandler, ControlledModelServer } from './mock-model'
+
 /**
  * 断言预算族（docs/e2e.md）：点击/提交等「跟随网络」的动作之后的状态断言统一用
  * NETWORK_ASSERT_TIMEOUT——本机主仓实测浏览器→vite→后端往返在宿主扫描窗可达

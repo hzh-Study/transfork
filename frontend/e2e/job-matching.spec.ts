@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import { expect, test, type Page } from '@playwright/test'
 
 // V1 工单 08：岗位匹配用户旅程。
@@ -372,7 +373,7 @@ matchingFixture('岗位目标编辑后旧匹配记录标记基于旧目标且快
   )
   await targetItem.getByLabel('JD').fill('资深前端工程师\n改写后的 JD')
   await saveResponse
-  await expect(targetItem.getByText('已保存')).toBeVisible({ timeout: 10_000 })
+  await expect(targetItem.getByText('已保存')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
   await dialog.getByRole('button', { name: '关闭' }).click()
 
   await page.goto('/matching')

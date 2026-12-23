@@ -10,6 +10,10 @@ import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 const MOCK_SKIP = 'mock-api 不模拟 ATS 检测旅程，需要真实后端'
 
+// 检测完成断言的第三档（具名常量，见 docs/e2e.md 断言预算族）：检测 POST 非幂等
+// 不可重发，套件负载下慢响应 round-6 实测可达 30s+，须等足 60s 而不是缩短重试。
+const DETECT_DONE_TIMEOUT = 60_000
+
 // 宿主停顿（Defender/目录扫描）与 vite 冷变换会让默认预算在导航/点击/检测响应
 // 等待上耗尽；文件墙取各断言预算之和的上界（见 helpers.ts 常量注释），断言语义不变。
 test.describe.configure({ timeout: FILE_WALL_TIMEOUT })
@@ -72,12 +76,13 @@ async function resetToVersion(request: APIRequestContext, page: Page, name: stri
       // 页面就绪由后续「全文诊断」元素等待保证
       await page.goto('/', { waitUntil: 'commit' })
       // 解析成功信号：首页出现「全文诊断」入口（仅在已保存且解析成功时渲染）
-      await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible({ timeout: 30000 })
+      await expect(page.getByRole('button', { name: '全文诊断' })).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause)
       errors.push(`attempt ${attempt + 1}: ${detail}`)
-      if (attempt === 4) throw new Error(`初始化测试简历版本失败（多次重试后仍不可用）: ${errors.join(' | ')}`)
+      if (attempt === 4)
+        throw new Error(`初始化测试简历版本失败（多次重试后仍不可用）: ${errors.join(' | ')}`, { cause })
       await sleep(500)
     }
   }
@@ -119,7 +124,7 @@ async function openAtsPage(page: Page): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await page.goto('/ats', { waitUntil: 'commit' })
-      await expect(page.getByTestId('start-ats-check')).toBeVisible({ timeout: 30000 })
+      await expect(page.getByTestId('start-ats-check')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       lastError = cause
@@ -132,12 +137,12 @@ async function runDetection(page: Page) {
   await openAtsPage(page)
   const button = page.getByTestId('start-ats-check')
   // store.load 已完成（锚点保证），等待 canDetect 条件（已保存+已解析+无草稿）
-  await expect(button).toBeEnabled({ timeout: 30000 })
-  await button.click({ timeout: 30000 })
+  await expect(button).toBeEnabled({ timeout: NETWORK_ASSERT_TIMEOUT })
+  await button.click({ timeout: NETWORK_ASSERT_TIMEOUT })
   // 检测 POST 走 vite 代理：套件负载下慢响应可达30s+（叠加宿主停顿），
   // round-6 证据表明仍会到达——等足60s 而不是重发（检测 POST 非幂等，
   // 重发会重复建记录，与「每次主动检测一条记录」冲突）。
-  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: 60000 })
+  await expect(page.getByTestId('ats-status')).toContainText('检测完成', { timeout: DETECT_DONE_TIMEOUT })
 }
 
 test('检测旅程：来源显示、四维评分、部分覆盖与版式维度无法检测', async ({ page, request }) => {

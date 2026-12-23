@@ -34,7 +34,7 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 ## Commands
 
 - `npm run build` — typecheck + Vite production build
-- `npm run lint` — ESLint on `frontend/src`
+- `npm run lint` — ESLint on `frontend/src` + `frontend/e2e`（纯检查；修文件用 `npm run lint:fix`）
 - `npm run test:e2e:isolated` — 真后端 Playwright（隔离库+端口清理；本地日常用这条）
 - `npm run test:e2e:mock` — Playwright + Mock API（无 Python/Docker）
 - 裸 `npm run test:e2e` 会清空本地开发库——本地只用上面两条

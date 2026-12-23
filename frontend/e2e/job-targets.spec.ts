@@ -1,5 +1,5 @@
-import { createServer, type Server } from 'node:http'
 import { expect, test, type Page } from '@playwright/test'
+import { openAiCompletionJson, startControlledModelServer } from './helpers'
 
 // V1 工单 07：岗位目标用户旅程。
 // 创建/编辑/选择/删除影响与持久化在真实后端与 mock 下均可运行；
@@ -16,34 +16,21 @@ type ControlledModel = {
 const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
   controlledModel: async ({}, use) => {
     let requests = 0
-    const server: Server = createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk) => chunks.push(chunk))
-      request.on('end', () => {
+    const server = await startControlledModelServer(
+      (_request, response) => {
         requests += 1
         response.setHeader('Content-Type', 'application/json')
         response.end(
-          JSON.stringify({
+          openAiCompletionJson({
             id: 'chatcmpl-job-target-test',
-            object: 'chat.completion',
-            created: 1,
-            model: 'controlled-model',
-            choices: [
-              {
-                index: 0,
-                message: { role: 'assistant', content: '认真负责、注重细节的工程师，具备良好的团队协作能力。' },
-                finish_reason: 'stop',
-              },
-            ],
+            content: '认真负责、注重细节的工程师，具备良好的团队协作能力。',
           }),
         )
-      })
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('无法启动可控 OpenAI-compatible 服务')
-    await use({ baseUrl: `http://127.0.0.1:${address.port}/v1`, requestCount: () => requests })
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+      },
+      '无法启动可控 OpenAI-compatible 服务',
+    )
+    await use({ baseUrl: server.baseUrl, requestCount: () => requests })
+    await server.close()
   },
 })
 
@@ -485,7 +472,7 @@ controlledModelTest('编辑目标岗位后发起自我评价优化携带修改�
 
 controlledModelTest('删除前展示影响预览，确认后删除目标且不影响其他目标与简历内容', async ({ page }) => {
   await preparePage(page, '删除目标版本', RAW_WITH_SELF_EVAL)
-  await page.evaluate(async (jd) => {
+  await page.evaluate(async () => {
     const list = (await (await fetch('/api/resume-versions')).json()) as { selected_id: number }
     for (const name of ['前端工程师', '产品经理']) {
       await fetch(`/api/resume-versions/${list.selected_id}/job-targets`, {
@@ -494,7 +481,7 @@ controlledModelTest('删除前展示影响预览，确认后删除目标且不�
         body: JSON.stringify({ jd: `${name}\n描述`, position_name: name }),
       })
     }
-  }, JD_TEXT)
+  })
   await openTargets(page)
   const dialog = targetsDialog(page)
 

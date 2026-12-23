@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import { expect, test, type Page } from '@playwright/test'
 
 // V1 工单 09：岗位规则与优化强度用户旅程（真实 FastAPI/可控模型服务）。
@@ -167,7 +168,7 @@ recordingModelTest('单条优化可覆盖版本默认岗位类别与强度，实
   await page.getByRole('option', { name: '深度', exact: true }).click()
   await dialog.getByRole('button', { name: '确认并发送' }).click()
 
-  await expect(dialog).toContainText('任务状态：succeeded', { timeout: 20000 })
+  await expect(dialog).toContainText('任务状态：succeeded', { timeout: NETWORK_ASSERT_TIMEOUT })
   await expect(dialog).toContainText('优化后的经历表述')
 
   // mock 服务实际收到的 system 提示：含覆盖类别/深度规则与事实边界
@@ -214,7 +215,7 @@ recordingModelTest('自我评价优化与全文润色同样使用类别与强度
   await page.getByRole('option', { name: '轻度', exact: true }).click()
   await polishDialog.getByRole('button', { name: '确认并发送' }).click()
 
-  await expect(polishDialog).toContainText('任务状态：succeeded', { timeout: 20000 })
+  await expect(polishDialog).toContainText('任务状态：succeeded', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   expect(recordingModel.requestCount()).toBe(1)
   const [system] = recordingModel.systemContents()
@@ -239,11 +240,11 @@ recordingModelTest('失败重试沿用原任务的岗位类别与优化强度参
   await dialog.getByRole('button', { name: '确认并发送' }).click()
 
   // 第一次请求 500 → failed → 重试 → 第二次成功
-  await expect(dialog).toContainText('任务状态：failed', { timeout: 20000 })
+  await expect(dialog).toContainText('任务状态：failed', { timeout: NETWORK_ASSERT_TIMEOUT })
   await dialog.getByRole('button', { name: '重试' }).click()
   await expect(dialog).toContainText('重试将创建新任务，原任务状态保留不变')
   await dialog.getByRole('button', { name: '确认重试' }).click()
-  await expect(dialog).toContainText('任务状态：succeeded', { timeout: 20000 })
+  await expect(dialog).toContainText('任务状态：succeeded', { timeout: NETWORK_ASSERT_TIMEOUT })
 
   // 两次请求的 system 提示一致：类别与强度参数被重试沿用
   expect(recordingModel.requestCount()).toBe(2)

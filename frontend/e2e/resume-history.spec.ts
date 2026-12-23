@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 
 // V1 工单 03：结构化简历修改历史用户旅程（真实 FastAPI/MySQL）。
 // mock 模式不模拟修改历史语义，按约定显式 skip，不静默降低断言。
@@ -103,9 +104,9 @@ async function fillEntryExpectSaved(page: Page, value: string) {
   const entry = page.getByRole('textbox', { name: '工作经历条目 1' })
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await entry.fill(value)
-    await expect(page.getByText('保存中…', { exact: true })).toBeVisible({ timeout: 3000 })
+    await expect(page.getByText('保存中…', { exact: true })).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
     try {
-      await expect(page.getByText('已保存', { exact: true })).toBeVisible({ timeout: 5000 })
+      await expect(page.getByText('已保存', { exact: true })).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       const unsaved = await page
@@ -128,7 +129,7 @@ async function openHistoryDialog(page: Page) {
     }
     await expect(dialog).toBeVisible()
     try {
-      await expect(dialog.getByRole('listitem').first()).toBeVisible({ timeout: 4000 })
+      await expect(dialog.getByRole('listitem').first()).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       if (attempt === 2) throw cause
@@ -143,7 +144,7 @@ async function openHistoryDialog(page: Page) {
 async function expectDialogHistoryCount(page: Page, expected: number) {
   const dialog = historyDialog(page)
   try {
-    await expect(dialog.getByRole('listitem')).toHaveCount(expected, { timeout: 4000 })
+    await expect(dialog.getByRole('listitem')).toHaveCount(expected, { timeout: NETWORK_ASSERT_TIMEOUT })
   } catch {
     await dialog.getByRole('button', { name: '关闭' }).click()
     await expect(dialog).toBeHidden()

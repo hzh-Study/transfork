@@ -19,18 +19,12 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 @pytest_asyncio.fixture
 async def client():
+    from conftest import TABLES
+
     from app.main import app, engine
 
     async with engine.begin() as conn:
-        for table in (
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "resume_source_files",
-        ):
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
     async with app.router.lifespan_context(app):

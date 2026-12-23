@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import { expect, test, type Page } from '@playwright/test'
 
 // V1 工单 10：岗位定向优化用户旅程。
@@ -313,7 +314,7 @@ targetedFixture('岗位目标编辑后旧定向优化记录标记基于旧目标
   )
   await targetItem.getByLabel('JD').fill('资深前端工程师\n改写后的 JD')
   await saveResponse
-  await expect(targetItem.getByText('已保存')).toBeVisible({ timeout: 10_000 })
+  await expect(targetItem.getByText('已保存')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
   await dialog.getByRole('button', { name: '关闭' }).click()
 
   await page.goto('/targeted-optimization')

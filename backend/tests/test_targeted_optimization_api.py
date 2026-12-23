@@ -56,21 +56,12 @@ TERMINAL = {"succeeded", "failed", "cancelled", "timeout"}
 
 @pytest_asyncio.fixture
 async def client():
+    from conftest import TABLES
+
     from app.main import app, engine
 
     async with engine.begin() as conn:
-        for table in (
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "matching_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "job_targets",
-            "resume_edit_history",
-            "resume_source_files",
-        ):
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
     async with app.router.lifespan_context(app):

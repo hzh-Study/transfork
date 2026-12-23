@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http'
+import { NETWORK_ASSERT_TIMEOUT } from './helpers'
 import { expect, test, type Page } from '@playwright/test'
 
 // V1 工单 04：确认 AI 优化建议的用户旅程（真实 FastAPI/MySQL + 可控模型服务）。
@@ -145,7 +146,7 @@ async function runEntryOptimization(page: Page, entryAriaLabel: string) {
   const dialog = page.getByRole('dialog', { name: '确认单条经历优化' })
   await expect(dialog).toContainText('实际发送文本预览')
   await dialog.getByRole('button', { name: '确认并发送' }).click()
-  await expect(dialog).toContainText('任务状态：succeeded', { timeout: 20000 })
+  await expect(dialog).toContainText('任务状态：succeeded', { timeout: NETWORK_ASSERT_TIMEOUT })
   await dialog.getByRole('button', { name: '关闭' }).click()
 }
 

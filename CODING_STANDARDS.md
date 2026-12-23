@@ -14,6 +14,7 @@
 1. **依赖钉住**：直接依赖 `==` 精确版本；造成过破坏性升级的传递依赖显式列入 `backend/requirements.txt`（pymysql 案例）；改动依赖后用 `python scripts/regen_lock.py` 重生成 lock（强制走仓库 venv，勿手搓 freeze）。lock 同步由 `scripts/check-lock-sync.py` 在 pre-push 与 CI 强制执行，评审无需人工 diff 两文件。
 2. **测试断言不放宽**：修测试只允许修竞态、导航路径、文案/枚举对齐；若改动让原本失败的断言变得能过，提交说明必须写明原断言为何本就不成立（对照规格）。
 3. **后端单文件**：路由与模型放 `backend/app/main.py`（CLAUDE.md 约定）；拆分模块前先改 CLAUDE.md 与本条。
-4. **重复三处即抽**：同一校验链、快照构造或文案渲染出现第三处拷贝时，抽共享函数/组件（retry 端点、简历过期四条件、`retrySnapshotText` 皆此规则产物）。
+4. **重复三处即抽**：同一校验链、快照构造或文案渲染出现第三处拷贝时，抽共享函数/组件（retry 端点、简历过期四条件、`retrySnapshotText` 皆此规则产物）。已知唯一事实源：测试清库表清单只从 `backend/tests/conftest.py` 的 `TABLES` 导入，新测试文件不再自声明。
 5. **改动走分支 + PR，checks 全绿才合**：main 已启用分支保护（4项 required checks + enforce_admins），**直接 push 会被 GH006 拒绝**——一切改动（含小修）推到 feature 分支、开 PR，用 `gh pr merge <n> --squash --auto` 等 CI 绿后自动合入；pre-push 钩子仍是推送前的第一道本地检查。
-6. **e2e 断言预算族**：点击/提交等跟随网络的动作之后的状态断言引用 `frontend/e2e/helpers.ts` 的 `NETWORK_ASSERT_TIMEOUT`，单文件 `describe` 墙引用 `FILE_WALL_TIMEOUT`（≥ 各断言预算之和）。新 spec 里出现网络动作后默认 5s 断言、或自造墙值/预算字面量 = 评审打回；机理与实测数据见 `docs/e2e.md`。
+6. **e2e 断言预算族**：点击/提交等跟随网络的动作之后的状态断言引用 `frontend/e2e/helpers.ts` 的 `NETWORK_ASSERT_TIMEOUT`，单文件 `describe` 墙引用 `FILE_WALL_TIMEOUT`（≥ 各断言预算之和）。新 spec 里出现网络动作后默认 5s 断言、或自造墙值/预算字面量 = 评审打回；字面量本身由 eslint 机械拦截（`timeout:` 后接字面量报错），机理与实测数据见 `docs/e2e.md`。
+7. **合并冲突解决**：结构化文本（代码/YAML）冲突取一边整文件（`git checkout --ours|--theirs -- <file>`）再把另一边 delta 逐段重放，禁止正则或逐块「聪明合并」（曾在 ci.yml 上拼碎缩进）；改完跑该文件族门禁（py→ruff+compileall，ts/vue→eslint+vue-tsc，yml→actionlint）再提交。并行分支由后合入方在自己分支上先合并集成 tip、解完冲突回推。

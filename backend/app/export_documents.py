@@ -324,3 +324,77 @@ def ats_document_blocks(
         blocks.append(("body", f"{item.get('location')}：{item.get('title')}（{label}）"))
         blocks.append(("body", f"建议改为：{item.get('proposed_text')}"))
     return blocks
+
+
+def interview_handbook_blocks(
+    *,
+    source_label: str,
+    resume_name: str,
+    status_label: str | None,
+    target_label: str | None,
+    created_at: str,
+    questions: Sequence[Mapping[str, Any]],
+    advice: str | None,
+    include_source_meta: bool = True,
+) -> list[Block]:
+    """面试准备记录 → 导出块序列（工单 08 AC9）。
+
+    只包含选定的面试内容与必要标识；`include_source_meta=False` 时用户取消
+    来源管理字段，仅留手册标题与正文（正文中的待补充占位不隐藏）。
+    """
+    blocks: list[Block] = []
+    if include_source_meta:
+        blocks.append(("meta", f"来源：{source_label}"))
+        blocks.append(("meta", f"简历版本：{resume_name}"))
+        blocks.append(("meta", f"创建时间：{created_at}"))
+        if target_label:
+            blocks.append(("meta", f"岗位目标：{target_label}"))
+        if status_label:
+            blocks.append(("meta", f"状态：{status_label}"))
+    else:
+        blocks.append(("heading", "面试准备手册"))
+    if advice:
+        blocks.append(("heading", "准备建议"))
+        blocks.append(("body", _clean(advice)))
+    for index, question in enumerate(questions, start=1):
+        category = _clean(question.get("category_label"))
+        title = _clean(question.get("question"))
+        blocks.append(("heading", f"{index}. [{category}] {title}" if category else f"{index}. {title}"))
+        points = [point for point in (question.get("star_points") or []) if _clean(point).strip()]
+        if points:
+            blocks.append(("body", "STAR 要点："))
+            blocks.extend(("body", f"- {_clean(point)}") for point in points)
+        answer = _clean(question.get("reference_answer")).strip()
+        if answer:
+            blocks.append(("body", f"参考回答：{answer}"))
+        if question.get("needs_more_info"):
+            blocks.append(("meta", "待补充：输入资料不足，未补造事实。"))
+    return blocks
+
+
+def blocks_to_text(blocks: Sequence[Block]) -> str:
+    """块序列 → 纯文本（导出 txt；标题为独立行，段落按行拼接）。"""
+    lines: list[str] = []
+    for kind, text in blocks:
+        if kind == "heading":
+            if lines:
+                lines.append("")
+            lines.append(text)
+        else:
+            lines.append(text)
+    return "\n".join(lines).strip() + "\n"
+
+
+def blocks_to_markdown(blocks: Sequence[Block]) -> str:
+    """块序列 → Markdown（导出 md；标题为 ##，来源字段为斜体行）。"""
+    lines: list[str] = []
+    for kind, text in blocks:
+        if kind == "heading":
+            if lines:
+                lines.append("")
+            lines.append(f"## {text}")
+        elif kind == "meta":
+            lines.append(f"*{text}*")
+        else:
+            lines.append(text)
+    return "\n".join(lines).strip() + "\n"

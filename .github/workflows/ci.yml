@@ -23,7 +23,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx eslint frontend/src --ext .ts,.vue
+      - run: npm run lint
       - run: npm run build
 
   backend:

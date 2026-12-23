@@ -51,17 +51,32 @@ import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
 TABLES = (
+    "instance_lock",
+    "custom_templates",
     "generation_tasks",
     "optimization_records",
     "diagnosis_records",
     "matching_records",
     "ats_records",
+    "risk_records",
     "model_configs",
     "current_resume",
     "resume_versions",
     "job_targets",
     "resume_edit_history",
     "resume_source_files",
+    "career_entries",
+    "career_entry_history",
+    "career_entry_sources",
+    "career_entry_references",
+    "career_extract_candidates",
+    "identity_fields",
+    "interview_records",
+    "interview_questions",
+    "interview_question_versions",
+    "interview_edit_history",
+    "job_documents",
+    "job_document_history",
 )
 
 
