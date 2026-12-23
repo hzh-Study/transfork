@@ -9,6 +9,8 @@ import { listIdentityFields } from '../domain/identity-api'
 import type { IdentityField } from '../domain/identity-api'
 import { listCareerEntries } from '../domain/career-profile-api'
 import type { CareerEntry } from '../domain/career-profile-api'
+import { listTemplates } from '../domain/templates-api'
+import type { Template } from '../domain/templates-api'
 import {
   cancelJobDocumentTask,
   createJobDocumentTask,
@@ -49,6 +51,9 @@ const configs = ref<ModelConfig[]>([])
 const identityFields = ref<IdentityField[]>([])
 const verifiedEntries = ref<CareerEntry[]>([])
 const records = ref<JobDocumentRecord[]>([])
+const templates = ref<Template[]>([])
+// 工单 11 AC2：一次任务最多一个模板（'' = 不使用模板）
+const selectedTemplateId = ref<number | ''>('')
 
 const docType = ref<JobDocType>('cover_letter')
 const title = ref('')
@@ -129,6 +134,7 @@ function buildInput(): JobDocumentInput | null {
     identity_field_ids: [...selectedIdentityIds.value],
     allow_identity_ids: [...allowedIdentityIds.value],
     user_context: userContext.value.trim() || null,
+    template_id: selectedTemplateId.value === '' ? null : selectedTemplateId.value,
   }
   if (tone.value) input.tone = tone.value
   if (salutation.value) input.salutation = salutation.value
@@ -158,6 +164,7 @@ async function load() {
   configs.value = await listModelConfigs().catch(() => [])
   identityFields.value = await listIdentityFields().catch(() => [])
   verifiedEntries.value = await listCareerEntries({ selectable_only: true }).catch(() => [])
+  templates.value = await listTemplates().catch(() => [])
   if (versionsStore.selectedId !== null) {
     await targetsStore.load(versionsStore.selectedId).catch(() => undefined)
   }
@@ -177,9 +184,12 @@ watch(
 )
 
 // 放行/选择变化 → 重新获取服务端最终外发预览
-watch([allowedIdentityIds, selectedIdentityIds, selectedEntryIds, docType, targetId, includeResume], () => {
-  if (open.value && !task.value && !retryPreview.value) void refreshPreview()
-})
+watch(
+  [allowedIdentityIds, selectedIdentityIds, selectedEntryIds, docType, targetId, includeResume, selectedTemplateId],
+  () => {
+    if (open.value && !task.value && !retryPreview.value) void refreshPreview()
+  },
+)
 
 async function begin() {
   if (!canPreview.value) {
@@ -538,6 +548,21 @@ const showScenarioSalutation = computed(() => ['cover_letter', 'application_emai
         ></textarea>
       </div>
 
+      <div class="mt-4">
+        <label class="mb-1 block text-sm font-medium text-slate-700" for="job-doc-template-select">自定义模板（可选，一次最多一个）</label>
+        <select
+          id="job-doc-template-select"
+          v-model="selectedTemplateId"
+          class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          data-testid="job-doc-template-select"
+        >
+          <option value="">不使用模板</option>
+          <option v-for="template in templates.filter((item) => item.enabled)" :key="template.id" :value="template.id">
+            {{ template.name }}
+          </option>
+        </select>
+      </div>
+
       <div class="mt-4 flex items-center gap-3">
         <el-button type="primary" data-testid="job-doc-preview-button" :disabled="!canPreview" @click="begin">预览并发送</el-button>
         <p v-if="startHint" class="text-sm text-slate-500">{{ startHint }}</p>
@@ -719,11 +744,25 @@ const showScenarioSalutation = computed(() => ['cover_letter', 'application_emai
         <p class="text-sm font-medium text-slate-700">重试将创建新的求职文档任务，原任务状态保留不变。</p>
         <p class="mt-3 text-sm text-slate-600">重试使用的输入（来自原任务快照）：</p>
         <pre class="mt-2 max-h-64 overflow-auto rounded-xl bg-slate-100 p-4 text-sm whitespace-pre-wrap" data-testid="job-doc-retry-snapshot">{{ task?.input_snapshot?.outbound_text }}</pre>
+        <p v-if="task?.params?.template_snapshot" class="mt-2 text-sm text-slate-700" data-testid="job-doc-retry-template">
+          模板快照：{{ (task.params.template_snapshot as { template_name?: string }).template_name ?? '（无名称）' }}
+        </p>
         <p class="mt-3 text-sm text-slate-600">重试沿用固定快照与参数，不会按当前简历重新生成。</p>
       </template>
       <template v-else-if="!task?.record">
-        <p class="text-sm leading-6 text-slate-700">
-          接收服务：<span data-testid="job-doc-preview-service">{{ preview?.service || selectedConfig?.base_url || '未选择' }}</span>
+        <p class="text-sm leading-6 text-slate-700" data-testid="job-doc-preview-service">
+          接收服务：{{ preview?.service.name || selectedConfig?.name || '未选择' }}
+          （Base URL：{{ preview?.service.base_url || selectedConfig?.base_url || '未选择' }}，
+          模型：{{ preview?.service.model_name || selectedConfig?.model_name || '未知' }}）
+        </p>
+        <div class="mt-3 rounded-xl border border-slate-200 p-3 text-sm text-slate-700" data-testid="job-doc-fact-constraints">
+          <p class="font-medium">事实与隐私约束（优先于模板规则）</p>
+          <ul class="mt-1 list-inside list-disc space-y-0.5 text-xs text-slate-600">
+            <li v-for="line in preview?.fact_constraints ?? []" :key="line">{{ line }}</li>
+          </ul>
+        </div>
+        <p v-if="preview?.template" class="mt-2 text-sm text-slate-700" data-testid="job-doc-preview-template">
+          模板：{{ preview.template.template_name }}（快照于 {{ preview.template.snapshot_at }} 钉入任务）
         </p>
         <p class="mt-1 text-xs text-slate-500">沟通渠道仅作为上下文包含在输入中；本应用不会代为发送邮件或消息。</p>
         <p class="mt-3 text-sm font-medium text-slate-700">实际发送文本预览：</p>

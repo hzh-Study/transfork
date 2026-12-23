@@ -44,11 +44,27 @@ const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
       request.on('data', (chunk: Buffer) => chunks.push(chunk))
       request.on('end', () => {
         requests += 1
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
         if (failuresLeft > 0) {
           failuresLeft -= 1
           response.statusCode = 500
           response.setHeader('Content-Type', 'application/json')
           response.end(JSON.stringify({ error: { message: 'controlled failure' } }))
+          return
+        }
+        // 非流式请求（如连通性测试）按 OpenAI 契约回普通 JSON；流式任务才回 SSE
+        if (!body.stream) {
+          response.statusCode = 200
+          response.setHeader('Content-Type', 'application/json')
+          response.end(
+            JSON.stringify({
+              id: 'chatcmpl-jobdoc-nonstream',
+              object: 'chat.completion',
+              created: 1,
+              model: 'controlled-model',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
+            }),
+          )
           return
         }
         // 受控模型服务：流式返回求职文档 JSON + [DONE]（与 mock_openai job_document_ok 同形）
@@ -109,6 +125,10 @@ controlledModelTest(
     await expect(config).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
     await config.getByRole('button', { name: '设为当前配置' }).click()
     await expect(config.getByText('当前配置')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
+    // 工单 11 AC5：新 AI 任务要求连通性测试成功——种子配置必须先测通
+    await config.getByRole('button', { name: '测试连接' }).click()
+    await page.getByRole('dialog', { name: '连接测试说明' }).getByRole('button', { name: '确认并测试' }).click()
+    await expect(page.getByRole('status')).toContainText('连接成功', { timeout: NETWORK_ASSERT_TIMEOUT })
 
     // —— 简历 ——
     await page.goto('/')
@@ -206,7 +226,8 @@ controlledModelTest(
     await expect(page.getByTestId('job-doc-record-item').filter({ hasText: '正式投递版' })).toHaveCount(1)
     await expect(detail).toHaveCount(0)
 
-    expect(controlledModel.requestCount()).toBe(2)
+    // 连通性探测 1 次 + 业务外发 2 次（工单 11 AC5：种子配置先测通）
+    expect(controlledModel.requestCount()).toBe(3)
   },
 )
 
@@ -214,8 +235,6 @@ controlledModelTest(
   '模型服务失败不落库，用户主动重试沿用固定快照成功',
   async ({ page, controlledModel }) => {
     test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟模型服务失败旅程，需要真实后端')
-
-    controlledModel.failFirst(1)
 
     await page.goto('/')
     await page.evaluate(async () => {
@@ -239,6 +258,12 @@ controlledModelTest(
     await expect(config).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
     await config.getByRole('button', { name: '设为当前配置' }).click()
     await expect(config.getByText('当前配置')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
+    // 工单 11 AC5：新 AI 任务要求连通性测试成功——种子配置必须先测通
+    await config.getByRole('button', { name: '测试连接' }).click()
+    await page.getByRole('dialog', { name: '连接测试说明' }).getByRole('button', { name: '确认并测试' }).click()
+    await expect(page.getByRole('status')).toContainText('连接成功', { timeout: NETWORK_ASSERT_TIMEOUT })
+    // 连通性已测通后再打开失败开关：首个业务请求失败（工单 11 AC5 顺序要求）
+    controlledModel.failFirst(1)
 
     await page.goto('/')
     await page.getByLabel('原始简历文本').fill(RAW_RESUME)
@@ -282,6 +307,7 @@ controlledModelTest(
       timeout: NETWORK_ASSERT_TIMEOUT,
     })
 
-    expect(controlledModel.requestCount()).toBe(2)
+    // 连通性探测 1 次 + 业务外发 2 次（工单 11 AC5：种子配置先测通）
+    expect(controlledModel.requestCount()).toBe(3)
   },
 )

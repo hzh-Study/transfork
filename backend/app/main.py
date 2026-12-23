@@ -144,6 +144,9 @@ class ModelConfigRow(Base):
     is_selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     config_revision: Mapped[int] = mapped_column(nullable=False, default=1)
     consented_base_url: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    # 工单 11 AC5/US233：连通性测试只保存成功/失败状态与时间，不保存响应正文或 API Key
+    connectivity_tested_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    connectivity_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # 工单 12：恢复时 API Key 不可恢复 → 标为需重新配置（US199：保留非敏感配置但禁发任务）
     api_key_reconfigure_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
@@ -996,6 +999,32 @@ async def purge_expired_tasks() -> int:
         return (failed_rows.rowcount or 0) + (deleted_rows.rowcount or 0)
 
 
+async def interrupt_inflight_tasks_on_restart() -> int:
+    """实例启动清扫（工单 11 AC10 / US241）：未完成任务标为中断，返回处理条数。
+
+    重启后不自动续传、不重试、不继续外发——所有后续动作由用户主动选择。
+    取消同时丢弃部分输出（output_text/record_json 置空）；worker 的终态守卫
+    会丢弃迟到结果（行已取消或已删除时写入直接失败）。
+    """
+    async with SessionFactory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(GenerationTaskRow).where(GenerationTaskRow.status.in_(("created", "running")))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for task in rows:
+            set_task_status(task, "cancelled")
+            task.output_text = None
+            task.record_json = None
+            task.error_category = "实例重启，任务已中断"
+        await session.commit()
+        return len(rows)
+
+
 async def purge_loop() -> None:
     """周期清理：每轮重新读取间隔配置，单轮失败不影响下一轮。"""
     while True:
@@ -1153,6 +1182,13 @@ async def lifespan(_: FastAPI):
             await connection.exec_driver_sql(
                 "ALTER TABLE model_configs ADD COLUMN consented_base_url VARCHAR(2048) NULL"
             )
+        # 工单 11 AC5：连通性测试状态与时间（US233：不存响应正文/API Key）
+        if "connectivity_tested_at" not in model_config_column_names:
+            await connection.exec_driver_sql(
+                "ALTER TABLE model_configs ADD COLUMN connectivity_tested_at VARCHAR(40) NULL"
+            )
+        if "connectivity_ok" not in model_config_column_names:
+            await connection.exec_driver_sql("ALTER TABLE model_configs ADD COLUMN connectivity_ok BOOLEAN NULL")
         # 工单 12：恢复时 API Key 不可恢复 → 标为需重新配置（旧库补列）
         if "api_key_reconfigure_required" not in model_config_column_names:
             await connection.exec_driver_sql(
@@ -1208,6 +1244,8 @@ async def lifespan(_: FastAPI):
     # schema 就绪后：执行 MVP→简历版本幂等迁移，再启动即清理一次过期终态任务
     await migrate_mvp_single_resume()
     await purge_expired_tasks()
+    # 工单 11 AC10：重启中断未完成任务（不自动续传/重试/继续外发）
+    await interrupt_inflight_tasks_on_restart()
     # 工单 01/02：密码与迁移状态持久在库，解锁材料只在内存——重启后必须重新解锁
     async with SessionFactory() as session:
         instance_row = await session.execute(select(InstanceLockRow).where(InstanceLockRow.id == 1))
@@ -2156,7 +2194,18 @@ def model_config_response(row: ModelConfigRow) -> dict[str, Any]:
         "outbound_confirmed": bool(row.consented_base_url) and row.consented_base_url == row.base_url,
         "is_selected": row.is_selected,
         "config_revision": row.config_revision,
+        "connectivity_ok": row.connectivity_ok,
+        "connectivity_tested_at": row.connectivity_tested_at,
     }
+
+
+def require_connectivity_for_new_tasks(config: ModelConfigRow) -> None:
+    """工单 11 AC5：模型配置只有连通性测试成功后才可用于新的 AI 任务。"""
+    if config.connectivity_ok is not True:
+        raise HTTPException(
+            status_code=409,
+            detail="模型配置尚未通过连通性测试，请先在模型配置中测试连接后再发起生成任务。",
+        )
 
 
 async def find_model_config(session: AsyncSession, config_id: int) -> ModelConfigRow | None:
@@ -2290,7 +2339,8 @@ async def confirm_resume_outbound(config_id: int) -> dict[str, Any]:
 
 @app.post("/api/model-configs/{config_id}/test-connection")
 async def test_model_config_connection(config_id: int) -> dict[str, Any]:
-
+    """连通性测试（AC5/US232/US233）：只发最小测试请求（不含简历/档案/身份资料/历史），
+    结果只保存成功/失败状态与时间，不保存响应正文或 API Key。"""
     async with SessionFactory() as session:
         row = await find_model_config(session, config_id)
         if row is None:
@@ -2316,15 +2366,29 @@ async def test_model_config_connection(config_id: int) -> dict[str, Any]:
             )
         if response.is_error:
             category = "认证失败" if response.status_code in {401, 403} else "服务暂不可用"
-            return {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
-        data = response.json()
-        if not data.get("choices"):
-            return {"success": False, "category": "接口响应格式不正确", "technical_detail": "未收到模型候选结果。"}
-        return {"success": True, "category": "连接成功", "technical_detail": None}
+            result = {"success": False, "category": category, "technical_detail": f"HTTP {response.status_code}"}
+        else:
+            data = response.json()
+            if not data.get("choices"):
+                result = {
+                    "success": False,
+                    "category": "接口响应格式不正确",
+                    "technical_detail": "未收到模型候选结果。",
+                }
+            else:
+                result = {"success": True, "category": "连接成功", "technical_detail": None}
     except httpx.TimeoutException:
-        return {"success": False, "category": "连接超时", "technical_detail": "请求超过 15 秒。"}
+        result = {"success": False, "category": "连接超时", "technical_detail": "请求超过 15 秒。"}
     except (httpx.HTTPError, ValueError):
-        return {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
+        result = {"success": False, "category": "无法连接服务", "technical_detail": "请检查接口地址和服务状态。"}
+    # 只落状态与时间（US233）；响应正文与 API Key 不入库
+    async with SessionFactory() as session:
+        row = await find_model_config(session, config_id)
+        if row is not None:
+            row.connectivity_ok = bool(result["success"])
+            row.connectivity_tested_at = datetime.now(timezone.utc).isoformat()
+            await session.commit()
+    return result
 
 
 def filter_identity_info(text: str, allow_identity_info: bool) -> str:
@@ -3100,10 +3164,12 @@ async def _retry_failed_task(
     not_found_detail: str,
     not_retryable_detail: str,
     no_selected_config_detail: str,
+    require_connectivity: bool = False,
 ) -> dict[str, Any]:
     """重试失败任务的共享流程：校验任务与当前选定配置，创建同输入的新任务。
 
     各端点的 404/409 文案不同，由调用方传入；其余校验与响应体完全共享。
+    V2 任务族（工单 11）经 require_connectivity 走连通性门禁；V1 族保持原语义。
     """
     if previous is None or previous.task_type not in task_types:
         raise HTTPException(status_code=404, detail=not_found_detail)
@@ -3117,6 +3183,8 @@ async def _retry_failed_task(
         raise HTTPException(status_code=409, detail="当前模型配置尚未设置 API Key，请补充密钥后再重试。")
     if config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="当前模型服务地址尚未确认简历外发，请重新预览并确认后再重试。")
+    if require_connectivity:
+        require_connectivity_for_new_tasks(config)
     retry_task = GenerationTaskRow(
         id=uuid.uuid4().hex,
         task_type=previous.task_type,
@@ -5612,6 +5680,8 @@ class JobDocumentInput(BaseModel):
     channel: str | None = Field(default=None, max_length=200)
     intro_duration: str | None = None
     user_context: str | None = Field(default=None, max_length=4000)
+    # 一次任务最多一个模板：标量字段结构上只接受一个；内容快照在创建时钉入参数
+    template_id: int | None = None
 
 
 class JobDocumentRequestContext(NamedTuple):
@@ -5621,6 +5691,7 @@ class JobDocumentRequestContext(NamedTuple):
     resume: ResumeVersionRow | None
     snapshot: dict[str, Any]
     target: JobTargetRow | None
+    params: dict[str, Any]
 
 
 async def job_document_request_context(
@@ -5646,6 +5717,9 @@ async def job_document_request_context(
         raise HTTPException(status_code=409, detail="请先选择当前模型配置后再预览或发起求职文档生成。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    if require_outbound_confirmation:
+        # AC5：连通性测试成功后配置才可用于新 AI 任务（预览不外发，不受此门禁）
+        require_connectivity_for_new_tasks(config)
 
     resume: ResumeVersionRow | None = None
     resume_snapshot: dict[str, Any] | None = None
@@ -5729,20 +5803,33 @@ async def job_document_request_context(
         allowed_identity_ids=payload.allow_identity_ids,
         user_context=payload.user_context,
     )
-    return JobDocumentRequestContext(config, resume, snapshot, target)
+    # 模板内容快照（工单 11 AC2）：创建时钉入任务参数，模板后续编辑/删除不改历史任务
+    template_snapshot = None
+    if payload.template_id is not None:
+        template_row = await _get_template_row(session, payload.template_id)
+        if not template_row.enabled:
+            raise HTTPException(status_code=409, detail="模板未启用，无法用于新的生成任务。")
+        template_snapshot = template_content_snapshot(template_row)
+    params = job_document_operation_params(payload, scenario)
+    params["template_snapshot"] = template_snapshot
+    return JobDocumentRequestContext(config, resume, snapshot, target, params)
 
 
 @app.post("/api/job-documents/preview")
 async def preview_job_document(payload: JobDocumentInput) -> dict[str, Any]:
-    """求职文档发送前预览：最终外发文本、接收服务与身份信息过滤结果；预览不要求外发确认。"""
+    """求职文档发送前预览（AC3/AC4）：最终外发文本、接收服务（配置名称/Base URL/模型）、
+    身份过滤结果、生成参数与事实约束摘要；预览不要求外发确认。"""
     async with SessionFactory() as session:
         context = await job_document_request_context(session, payload, require_outbound_confirmation=False)
         resume = context.resume
         return {
             "input_snapshot": context.snapshot,
-            "service": context.config.base_url,
+            "service": model_service_view(context.config),
             "config_id": context.config.id,
             "config_revision": context.config.config_revision,
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "raw_revision": resume.raw_revision if resume else None,
             "structure_revision": resume.structure_revision if resume else None,
             "scope": "job_document",
@@ -5800,10 +5887,13 @@ async def run_job_document_task(task_id: str) -> None:
         operation_params = json.loads(task.operation_params or "{}")
         doc_type = operation_params.get("doc_type") or snapshot.get("doc_type") or "cover_letter"
         scenario = operation_params.get("scenario") or snapshot.get("scenario") or {}
+        system_content = job_document_system_instruction(doc_type, scenario)
+        # 模板（工单 11 AC2）只追加表达偏好；事实与隐私约束优先于模板规则
+        system_content += "".join(render_template_prompt_lines(operation_params.get("template_snapshot")))
         request_body = {
             "model": model_name,
             "messages": [
-                {"role": "system", "content": job_document_system_instruction(doc_type, scenario)},
+                {"role": "system", "content": system_content},
                 {"role": "user", "content": snapshot.get("outbound_text") or ""},
             ],
             "stream": True,
@@ -5855,10 +5945,11 @@ async def run_job_document_task(task_id: str) -> None:
                 task.record_json = None
             else:
                 resume = await session.get(ResumeVersionRow, task.resume_id) if task.resume_id is not None else None
-                if task.resume_id is not None and (resume is None or resume.raw_revision != task.raw_revision):
-                    # 与 V1 同语义：输入版本无法关联时不生成成功记录
+                if task.resume_id is not None and resume is None:
+                    # AC6：来源版本已删除（无法关联）→ 不生成成功记录；
+                    # US225/AC8：来源仅被编辑时仍按旧快照完成，记录读取时标记基于旧内容
                     set_task_status(task, "failed")
-                    task.error_category = "简历版本已变化，无法关联求职文档结果"
+                    task.error_category = "简历版本已删除，无法关联求职文档结果"
                     task.output_text = None
                     task.record_json = None
                 else:
@@ -5952,10 +6043,9 @@ async def run_job_document_task(task_id: str) -> None:
 
 @app.post("/api/job-documents/tasks")
 async def create_job_document_task(payload: JobDocumentInput) -> dict[str, Any]:
-    """创建求职文档任务（需外发确认）：固定输入快照与参数，返回 task_id。"""
+    """创建求职文档任务（需外发确认）：固定输入快照与参数（含模板快照），返回 task_id。"""
     async with SessionFactory() as session:
         context = await job_document_request_context(session, payload)
-        scenario = context.snapshot.get("scenario") or {}
         task_id = uuid.uuid4().hex
         task = GenerationTaskRow(
             id=task_id,
@@ -5966,14 +6056,18 @@ async def create_job_document_task(payload: JobDocumentInput) -> dict[str, Any]:
             config_id=context.config.id,
             config_revision=context.config.config_revision,
             input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
-            operation_params=json.dumps(job_document_operation_params(payload, scenario), ensure_ascii=False),
+            # 任务参数在请求上下文中统一构建（含模板内容快照，工单 11 AC2）
+            operation_params=json.dumps(context.params, ensure_ascii=False),
         )
         session.add(task)
         await session.commit()
         return {
             "task_id": task_id,
             "input_snapshot": context.snapshot,
-            "service": context.config.base_url,
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "config_revision": context.config.config_revision,
             "status": "created",
         }
@@ -5992,7 +6086,8 @@ async def get_job_document_task(task_id: str) -> dict[str, Any]:
             "record": json.loads(task.record_json) if task.record_json else None,
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
-            "service": config.base_url if config else None,
+            "params": json.loads(task.operation_params) if task.operation_params else None,
+            "service": model_service_view(config) if config else None,
             "config_revision": task.config_revision,
         }
 
@@ -6063,14 +6158,23 @@ async def cancel_job_document_task(task_id: str) -> dict[str, str]:
 async def retry_job_document_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        return await _retry_failed_task(
+        result = await _retry_failed_task(
             session,
             previous,
             task_types=frozenset({"job_document"}),
             not_found_detail="找不到可重试的求职文档任务。",
             not_retryable_detail="只有失败的求职文档任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试求职文档生成。",
+            require_connectivity=True,
         )
+        # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
+        new_task = await session.get(GenerationTaskRow, result["task_id"])
+        config = await session.get(ModelConfigRow, new_task.config_id) if new_task else None
+        if new_task is not None and config is not None:
+            params = json.loads(new_task.operation_params or "{}")
+            result["params"] = params
+            result["preview"] = task_preview_view(result["input_snapshot"], config, params)
+        return result
 
 
 def job_document_markers(record: JobDocumentRow) -> list[dict[str, Any]]:
@@ -10098,7 +10202,7 @@ INTERVIEW_VERSION_SOURCES = ("model", "user_edit")
 
 class InterviewInput(BaseModel):
     """面试准备任务输入（AC1/AC2）：选定简历版本、可选岗位目标、显式已核实档案条目、
-    问题类别与数量上限、用户补充上下文、按次身份放行与未识别内容勾选。"""
+    问题类别与数量上限、用户补充上下文、按次身份放行与未识别内容勾选、可选模板。"""
 
     resume_id: int | None = None
     raw_revision: int
@@ -10111,6 +10215,8 @@ class InterviewInput(BaseModel):
     categories: list[str] = Field(min_length=1)
     question_count: int = Field(ge=1, le=50)
     supplementary_context: str = Field(default="", max_length=5_000)
+    # 一次任务最多一个模板：标量字段结构上只接受一个；内容快照在创建时钉入参数
+    template_id: int | None = None
 
 
 class InterviewPreviewInput(InterviewInput):
@@ -10125,6 +10231,7 @@ class InterviewRequestContext(NamedTuple):
     snapshot: dict[str, Any]
     final_text: str
     identity: dict[str, Any]
+    params: dict[str, Any]
 
 
 def render_interview_final_text(snapshot: dict[str, Any]) -> str:
@@ -10214,6 +10321,9 @@ async def interview_request_context(
         raise HTTPException(status_code=409, detail="结构化简历已变化，请重新加载后再预览或发起面试准备。")
     if require_outbound_confirmation and config.consented_base_url != config.base_url:
         raise HTTPException(status_code=409, detail="请先确认向该模型服务发送简历内容。")
+    if require_outbound_confirmation:
+        # AC5：连通性测试成功后配置才可用于新 AI 任务（预览不外发，不受此门禁）
+        require_connectivity_for_new_tasks(config)
 
     # 已核实档案条目：仅显式选择的条目进入输入；缺失 404、未核实 422（AC1 闸门）
     career_entries: list[dict[str, Any]] = []
@@ -10357,11 +10467,31 @@ async def interview_request_context(
         "filtered": sorted(filtered),
         "fields": identity_report_fields,
     }
-    return InterviewRequestContext(config, resume, snapshot, final_text, identity_report)
+    # 模板内容快照（工单 11 AC2）：创建时钉入任务参数，模板后续编辑/删除不改历史任务
+    template_snapshot = None
+    if payload.template_id is not None:
+        template_row = await _get_template_row(session, payload.template_id)
+        if not template_row.enabled:
+            raise HTTPException(status_code=409, detail="模板未启用，无法用于新的生成任务。")
+        template_snapshot = template_content_snapshot(template_row)
+    params: dict[str, Any] = {
+        # mode=full：成功创建新面试记录；单题重生成走 mode=single_question
+        "mode": "full",
+        "structure_revision": resume.structure_revision,
+        "categories": list(payload.categories),
+        "question_count": payload.question_count,
+        "supplementary_context": payload.supplementary_context,
+        "include_unrecognized": payload.include_unrecognized,
+        "allowed_identity_ids": sorted(set(payload.allowed_identity_ids)),
+        "career_entry_ids": list(payload.career_entry_ids),
+        "job_target_id": payload.job_target_id,
+        "template_snapshot": template_snapshot,
+    }
+    return InterviewRequestContext(config, resume, snapshot, final_text, identity_report, params)
 
 
-def interview_service_view(config: ModelConfigRow) -> dict[str, Any]:
-    """预览/创建响应中的接收服务视图（AC4：配置名称 + Base URL + 模型名称）。"""
+def model_service_view(config: ModelConfigRow) -> dict[str, Any]:
+    """预览/创建/重试响应中的接收服务视图（AC4：配置名称 + Base URL + 模型名称）。"""
     return {
         "config_id": config.id,
         "name": config.name,
@@ -10371,16 +10501,65 @@ def interview_service_view(config: ModelConfigRow) -> dict[str, Any]:
     }
 
 
+def fact_constraint_summary() -> list[str]:
+    """统一事实与隐私约束摘要（AC3）：预览与重试展示；约束优先于模板规则。"""
+    return [
+        "只依据输入资料生成，不补造事实、数字、时间、职责、技能或成果",
+        "无法对应输入资料的表述将标记为需核实或待补充，用户确认不代表系统验证",
+        "直接身份信息默认过滤，仅放行用户按次选择的字段",
+        "模板只影响表达偏好，不能扩大外发范围或要求补造事实",
+    ]
+
+
+def task_preview_view(snapshot: dict[str, Any], config: ModelConfigRow, params: dict[str, Any]) -> dict[str, Any]:
+    """统一发送前预览视图（AC3/AC4/AC7）：最终文本、接收服务、身份过滤结果、
+    生成参数、模板快照与事实约束摘要。预览、创建与主动重试共用同一视图语义，
+    重试从固定快照重建展示，不读取模板当前值。
+
+    快照形态兼容 08（identity.final_text）与 09（identity_filter/outbound_text）。
+    """
+    identity_block = snapshot.get("identity") or {}
+    filter_block = snapshot.get("identity_filter") or {}
+    released = sorted(identity_block.get("released") or filter_block.get("released") or [])
+    filtered = sorted(identity_block.get("filtered") or filter_block.get("filtered") or [])
+    fields = identity_block.get("fields")
+    if fields is None:
+        entries = identity_block.get("selected") or snapshot.get("identity_fields") or []
+        released_set = set(released)
+        filtered_set = set(filtered)
+        fields = [
+            {
+                "id": entry.get("field_id"),
+                "kind": entry.get("kind"),
+                "label": entry.get("label"),
+                "released": entry.get("field_id") in released_set,
+                "filtered": entry.get("field_id") in filtered_set,
+            }
+            for entry in entries
+        ]
+    return {
+        "final_text": str(snapshot.get("final_text") or snapshot.get("outbound_text") or ""),
+        "service": model_service_view(config),
+        "identity": {"released": released, "filtered": filtered, "fields": fields},
+        "params": params,
+        "template": params.get("template_snapshot"),
+        "fact_constraints": fact_constraint_summary(),
+    }
+
+
 @app.post("/api/interview-preview")
 async def preview_interview(payload: InterviewPreviewInput) -> dict[str, Any]:
-    """生成前预览（AC4）：实际资料、身份字段过滤结果、接收服务与最终文本。"""
+    """生成前预览（AC3/AC4）：最终文本、接收服务、身份过滤、生成参数与事实约束摘要。"""
     async with SessionFactory() as session:
         context = await interview_request_context(session, payload, require_outbound_confirmation=False)
         return {
             "input_snapshot": context.snapshot,
             "final_text": context.final_text,
             "identity": context.identity,
-            "service": interview_service_view(context.config),
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "raw_revision": context.resume.raw_revision,
             "structure_revision": context.resume.structure_revision,
         }
@@ -10400,23 +10579,8 @@ async def create_interview_task(payload: InterviewInput) -> dict[str, Any]:
             config_id=context.config.id,
             config_revision=context.config.config_revision,
             input_snapshot=json.dumps(context.snapshot, ensure_ascii=False),
-            operation_params=json.dumps(
-                {
-                    # mode=full：成功创建新面试记录；单题重生成走 mode=single_question
-                    "mode": "full",
-                    "structure_revision": context.resume.structure_revision,
-                    "categories": list(payload.categories),
-                    "question_count": payload.question_count,
-                    "supplementary_context": payload.supplementary_context,
-                    "include_unrecognized": payload.include_unrecognized,
-                    "allowed_identity_ids": sorted(set(payload.allowed_identity_ids)),
-                    "career_entry_ids": list(payload.career_entry_ids),
-                    "job_target_id": payload.job_target_id,
-                    # 工单 11 模板快照挂点：默认无模板，后续在本参数附加 template_snapshot
-                    "template_snapshot": None,
-                },
-                ensure_ascii=False,
-            ),
+            # 任务参数在请求上下文中统一构建（含模板内容快照，工单 11 AC2）
+            operation_params=json.dumps(context.params, ensure_ascii=False),
             # 绑定岗位目标：目标删除时取消/清理在途任务（工单 07 动态级联按列发现）；
             # 已完成面试记录存于 interview_records（无绑定列），按规格保留并标记基于旧目标
             job_target_id=payload.job_target_id,
@@ -10428,7 +10592,10 @@ async def create_interview_task(payload: InterviewInput) -> dict[str, Any]:
             "input_snapshot": context.snapshot,
             "final_text": context.final_text,
             "identity": context.identity,
-            "service": interview_service_view(context.config),
+            "service": model_service_view(context.config),
+            "params": context.params,
+            "template": context.params.get("template_snapshot"),
+            "fact_constraints": fact_constraint_summary(),
             "config_revision": context.config.config_revision,
             "status": "created",
         }
@@ -10520,9 +10687,12 @@ class InterviewEditHistoryRow(Base):
     )
 
 
-def interview_system_prompt() -> str:
-    """面试准备系统提示词：事实边界 + 四类问题 + 固定 JSON 输出形状。"""
-    return (
+def interview_system_prompt(template_snapshot: dict[str, Any] | None = None) -> str:
+    """面试准备系统提示词：事实边界 + 四类问题 + 固定 JSON 输出形状。
+
+    模板（工单 11 AC2）只追加表达偏好；事实准确性与隐私约束始终优先于模板规则。
+    """
+    prompt = (
         "你是面试准备教练。只根据用户提供的输入资料（结构化简历、已核实职业档案条目、"
         "岗位目标、用户补充上下文）生成面试准备内容。"
         "严禁编造输入中没有依据的事实、数字、时间、职责、技能或成果；"
@@ -10535,6 +10705,33 @@ def interview_system_prompt() -> str:
         "star_points 按 STAR（情境、任务、行动、结果）给出可在输入资料中核对的要点；"
         "只生成用户所选类别与数量上限内的问题。"
     )
+    template_lines = render_template_prompt_lines(template_snapshot)
+    if template_lines:
+        prompt += "".join(template_lines)
+    return prompt
+
+
+def render_template_prompt_lines(template_snapshot: dict[str, Any] | None) -> list[str]:
+    """把模板内容快照渲染为系统提示追加行；无模板返回空列表。
+
+    模板只表达生成偏好（优化规则/关键词/风格），事实约束与隐私约束优先，
+    因此这里只描述表达要求，不引入新的事实来源或外发范围。
+    """
+    if not template_snapshot:
+        return []
+    lines = ["用户选择的自定义模板（只影响表达与措辞偏好，事实准确性与隐私约束优先）："]
+    rules = [str(rule) for rule in template_snapshot.get("optimization_rules") or [] if str(rule).strip()]
+    if rules:
+        lines.append("优化规则：" + "；".join(rules) + "。")
+    keywords = [str(k) for k in template_snapshot.get("keyword_preferences") or [] if str(k).strip()]
+    if keywords:
+        lines.append("关键词偏好：" + "、".join(keywords) + "。")
+    style = str(template_snapshot.get("expression_style") or "").strip()
+    if style:
+        lines.append("表达风格：" + style + "。")
+    if len(lines) == 1:
+        return []
+    return ["\n" + "\n".join(lines)]
 
 
 def extract_json_interview(content: str) -> dict[str, Any]:
@@ -10777,7 +10974,8 @@ async def get_interview_task(task_id: str) -> dict[str, Any]:
             "record": json.loads(task.record_json) if task.record_json else None,
             "error_category": task.error_category,
             "input_snapshot": json.loads(task.input_snapshot) if task.input_snapshot else None,
-            "service": config.base_url if config else None,
+            "params": json.loads(task.operation_params) if task.operation_params else None,
+            "service": model_service_view(config) if config else None,
             "config_revision": task.config_revision,
         }
 
@@ -10848,14 +11046,23 @@ async def cancel_interview_task(task_id: str) -> dict[str, str]:
 async def retry_interview_task(task_id: str) -> dict[str, Any]:
     async with SessionFactory() as session:
         previous = await session.get(GenerationTaskRow, task_id)
-        return await _retry_failed_task(
+        result = await _retry_failed_task(
             session,
             previous,
             task_types=frozenset({"interview_preparation"}),
             not_found_detail="找不到可重试的面试准备任务。",
             not_retryable_detail="只有失败的面试准备任务可以重试。",
             no_selected_config_detail="请先选择模型配置后再重试面试准备。",
+            require_connectivity=True,
         )
+        # 主动重试重新预览（AC7）：从固定快照与参数重建服务/范围/模板展示
+        new_task = await session.get(GenerationTaskRow, result["task_id"])
+        config = await session.get(ModelConfigRow, new_task.config_id) if new_task else None
+        if new_task is not None and config is not None:
+            params = json.loads(new_task.operation_params or "{}")
+            result["params"] = params
+            result["preview"] = task_preview_view(result["input_snapshot"], config, params)
+        return result
 
 
 async def _persist_interview_success(
@@ -10985,7 +11192,7 @@ async def run_interview_task(task_id: str) -> None:
         request_body = {
             "model": model_name,
             "messages": [
-                {"role": "system", "content": interview_system_prompt()},
+                {"role": "system", "content": interview_system_prompt(operation_params.get("template_snapshot"))},
                 {"role": "user", "content": final_text},
             ],
             "stream": True,
@@ -11186,6 +11393,8 @@ async def regenerate_interview_question(record_id: str, question_id: int) -> dic
         if slot.deleted:
             raise HTTPException(status_code=409, detail="题目已删除，请先恢复后再重新生成。")
         config = await _selected_model_config(session, operation="重新生成题目")
+        # AC5：单题重生成也是新 AI 任务，要求连通性测试成功
+        require_connectivity_for_new_tasks(config)
         params = json.loads(record.generation_params or "{}")
         params["mode"] = "single_question"
         params["record_id"] = record.id

@@ -1,5 +1,12 @@
 /** 求职配套文档（工单 09）：预览、任务生命周期、记录编辑/历史/复制/标记与导出。 */
 
+import type {
+  ModelServiceView,
+  TaskGenerationParams,
+  TaskPreviewView,
+  TemplateSnapshot,
+} from './generation-task-types'
+
 export type JobDocType = 'cover_letter' | 'application_email' | 'hr_message' | 'self_intro'
 
 export type JobDocumentScenario = {
@@ -29,6 +36,8 @@ export type JobDocumentInput = {
   channel?: string | null
   intro_duration?: '1min' | '3min' | null
   user_context?: string | null
+  /** 一次任务最多一个模板（工单 11 AC2）；创建时钉入内容快照 */
+  template_id?: number | null
 }
 
 export type JobDocumentIdentityFilter = {
@@ -53,9 +62,14 @@ export type JobDocumentSnapshot = {
 
 export type JobDocumentPreview = {
   input_snapshot: JobDocumentSnapshot
-  service: string
+  /** 工单 11 AC4：始终展示配置名称、Base URL 与模型名称 */
+  service: ModelServiceView
   config_id: number
   config_revision: number
+  /** 工单 11 AC3：生成参数、模板快照与事实约束摘要随预览一并展示 */
+  params: TaskGenerationParams
+  template: TemplateSnapshot | null
+  fact_constraints: string[]
   raw_revision: number | null
   structure_revision: number | null
   scope: string
@@ -109,7 +123,8 @@ export type JobDocumentTask = {
   record: (JobDocumentRecord & { input_snapshot: JobDocumentSnapshot }) | null
   error_category?: string | null
   input_snapshot?: JobDocumentSnapshot | null
-  service?: string | null
+  service?: ModelServiceView | null
+  params?: TaskGenerationParams | null
   config_revision: number
 }
 
@@ -170,7 +185,9 @@ export async function cancelJobDocumentTask(taskId: string): Promise<JobDocument
   )
 }
 
-export async function retryJobDocumentTask(taskId: string): Promise<JobDocumentTask & { retried_from?: string }> {
+export async function retryJobDocumentTask(
+  taskId: string,
+): Promise<JobDocumentTask & { retried_from?: string; preview?: TaskPreviewView }> {
   return json(
     await fetch(`${apiBase}/job-documents/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' }),
     '无法重试求职文档任务。',

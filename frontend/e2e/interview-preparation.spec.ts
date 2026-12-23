@@ -66,9 +66,10 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
       const chunks: Buffer[] = []
       request.on('data', (chunk) => chunks.push(chunk))
       request.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
         requests.push({
           authorization: request.headers.authorization,
-          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+          body,
         })
         if (failNext) {
           failNext = false
@@ -77,6 +78,20 @@ const interviewFixture = test.extend<{ interviewService: InterviewService }>({
           return
         }
         response.statusCode = 200
+        // 非流式请求（如连通性测试）按 OpenAI 契约回普通 JSON；流式任务才回 SSE
+        if (!body.stream) {
+          response.setHeader('Content-Type', 'application/json')
+          response.end(
+            JSON.stringify({
+              id: 'chatcmpl-interview-nonstream',
+              object: 'chat.completion',
+              created: 1,
+              model: 'controlled-interview-model',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
+            }),
+          )
+          return
+        }
         response.setHeader('Content-Type', 'text/event-stream')
         response.setHeader('Cache-Control', 'no-cache')
         const step = Math.max(1, Math.floor(INTERVIEW_CONTENT.length / 6))
@@ -146,6 +161,10 @@ async function seedConfig(page: Page, baseUrl: string) {
   const selectButton = config.getByRole('button', { name: '设为当前配置' })
   if ((await selectButton.count()) > 0) await selectButton.click()
   await expect(config.getByText('当前配置')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
+  // 工单 11 AC5：新 AI 任务要求连通性测试成功——种子配置必须先测通
+  await config.getByRole('button', { name: '测试连接' }).click()
+  await page.getByRole('dialog', { name: '连接测试说明' }).getByRole('button', { name: '确认并测试' }).click()
+  await expect(page.getByRole('status')).toContainText('连接成功', { timeout: NETWORK_ASSERT_TIMEOUT })
 }
 
 async function seedResume(page: Page, versionName: string) {
@@ -204,6 +223,7 @@ interviewFixture('面试准备完整旅程：预览过滤、生成、编辑、�
 
   await clearAll(page)
   await seedConfig(page, interviewService.baseUrl)
+  interviewService.requests.length = 0 // 连通性探测不计入业务外发断言
   await seedResume(page, '面试准备测试简历')
   await seedIdentityEntryAndTarget(page)
 
@@ -377,8 +397,10 @@ interviewFixture('面试准备失败不保存记录且可主动重试重放固�
   test.skip(process.env.MOCK_API === '1', 'mock-api 不模拟面试准备外发旅程，需要真实后端')
 
   await clearAll(page)
-  interviewService.setFailNext(true)
+  // 先种子配置（连通性测试须在 mock 可用时完成），再打开失败开关（工单 11 AC5）
   await seedConfig(page, interviewService.baseUrl)
+  interviewService.requests.length = 0 // 连通性探测不计入业务外发断言
+  interviewService.setFailNext(true)
   await seedResume(page, '面试失败重试简历')
 
   await page.goto('/interview')

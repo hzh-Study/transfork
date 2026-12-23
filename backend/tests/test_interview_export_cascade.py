@@ -118,7 +118,12 @@ async def seed_config(client: AsyncClient, base_url: str) -> dict:
     assert resp.status_code == 200, resp.text
     resp = await client.post(f"/api/model-configs/{config['id']}/confirm-resume-outbound")
     assert resp.status_code == 200, resp.text
-    return resp.json()["config"]
+    config = resp.json()["config"]
+    # 工单 11 AC5：新 AI 任务要求连通性测试成功
+    resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["success"] is True, resp.text
+    return config
 
 
 async def wait_terminal(client: AsyncClient, path: str, timeout: float = 20.0) -> dict:

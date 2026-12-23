@@ -57,12 +57,12 @@ async def seed_resume_revisions(client: AsyncClient) -> dict:
     }
 
 
-async def seed_config(client: AsyncClient, base_url: str) -> dict:
+async def seed_config(client: AsyncClient, mock: MockOpenAIServer) -> dict:
     resp = await client.post(
         "/api/model-configs",
         json={
             "name": "面试任务验收配置",
-            "base_url": base_url,
+            "base_url": mock.base_url,
             "model_name": "interview-lifecycle-model",
             "api_key": "sk-interview-lifecycle",
         },
@@ -73,7 +73,13 @@ async def seed_config(client: AsyncClient, base_url: str) -> dict:
     assert resp.status_code == 200, resp.text
     resp = await client.post(f"/api/model-configs/{config['id']}/confirm-resume-outbound")
     assert resp.status_code == 200, resp.text
-    return resp.json()["config"]
+    config = resp.json()["config"]
+    # 工单 11 AC5：新 AI 任务要求连通性测试成功；须在设置失败模式之前调用
+    resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["success"] is True, resp.text
+    mock.reset()  # 探测请求不计入业务外发断言
+    return config
 
 
 def interview_payload(resume: dict, config: dict, **overrides) -> dict:
@@ -132,7 +138,7 @@ class TestInterviewTaskLifecycle:
         """AC5：完整成功 → 独立面试记录 + 输入快照 + 岗位目标快照 + 生成参数 + 来源状态。"""
         mock_openai.set_mode("interview_ok")
         resume = await seed_resume_revisions(client)
-        config = await seed_config(client, mock_openai.base_url)
+        config = await seed_config(client, mock_openai)
         created_resp = await client.post("/api/interview-tasks", json=interview_payload(resume, config))
         assert created_resp.status_code == 200, created_resp.text
         created = created_resp.json()
@@ -198,9 +204,10 @@ class TestInterviewTaskLifecycle:
         self, client: AsyncClient, mock_openai: MockOpenAIServer
     ) -> None:
         """AC11：失败 → 丢弃部分输出、不保存记录、不自动重发。"""
-        mock_openai.set_mode("http500")
         resume = await seed_resume_revisions(client)
-        config = await seed_config(client, mock_openai.base_url)
+        # 先测通连通性再切失败模式（AC5 门禁要求种子时 mock 可用）
+        config = await seed_config(client, mock_openai)
+        mock_openai.set_mode("http500")
         created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
         await client.post(f"/api/interview-tasks/{created['task_id']}/start")
         body = await wait_terminal(client, f"/api/interview-tasks/{created['task_id']}")
@@ -241,7 +248,7 @@ class TestInterviewTaskLifecycle:
         """AC11：取消 → 丢弃部分输出、不保存记录。"""
         mock_openai.set_mode("stream_slow", chunk_interval=0.3, chunk_count=40)
         resume = await seed_resume_revisions(client)
-        config = await seed_config(client, mock_openai.base_url)
+        config = await seed_config(client, mock_openai)
         created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
         await client.post(f"/api/interview-tasks/{created['task_id']}/start")
         await asyncio.sleep(0.5)
@@ -261,7 +268,7 @@ class TestInterviewTaskLifecycle:
         """AC8/AC11：创建后简历变化 → 任务按旧快照完成，记录读取时标记基于旧内容。"""
         mock_openai.set_mode("interview_ok")
         resume = await seed_resume_revisions(client)
-        config = await seed_config(client, mock_openai.base_url)
+        config = await seed_config(client, mock_openai)
         created = (await client.post("/api/interview-tasks", json=interview_payload(resume, config))).json()
 
         # 任务创建后来源简历被修改（其他会话/操作）

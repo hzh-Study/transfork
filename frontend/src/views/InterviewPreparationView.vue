@@ -39,6 +39,8 @@ import { listCareerEntries } from '../domain/career-profile-api'
 import type { CareerEntry } from '../domain/career-profile-api'
 import { listIdentityFields } from '../domain/identity-api'
 import type { IdentityField } from '../domain/identity-api'
+import { listTemplates } from '../domain/templates-api'
+import type { Template } from '../domain/templates-api'
 
 const store = useResumeStore()
 const versionsStore = useResumeVersionsStore()
@@ -48,6 +50,7 @@ const configs = ref<ModelConfig[]>([])
 const records = ref<InterviewRecord[]>([])
 const careerEntries = ref<CareerEntry[]>([])
 const identityFields = ref<IdentityField[]>([])
+const templates = ref<Template[]>([])
 const activeRecord = ref<InterviewRecord | null>(null)
 
 // 预览对话框输入
@@ -61,6 +64,8 @@ const selectedEntryIds = ref<number[]>([])
 const includeUnrecognized = ref(false)
 const allowedIdentityIds = ref<number[]>([])
 const supplementaryContext = ref('')
+// 工单 11 AC2：一次任务最多一个模板（'' = 不使用模板）
+const selectedTemplateId = ref<number | ''>('')
 
 // 任务与重试
 const task = ref<InterviewTask | null>(null)
@@ -124,6 +129,7 @@ function requestPayload(): InterviewInput | null {
     categories: [...selectedCategories.value],
     question_count: questionCount.value,
     supplementary_context: supplementaryContext.value,
+    template_id: selectedTemplateId.value === '' ? null : selectedTemplateId.value,
   }
 }
 
@@ -151,6 +157,7 @@ async function load() {
   configs.value = await listModelConfigs().catch(() => [])
   careerEntries.value = await listCareerEntries({ selectable_only: true }).catch(() => [])
   identityFields.value = await listIdentityFields().catch(() => [])
+  templates.value = await listTemplates().catch(() => [])
   if (versionsStore.selectedId !== null) {
     await targetsStore.load(versionsStore.selectedId).catch(() => undefined)
   }
@@ -173,7 +180,15 @@ watch(
 
 // 离散输入变化 → 重新获取服务端最终外发预览（补充上下文在发送前也会再刷一次）
 watch(
-  [selectedCategories, questionCount, previewTargetId, selectedEntryIds, includeUnrecognized, allowedIdentityIds],
+  [
+    selectedCategories,
+    questionCount,
+    previewTargetId,
+    selectedEntryIds,
+    includeUnrecognized,
+    allowedIdentityIds,
+    selectedTemplateId,
+  ],
   () => {
     if (previewOpen.value && !task.value && !retryPreview.value) void refreshPreview()
   },
@@ -546,7 +561,7 @@ function questionCountLabel(record: InterviewRecord): number {
     </header>
 
     <p v-if="status" role="status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{{ status }}</p>
-    <p v-if="error" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{{ error }}</p>
+    <p v-if="error" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800" data-testid="interview-error">{{ error }}</p>
 
     <section v-if="!store.loading && !activeRecord" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div class="flex flex-wrap items-center justify-between gap-4">
@@ -731,6 +746,9 @@ function questionCountLabel(record: InterviewRecord): number {
         <p class="mt-1 text-sm text-slate-700">
           {{ selectedConfig?.base_url || '未选择模型配置' }}（模型：{{ selectedConfig?.model_name || '未知' }}，配置版本 {{ selectedConfig?.config_revision ?? '未知' }}）
         </p>
+        <p v-if="task?.params?.template_snapshot" class="mt-2 text-sm text-slate-700" data-testid="interview-retry-template">
+          模板快照：{{ (task.params.template_snapshot as { template_name?: string }).template_name ?? '（无名称）' }}
+        </p>
         <p class="mt-3 text-sm text-slate-600">重试重放固定快照与参数，不使用当前简历内容重新生成。</p>
       </template>
       <template v-else-if="!task?.record">
@@ -741,6 +759,16 @@ function questionCountLabel(record: InterviewRecord): number {
           <p>模型：{{ serviceView?.model_name || selectedConfig?.model_name || '未知' }}</p>
           <p class="mt-2 text-slate-600">模型服务政策与潜在费用由配置服务方决定；发送内容只用于本次面试准备，不会写回简历或档案。</p>
         </div>
+
+        <div class="mt-3 rounded-xl border border-slate-200 p-3 text-sm text-slate-700" data-testid="interview-fact-constraints">
+          <p class="font-medium">事实与隐私约束（优先于模板规则）</p>
+          <ul class="mt-1 list-inside list-disc space-y-0.5 text-xs text-slate-600">
+            <li v-for="line in preview?.fact_constraints ?? []" :key="line">{{ line }}</li>
+          </ul>
+        </div>
+        <p v-if="preview?.template" class="mt-2 text-sm text-slate-700" data-testid="interview-preview-template">
+          模板：{{ preview.template.template_name }}（快照于 {{ preview.template.snapshot_at }} 钉入任务）
+        </p>
 
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
           <div>
@@ -853,6 +881,21 @@ function questionCountLabel(record: InterviewRecord): number {
             placeholder="补充面试官已知的信息、公司背景或个人注意事项（只写事实）"
             data-testid="interview-supplementary"
           ></textarea>
+        </div>
+
+        <div class="mt-4">
+          <label class="mb-1 block text-sm font-medium" for="interview-template-select">自定义模板（可选，一次最多一个）</label>
+          <select
+            id="interview-template-select"
+            v-model="selectedTemplateId"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            data-testid="interview-template-select"
+          >
+            <option value="">不使用模板</option>
+            <option v-for="template in templates.filter((item) => item.enabled)" :key="template.id" :value="template.id">
+              {{ template.name }}
+            </option>
+          </select>
         </div>
 
         <el-checkbox v-model="includeUnrecognized" class="mt-3" data-testid="interview-include-unrecognized">

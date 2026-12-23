@@ -108,7 +108,7 @@ async def seed_resume(client: AsyncClient, raw_text: str = RAW) -> dict:
     return resp.json()["resume"]
 
 
-async def seed_config(client: AsyncClient, base_url: str) -> dict:
+async def seed_config(client: AsyncClient, base_url: str, *, mock: MockOpenAIServer | None = None) -> dict:
     resp = await client.post(
         "/api/model-configs",
         json={
@@ -124,7 +124,15 @@ async def seed_config(client: AsyncClient, base_url: str) -> dict:
     assert resp.status_code == 200, resp.text
     resp = await client.post(f"/api/model-configs/{config['id']}/confirm-resume-outbound")
     assert resp.status_code == 200, resp.text
-    return resp.json()["config"]
+    config = resp.json()["config"]
+    # 工单 11 AC5：新 AI 任务要求连通性测试成功（须在设置失败模式之前调用）；
+    # 纯预览用例可指向死端点，此时不校验成功
+    resp = await client.post(f"/api/model-configs/{config['id']}/test-connection")
+    assert resp.status_code == 200, resp.text
+    if mock is not None:
+        assert resp.json()["success"] is True, resp.text
+        mock.reset()  # 探测请求不计入业务外发断言
+    return config
 
 
 async def create_target(client: AsyncClient, version_id: int, payload: dict | None = None) -> dict:
@@ -203,7 +211,10 @@ async def test_preview_generic_cover_letter_returns_outbound_service_and_identit
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["service"] == "http://preview-model.example/v1"
+    # 工单 11 AC4：预览始终展示配置名称、Base URL 与模型名称（统一服务视图）
+    assert body["service"]["base_url"] == "http://preview-model.example/v1"
+    assert body["service"]["name"]
+    assert body["service"]["model_name"]
     assert body["scope"] == "job_document"
     snapshot = body["input_snapshot"]
     assert snapshot["doc_type"] == "cover_letter"
@@ -385,7 +396,7 @@ async def test_task_success_saves_independent_record(client: AsyncClient, mock_o
 
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
 
     created = await create_and_start_job_document(client, resume, config, user_context="请突出我的服务端开发经验。")
     body = await wait_terminal(client, f"/api/job-documents/tasks/{created['task_id']}")
@@ -426,9 +437,10 @@ async def test_task_success_saves_independent_record(client: AsyncClient, mock_o
 
 async def test_failure_and_cancel_save_no_partial_record(client: AsyncClient, mock_openai):
     """失败与取消都不保存部分输出、不产生求职文档记录。"""
-    mock_openai.set_mode("http500")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    # 先测通连通性再切失败模式（AC5 门禁要求种子时 mock 可用）
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
+    mock_openai.set_mode("http500")
 
     failed = await create_and_start_job_document(client, resume, config, title="失败不留档")
     body = await wait_terminal(client, f"/api/job-documents/tasks/{failed['task_id']}")
@@ -449,9 +461,10 @@ async def test_failure_and_cancel_save_no_partial_record(client: AsyncClient, mo
 
 async def test_truncated_output_saves_no_record(client: AsyncClient, mock_openai):
     """流被截断（无完成信号）→ 任务失败，不保存不完整内容。"""
-    mock_openai.set_mode("truncated")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    # 先测通连通性再切截断模式（AC5 门禁要求种子时 mock 可用）
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
+    mock_openai.set_mode("truncated")
 
     created = await create_and_start_job_document(client, resume, config, title="截断不留档")
     body = await wait_terminal(client, f"/api/job-documents/tasks/{created['task_id']}")
@@ -463,9 +476,10 @@ async def test_truncated_output_saves_no_record(client: AsyncClient, mock_openai
 
 async def test_retry_replays_fixed_snapshot_and_params(client: AsyncClient, mock_openai):
     """用户主动重试：新任务沿用原输入快照与参数，再次外发同一最终文本。"""
-    mock_openai.set_mode("http500")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    # 先测通连通性再切失败模式（AC5 门禁要求种子时 mock 可用）
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
+    mock_openai.set_mode("http500")
 
     first = await create_and_start_job_document(client, resume, config, title="重试旅程", user_context="固定上下文")
     body = await wait_terminal(client, f"/api/job-documents/tasks/{first['task_id']}")
@@ -497,7 +511,7 @@ async def test_sse_events_stream_terminal_status(client: AsyncClient, mock_opena
     """任务 ID 订阅 SSE：推送 status 事件并在终态结束。"""
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
     created = await create_and_start_job_document(client, resume, config, title="SSE 旅程")
 
     statuses: list[str] = []
@@ -519,7 +533,7 @@ async def test_regenerate_creates_new_record_without_overwriting(client: AsyncCl
     """重生成创建新记录：同（简历、目标、类型）多份并存，以标题区分，不覆盖旧文档。"""
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
     version_id = await current_version_id(client)
     target = await create_target(client, version_id)
 
@@ -572,7 +586,7 @@ async def test_only_verified_career_entries_accepted(client: AsyncClient):
 async def test_generic_document_without_resume(client: AsyncClient, mock_openai):
     """不选简历也能生成通用文档（仅补充上下文）；记录 resume_id 为空。"""
     mock_openai.set_mode("job_document_ok")
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
 
     resp = await client.post(
         "/api/job-documents/tasks",
@@ -608,7 +622,7 @@ async def seed_success_record(client: AsyncClient, mock_openai, **overrides) -> 
     """跑一次成功生成，返回任务 record（含 id）。"""
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
     created = await create_and_start_job_document(client, resume, config, **overrides)
     body = await wait_terminal(client, f"/api/job-documents/tasks/{created['task_id']}")
     assert body["status"] == "succeeded", body
@@ -856,7 +870,7 @@ async def test_delete_job_target_keeps_documents_with_old_target_mark(client: As
     """岗位目标删除后已完成文档保留目标快照并标记基于旧目标，仍可查看导出。"""
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
     version_id = await current_version_id(client)
     target = await create_target(client, version_id)
     created = await create_and_start_job_document(
@@ -937,9 +951,10 @@ async def test_lock_blocks_job_document_endpoints(client: AsyncClient):
 async def test_timeout_saves_no_record(client: AsyncClient, mock_openai, monkeypatch):
     """模型响应超时（US65 可配置，测试钉 2s）→ 任务失败，不保存部分输出。"""
     monkeypatch.setenv("OFFRESUME_TASK_TIMEOUT_SECONDS", "2")
-    mock_openai.set_mode("slow", delay=6.0)
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    # 先测通连通性再切慢速模式（AC5 门禁要求种子时 mock 可用）
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
+    mock_openai.set_mode("slow", delay=6.0)
 
     created = await create_and_start_job_document(client, resume, config, title="超时不留档")
     body = await wait_terminal(client, f"/api/job-documents/tasks/{created['task_id']}", timeout=15.0)
@@ -954,7 +969,7 @@ async def test_editing_job_target_marks_documents_old_target(client: AsyncClient
     """岗位目标编辑后，已完成文档保留快照并在读取时标记基于旧目标。"""
     mock_openai.set_mode("job_document_ok")
     resume = await seed_resume(client)
-    config = await seed_config(client, mock_openai.base_url)
+    config = await seed_config(client, mock_openai.base_url, mock=mock_openai)
     version_id = await current_version_id(client)
     target = await create_target(client, version_id)
     created = await create_and_start_job_document(
