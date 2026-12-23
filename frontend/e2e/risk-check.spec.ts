@@ -87,7 +87,7 @@ async function openRiskPage(page: Page): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await page.goto('/risk', { waitUntil: 'commit' })
-      await expect(page.getByTestId('start-risk-check')).toBeVisible({ timeout: 30000 })
+      await expect(page.getByTestId('start-risk-check')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       lastError = cause
@@ -99,11 +99,11 @@ async function openRiskPage(page: Page): Promise<void> {
 async function runDetection(page: Page) {
   await openRiskPage(page)
   const button = page.getByTestId('start-risk-check')
-  await expect(button).toBeEnabled({ timeout: 30000 })
-  await button.click({ timeout: 30000 })
+  await expect(button).toBeEnabled({ timeout: NETWORK_ASSERT_TIMEOUT })
+  await button.click({ timeout: NETWORK_ASSERT_TIMEOUT })
   // 检测 POST 走 vite 代理：套件负载下慢响应可达30s+（叠加宿主停顿）；
-  // 检测 POST 非幂等，等足 60s 而不是重发。
-  await expect(page.getByTestId('risk-status')).toContainText('检测完成', { timeout: 60000 })
+  // 检测 POST 非幂等，引用 NETWORK_ASSERT_TIMEOUT 等足而不是重发。
+  await expect(page.getByTestId('risk-status')).toContainText('检测完成', { timeout: NETWORK_ASSERT_TIMEOUT })
 }
 
 test('检测旅程：本地六类问题、证据位置、无法判断与规则版本', async ({ page, request }) => {

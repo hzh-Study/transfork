@@ -22,24 +22,12 @@ PASSWORD = "correct-horse-battery-1"
 
 @pytest_asyncio.fixture
 async def client():
+    from conftest import TABLES
+
     from app.main import app, engine
 
     async with engine.begin() as conn:
-        for table in (
-            "instance_lock",
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "matching_records",
-            "ats_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "job_targets",
-            "resume_edit_history",
-            "resume_source_files",
-            "identity_fields",
-        ):
+        for table in TABLES:
             await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
 
     async with app.router.lifespan_context(app):

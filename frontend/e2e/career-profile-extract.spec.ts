@@ -81,7 +81,7 @@ async function openCareerPage(page: Page): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await page.goto('/career-profile', { waitUntil: 'commit' })
-      await expect(page.getByTestId('career-extract-button')).toBeVisible({ timeout: 30000 })
+      await expect(page.getByTestId('career-extract-button')).toBeVisible({ timeout: NETWORK_ASSERT_TIMEOUT })
       return
     } catch (cause) {
       lastError = cause

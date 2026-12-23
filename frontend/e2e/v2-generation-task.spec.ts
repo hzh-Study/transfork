@@ -1,6 +1,12 @@
-import { createServer, type Server } from 'node:http'
+import { createServer } from 'node:http'
 import { expect, test, type Page } from '@playwright/test'
-import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
+import {
+  FILE_WALL_TIMEOUT,
+  NETWORK_ASSERT_TIMEOUT,
+  openAiCompletionJson,
+  startControlledModelServer,
+  writeSseCompletion,
+} from './helpers'
 
 /**
  * 工单 11：V2 生成任务生命周期与模板应用旅程（真后端 + 受控模型服务）。
@@ -76,11 +82,9 @@ function contentForRequest(body: Record<string, unknown>): string {
 async function startControlledModel(): Promise<ControlledModel> {
   const requests: CapturedRequest[] = []
   let failNext = false
-  const server: Server = createServer((request, response) => {
-    const chunks: Buffer[] = []
-    request.on('data', (chunk) => chunks.push(chunk))
-    request.on('end', () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+  const server = await startControlledModelServer(
+    (request, response, rawBody) => {
+      const body = JSON.parse(rawBody) as Record<string, unknown>
       requests.push({
         authorization: request.headers.authorization,
         body,
@@ -96,39 +100,20 @@ async function startControlledModel(): Promise<ControlledModel> {
       // 非流式（连通性测试）回 JSON；流式任务回 SSE + [DONE]（与 mock_openai 同形）
       if (!body.stream) {
         response.setHeader('Content-Type', 'application/json')
-        response.end(
-          JSON.stringify({
-            id: 'chatcmpl-v2-11-nonstream',
-            object: 'chat.completion',
-            created: 1,
-            model: 'controlled-model',
-            choices: [{ index: 0, message: { role: 'assistant', content: 'OK', finish_reason: 'stop' } }],
-          }),
-        )
+        response.end(openAiCompletionJson({ id: 'chatcmpl-v2-11-nonstream', content: 'OK' }))
         return
       }
-      response.setHeader('Content-Type', 'text/event-stream')
-      response.setHeader('Cache-Control', 'no-cache')
-      const step = Math.max(1, Math.floor(content.length / 6))
-      for (let index = 0; index < content.length; index += step) {
-        const chunk = JSON.stringify({ choices: [{ delta: { content: content.slice(index, index + step) } }] })
-        response.write(`data: ${chunk}\n\n`)
-      }
-      response.write('data: [DONE]\n\n')
-      response.end()
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  if (!address || typeof address === 'string') throw new Error('无法启动受控模型服务')
+      writeSseCompletion(response, content)
+    },
+    '无法启动受控模型服务',
+  )
   return {
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    baseUrl: server.baseUrl,
     requests,
     setFailNext: (value: boolean) => {
       failNext = value
     },
-    close: () =>
-      new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+    close: server.close,
   }
 }
 

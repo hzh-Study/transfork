@@ -1,5 +1,5 @@
-import { createServer, type Server } from 'node:http'
 import { expect, test, type Page } from '@playwright/test'
+import { openAiCompletionJson, startControlledModelServer } from './helpers'
 
 // V1 工单 01：简历版本用户旅程（真实 FastAPI/MySQL）。
 // mock 模式不模拟完整版本语义，按约定显式 skip，不静默降低断言。
@@ -12,34 +12,21 @@ type ControlledModel = {
 const controlledModelTest = test.extend<{ controlledModel: ControlledModel }>({
   controlledModel: async ({}, use) => {
     let requests = 0
-    const server: Server = createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk) => chunks.push(chunk))
-      request.on('end', () => {
+    const server = await startControlledModelServer(
+      (_request, response) => {
         requests += 1
         response.setHeader('Content-Type', 'application/json')
         response.end(
-          JSON.stringify({
+          openAiCompletionJson({
             id: 'chatcmpl-version-test',
-            object: 'chat.completion',
-            created: 1,
-            model: 'controlled-model',
-            choices: [
-              {
-                index: 0,
-                message: { role: 'assistant', content: '星河科技｜资深工程师\n• 负责服务开发（版本优化结果）' },
-                finish_reason: 'stop',
-              },
-            ],
+            content: '星河科技｜资深工程师\n• 负责服务开发（版本优化结果）',
           }),
         )
-      })
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('无法启动可控 OpenAI-compatible 服务')
-    await use({ baseUrl: `http://127.0.0.1:${address.port}/v1`, requestCount: () => requests })
-    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+      },
+      '无法启动可控 OpenAI-compatible 服务',
+    )
+    await use({ baseUrl: server.baseUrl, requestCount: () => requests })
+    await server.close()
   },
 })
 

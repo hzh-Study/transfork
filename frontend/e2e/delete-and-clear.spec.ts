@@ -1,6 +1,5 @@
-import { createServer, type Server } from 'node:http'
 import { expect, test, type Page } from '@playwright/test'
-import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT } from './helpers'
+import { FILE_WALL_TIMEOUT, NETWORK_ASSERT_TIMEOUT, openAiCompletionJson, startControlledModelServer } from './helpers'
 
 
 // 主仓插桩实测（final-final）：冷 vite 导航可 >60s、确认步骤停滞 ~35s、
@@ -10,35 +9,18 @@ test.describe.configure({ timeout: FILE_WALL_TIMEOUT })
 
 /** 任意请求都回固定优化结果（与 resume-versions 的受控服务同形）。 */
 async function startControlledModel(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
-  const server: Server = createServer((request, response) => {
-    const chunks: Buffer[] = []
-    request.on('data', (chunk) => chunks.push(chunk))
-    request.on('end', () => {
+  return startControlledModelServer(
+    (_request, response) => {
       response.setHeader('Content-Type', 'application/json')
       response.end(
-        JSON.stringify({
+        openAiCompletionJson({
           id: 'chatcmpl-delete-record-seed',
-          object: 'chat.completion',
-          created: 1,
-          model: 'controlled-model',
-          choices: [
-            {
-              index: 0,
-              message: { role: 'assistant', content: '星河科技｜资深工程师\n• 负责服务开发（优化结果）' },
-              finish_reason: 'stop',
-            },
-          ],
+          content: '星河科技｜资深工程师\n• 负责服务开发（优化结果）',
         }),
       )
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  if (!address || typeof address === 'string') throw new Error('无法启动可控模型服务')
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
-    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
-  }
+    },
+    '无法启动可控模型服务',
+  )
 }
 
 /**

@@ -15,44 +15,7 @@ from __future__ import annotations
 import json
 
 import pytest
-import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-
-
-@pytest_asyncio.fixture
-async def client():
-    """conftest 的全表夹具足够；本文件不另建夹具，统一走根 client。"""
-    from app.main import app, engine
-
-    async with engine.begin() as conn:
-        for table in (
-            "instance_lock",
-            "custom_templates",
-            "generation_tasks",
-            "optimization_records",
-            "diagnosis_records",
-            "matching_records",
-            "ats_records",
-            "risk_records",
-            "model_configs",
-            "current_resume",
-            "resume_versions",
-            "job_targets",
-            "resume_edit_history",
-            "resume_source_files",
-            "career_entries",
-            "career_entry_history",
-            "career_entry_sources",
-            "career_entry_references",
-            "career_extract_candidates",
-            "identity_fields",
-        ):
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
-
-    async with app.router.lifespan_context(app):
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
-            yield c
 
 
 async def create_entry(client: AsyncClient, payload: dict, status: str | None = None) -> dict:
