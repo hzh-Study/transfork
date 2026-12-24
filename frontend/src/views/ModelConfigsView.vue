@@ -120,70 +120,111 @@ async function confirmDelete() {
 </script>
 
 <template>
-  <main class="mx-auto min-h-screen max-w-5xl px-5 py-12 sm:px-8">
-    <header class="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6">
-      <div>
-        <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p>
-        <h1 class="text-3xl font-semibold tracking-tight text-slate-900">模型配置</h1>
-        <p class="mt-2 max-w-3xl text-slate-600">本实例的可信使用者共享这些配置。任何可访问者都可以发起可能产生费用的模型请求；配置数据保存在本地数据库，API Key 以加密形式保存。</p>
+  <div class="stack" data-od-id="page-model-configs">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / MODEL CONFIGS</div>
+      <div class="row-between">
+        <h1>模型配置</h1>
+        <el-button type="primary" @click="beginCreate">新建配置</el-button>
       </div>
-      <el-button type="primary" @click="beginCreate">新建配置</el-button>
+      <p class="page-lead">
+        本实例的可信使用者共享这些配置。任何可访问者都可以发起可能产生费用的模型请求；配置数据保存在本地数据库，API Key 以加密形式保存。
+      </p>
     </header>
 
-    <p v-if="status" role="status" class="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{{ status }}</p>
-    <p v-if="error && !dialog" role="alert" class="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">{{ error }}</p>
+    <p v-if="status" role="status" class="status-bar status-ok">{{ status }}</p>
+    <p v-if="error && !dialog" role="alert" class="status-bar status-err">{{ error }}</p>
 
-    <section v-if="loading" class="py-12 text-center text-slate-500">正在读取模型配置…</section>
-    <section v-else-if="configs.length === 0" class="rounded-2xl border border-dashed border-slate-300 px-6 py-14 text-center text-slate-600">还没有模型配置。创建配置后可先测试连接；连接测试不会发送简历。</section>
-    <section v-else class="space-y-4">
-      <article v-for="config in configs" :key="config.id" :aria-label="config.name" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div class="flex flex-wrap items-start justify-between gap-4">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <h2 class="text-lg font-semibold text-slate-900">{{ config.name }}</h2>
-              <span v-if="config.is_selected" class="rounded-full bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800">当前配置</span>
-            </div>
-            <p class="mt-2 break-all text-sm text-slate-600">Base URL：{{ config.base_url }}</p>
-            <p class="mt-1 text-sm text-slate-600">模型：{{ config.model_name }}</p>
-            <p class="mt-1 text-sm text-slate-600">API Key：<span>{{ config.api_key_masked }}</span></p>
+    <section v-if="loading" class="loading">正在读取模型配置</section>
+    <section v-else-if="configs.length === 0" class="empty">
+      还没有模型配置。创建配置后可先测试连接；连接测试不会发送简历。
+    </section>
+    <section v-else class="stack-sm" data-od-id="list-model-configs">
+      <article
+        v-for="config in configs"
+        :key="config.id"
+        :aria-label="config.name"
+        class="list-row"
+        data-od-id="model-config-card"
+      >
+        <div class="grow">
+          <div class="list-title">
+            <h2 style="font-size: var(--text-base); font-weight: 600; letter-spacing: -0.01em">
+              {{ config.name }}
+            </h2>
+            <span v-if="config.is_selected" class="tag tag-solid">当前配置</span>
           </div>
-          <div class="flex flex-wrap gap-2">
-            <el-button v-if="!config.is_selected" size="small" aria-label="设为当前配置" @click="select(config)">设为当前配置</el-button>
-            <el-button size="small" @click="beginTest(config)">测试连接</el-button>
-            <el-button size="small" @click="beginEdit(config)">编辑</el-button>
-            <el-button v-if="config.has_api_key" size="small" type="warning" plain @click="clearKey(config)">删除 API Key</el-button>
-            <el-button size="small" type="danger" plain @click="beginDelete(config)">删除</el-button>
-          </div>
+          <dl class="kv mt-2">
+            <dt>Base URL</dt>
+            <dd class="mono">{{ config.base_url }}</dd>
+            <dt>模型</dt>
+            <dd class="mono">{{ config.model_name }}</dd>
+            <dt>API Key</dt>
+            <dd class="mono">{{ config.api_key_masked }}</dd>
+          </dl>
+        </div>
+        <div class="list-actions">
+          <el-button v-if="!config.is_selected" size="small" aria-label="设为当前配置" @click="select(config)">设为当前配置</el-button>
+          <el-button size="small" @click="beginTest(config)">测试连接</el-button>
+          <el-button size="small" @click="beginEdit(config)">编辑</el-button>
+          <el-button v-if="config.has_api_key" size="small" type="warning" plain @click="clearKey(config)">删除 API Key</el-button>
+          <el-button size="small" type="danger" plain @click="beginDelete(config)">删除</el-button>
         </div>
       </article>
     </section>
 
-    <p v-if="status.startsWith('连接失败')" class="mt-5 text-sm text-rose-800" role="alert">
-      {{ error }}
-      <el-button v-if="technicalDetail" text size="small" @click="showTechnicalDetail = !showTechnicalDetail">{{ showTechnicalDetail ? '隐藏技术错误详情' : '查看技术错误详情' }}</el-button>
-      <span v-if="showTechnicalDetail" class="mt-2 block rounded-lg bg-slate-100 p-3 font-mono text-xs text-slate-700">{{ technicalDetail }}</span>
-    </p>
+    <template v-if="status.startsWith('连接失败')">
+      <div role="alert" class="status-bar status-err">
+        <span class="grow">{{ error }}</span>
+        <el-button v-if="technicalDetail" text size="small" @click="showTechnicalDetail = !showTechnicalDetail">
+          {{ showTechnicalDetail ? '隐藏技术错误详情' : '查看技术错误详情' }}
+        </el-button>
+      </div>
+      <pre v-if="showTechnicalDetail" class="pre mt-2">{{ technicalDetail }}</pre>
+    </template>
 
-    <el-dialog v-model="dialog" :title="dialog === 'test' ? '连接测试说明' : dialog === 'delete' ? '删除模型配置' : editingId === null ? '新建模型配置' : '编辑模型配置'" width="min(560px, 92vw)" :close-on-click-modal="false">
+    <el-dialog
+      v-model="dialog"
+      :title="dialog === 'test' ? '连接测试说明' : dialog === 'delete' ? '删除模型配置' : editingId === null ? '新建模型配置' : '编辑模型配置'"
+      width="min(560px, 92vw)"
+      :close-on-click-modal="false"
+    >
       <template v-if="dialog === 'create' || dialog === 'edit'">
-        <label class="mb-1 block text-sm font-medium">配置名称</label>
-        <el-input v-model="form.name" aria-label="配置名称" class="mb-4" />
-        <label class="mb-1 block text-sm font-medium">Base URL</label>
-        <el-input v-model="form.base_url" aria-label="Base URL" class="mb-4" placeholder="https://api.example.com/v1" />
-        <label class="mb-1 block text-sm font-medium">模型名称</label>
-        <el-input v-model="form.model_name" aria-label="模型名称" class="mb-4" />
-        <label class="mb-1 block text-sm font-medium">API Key</label>
-        <el-input v-model="form.api_key" aria-label="API Key" type="password" show-password autocomplete="new-password" :placeholder="editingId === null ? '填写模型服务 API Key' : '留空则保留已保存的 API Key'" />
-        <p class="mt-2 text-xs text-slate-500">保存后 API Key 只显示掩码；服务地址变化后需重新确认简历外发。</p>
+        <div class="field mb-4">
+          <label>配置名称</label>
+          <el-input v-model="form.name" aria-label="配置名称" />
+        </div>
+        <div class="field mb-4">
+          <label>Base URL</label>
+          <el-input v-model="form.base_url" aria-label="Base URL" placeholder="https://api.example.com/v1" />
+        </div>
+        <div class="field mb-4">
+          <label>模型名称</label>
+          <el-input v-model="form.model_name" aria-label="模型名称" />
+        </div>
+        <div class="field">
+          <label>API Key</label>
+          <el-input
+            v-model="form.api_key"
+            aria-label="API Key"
+            type="password"
+            show-password
+            autocomplete="new-password"
+            :placeholder="editingId === null ? '填写模型服务 API Key' : '留空则保留已保存的 API Key'"
+          />
+        </div>
+        <p class="xs muted mt-3">保存后 API Key 只显示掩码；服务地址变化后需重新确认简历外发。</p>
       </template>
       <template v-else-if="dialog === 'test'">
-        <p class="leading-6 text-slate-700">连接测试会向目标模型服务发送 API Key 和最小测试请求，不会发送任何简历、原始简历文本或结构化内容。</p>
-        <p class="mt-3 leading-6 text-slate-700">此测试不会授予简历外发授权；后续 AI 操作仍会单独预览实际发送内容并取得必要确认。模型服务可能按自身政策计费。</p>
+        <p class="small">连接测试会向目标模型服务发送 API Key 和最小测试请求，不会发送任何简历、原始简历文本或结构化内容。</p>
+        <p class="small mt-3">
+          此测试不会授予简历外发授权；后续 AI 操作仍会单独预览实际发送内容并取得必要确认。模型服务可能按自身政策计费。
+        </p>
       </template>
       <template v-else-if="dialog === 'delete'">
-        <p class="leading-6 text-slate-700">确认永久删除配置“{{ selectedForDeletion?.name }}”吗？对应 API Key 和该配置此前的简历外发确认也会删除，无法在应用内恢复。</p>
+        <p class="small">确认永久删除配置“{{ selectedForDeletion?.name }}”吗？对应 API Key 和该配置此前的简历外发确认也会删除，无法在应用内恢复。</p>
       </template>
-      <p v-if="error" role="alert" class="mt-4 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{{ error }}</p>
+      <p v-if="error" role="alert" class="status-bar status-err mt-4">{{ error }}</p>
       <template #footer>
         <el-button @click="dialog = null">取消</el-button>
         <el-button v-if="dialog === 'create' || dialog === 'edit'" type="primary" @click="save">保存配置</el-button>
@@ -191,5 +232,5 @@ async function confirmDelete() {
         <el-button v-else-if="dialog === 'delete'" type="danger" @click="confirmDelete">确认删除</el-button>
       </template>
     </el-dialog>
-  </main>
+  </div>
 </template>

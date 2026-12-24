@@ -1,11 +1,13 @@
 <template>
-  <AppNavigation />
-  <RouterView />
+  <AppNavigation>
+    <RouterView />
+  </AppNavigation>
   <InstanceLockOverlay v-if="instanceStore.status?.locked" />
 </template>
 
 <script setup lang="ts">
 import { onMounted, onUnmounted } from 'vue'
+import { RouterView } from 'vue-router'
 import AppNavigation from './components/AppNavigation.vue'
 import InstanceLockOverlay from './components/InstanceLockOverlay.vue'
 import { useInstanceStore } from './stores/instance'

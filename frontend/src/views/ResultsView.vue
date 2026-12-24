@@ -217,90 +217,155 @@ async function exportReport() {
 </script>
 
 <template>
-  <main class="mx-auto min-h-screen max-w-6xl px-5 py-12 sm:px-8">
-    <header class="mb-8 border-b border-slate-200 pb-6">
-      <p class="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-teal-700">OffResume</p><h1 class="text-3xl font-semibold tracking-tight text-slate-900">结果记录</h1><p class="mt-2 text-slate-600">优化记录和诊断记录按各自的使用边界查看；结果不自动写回当前简历。</p>
-      <p class="mt-2 text-sm text-slate-700">当前选中版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）<span v-if="runningCount > 0" class="ml-2 text-teal-700">全局运行中任务：{{ runningCount }}</span></p>
-      <div class="mt-4 flex flex-wrap items-center gap-3">
-        <el-button
-          type="primary"
-          plain
-          data-testid="open-suggestion-review"
-          @click="showSuggestionReview = true"
-        >
-          确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）
-        </el-button>
-        <span class="text-xs text-slate-500">逐条接受、拒绝、编辑或合并优化建议；只有确认的内容才写入当前版本。</span>
+  <div class="stack" data-od-id="page-results">
+    <header class="page-head">
+      <div class="eyebrow">OFFRESUME / RESULT RECORDS</div>
+      <div class="row-between">
+        <h1>结果记录</h1>
+        <div class="row">
+          <el-button type="primary" plain data-testid="open-suggestion-review" @click="showSuggestionReview = true">确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）</el-button>
+          <span class="xs muted">逐条接受、拒绝、编辑或合并优化建议；只有确认的内容才写入当前版本。</span>
+        </div>
+      </div>
+      <p class="page-lead">优化记录和诊断记录按各自的使用边界查看；结果不自动写回当前简历。</p>
+      <div class="row mt-2">
+        <span class="small dim">当前选中版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）</span>
+        <span v-if="runningCount > 0" class="tag tag-accent">全局运行中任务：{{ runningCount }}</span>
       </div>
     </header>
-    <p v-if="error" role="status" class="mb-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{{ error }}</p>
-    <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(360px,0.9fr)]">
-      <section aria-label="结果记录列表" class="space-y-3">
-        <p v-if="loading" class="py-10 text-center text-slate-500">正在读取结果记录…</p>
-        <p v-else-if="!records.length" class="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-slate-500">暂无结果记录。</p>
-        <article v-for="record in records" :key="record.id" class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-xs font-medium text-slate-500">{{ typeLabel(record) }} · {{ displayTime(record.created_at) }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></p><h2 class="mt-1 font-semibold text-slate-900">{{ record.title }}</h2><p class="mt-1 text-sm text-slate-600">{{ record.scope }} · 原始文本版本 {{ record.raw_revision }}</p></div><div class="flex gap-2"><el-button size="small" @click="openRecord(record)">查看</el-button><el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button></div></div>
-        </article>
+
+    <div v-if="error" role="status" class="status-bar">{{ error }}</div>
+
+    <div class="grid-results">
+      <section class="panel" aria-label="结果记录列表" data-od-id="list-results">
+        <div class="panel-head">
+          <h2>记录列表</h2>
+          <span class="xs muted">共 {{ records.length }} 条</span>
+        </div>
+        <div class="panel-body">
+          <p v-if="loading" class="center muted small">正在读取结果记录…</p>
+          <p v-else-if="!records.length" class="empty">暂无结果记录。</p>
+          <article v-for="record in records" :key="record.id" class="list-row">
+            <div class="grow">
+              <div class="list-meta"><span class="tag" :class="isDiagnosisRecord(record) ? 'tag-info' : 'tag-noicon'">{{ typeLabel(record) }}</span> {{ displayTime(record.created_at) }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></div>
+              <div class="list-title"><span>{{ record.title }}</span></div>
+              <div class="small dim">{{ record.scope }} · 原始文本版本 {{ record.raw_revision }}</div>
+            </div>
+            <div class="list-actions">
+              <el-button size="small" @click="openRecord(record)">查看</el-button>
+              <el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button>
+            </div>
+          </article>
+        </div>
       </section>
 
-      <aside class="space-y-4">
-        <section class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="全文来源操作">
-          <h2 class="font-semibold text-slate-900">全文比较、复制和导出</h2>
-          <label for="result-source" class="mt-4 block text-sm text-slate-600">内容来源</label>
-          <select id="result-source" aria-label="内容来源" class="mt-1 w-full rounded-lg border border-slate-300 p-2" :value="sourceKind === 'current' ? '__current__' : sourceId" @change="chooseSource">
-            <option value="__current__">当前结构化简历</option><option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }}</option>
-          </select>
-          <p class="mt-2 text-xs text-slate-500">来源：{{ sourceLabel }}</p>
-          <p class="mt-1 text-xs text-slate-500">简历版本：{{ exportVersionName || '未命名版本' }}</p>
-          <p v-if="sourceKind === 'current' && currentSourceUnavailable" role="alert" class="mt-3 text-sm text-amber-800">当前简历不存在、未解析成功或已过期，不能作为复制、导出或比较来源。</p>
-          <template v-else><div class="mt-4 flex flex-wrap gap-2"><el-button size="small" @click="copySource">复制全文</el-button><select v-model="exportFormat" aria-label="导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option v-for="option in formatOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select><el-button size="small" @click="exportSource">导出</el-button></div><pre class="mt-4 max-h-64 overflow-auto rounded-xl bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ sourceContent }}</pre></template>
+      <aside class="stack">
+        <section class="panel" aria-label="全文来源操作" data-od-id="panel-results-export">
+          <div class="panel-head"><h3>全文比较、复制和导出</h3></div>
+          <div class="panel-body stack-sm">
+            <div class="field">
+              <label for="result-source">内容来源</label>
+              <select id="result-source" aria-label="内容来源" class="select" :value="sourceKind === 'current' ? '__current__' : sourceId" @change="chooseSource">
+                <option value="__current__">当前结构化简历</option><option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }}</option>
+              </select>
+            </div>
+            <p class="xs muted">来源：{{ sourceLabel }} · 简历版本：{{ exportVersionName || '未命名版本' }}</p>
+            <p v-if="sourceKind === 'current' && currentSourceUnavailable" role="alert" class="status-bar status-warn">当前简历不存在、未解析成功或已过期，不能作为复制、导出或比较来源。</p>
+            <template v-else>
+              <div class="row">
+                <el-button size="small" @click="copySource">复制全文</el-button>
+                <select v-model="exportFormat" aria-label="导出格式" class="select" style="width: auto"><option v-for="option in formatOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select>
+                <el-button size="small" @click="exportSource">导出</el-button>
+              </div>
+              <pre class="pre">{{ sourceContent }}</pre>
+            </template>
+          </div>
         </section>
 
-        <section class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="完整优化报告">
-          <h2 class="font-semibold text-slate-900">导出完整优化报告</h2>
-          <p class="mt-1 text-xs text-slate-500">报告绑定一条完整全文优化记录；单条经历优化不能作为报告来源。</p>
-          <label for="report-source" class="mt-4 block text-sm text-slate-600">报告来源（全文优化记录）</label>
-          <select
-            id="report-source"
-            data-testid="report-source-select"
-            v-model="reportSourceId"
-            class="mt-1 w-full rounded-lg border border-slate-300 p-2"
-          >
-            <option value="">选择全文优化记录…</option>
-            <option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
-          </select>
-          <label for="report-diagnosis" class="mt-3 block text-sm text-slate-600">附带诊断记录（可选 · 同一版本）</label>
-          <select
-            id="report-diagnosis"
-            data-testid="report-diagnosis-select"
-            v-model="reportDiagnosisId"
-            class="mt-1 w-full rounded-lg border border-slate-300 p-2"
-          >
-            <option value="">不附带诊断（报告将说明没有相关诊断）</option>
-            <option v-for="record in diagnosisRecords" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
-          </select>
-          <p class="mt-3 text-xs text-slate-500">报告含来源标识、完整优化结果、建议处理状态与实际写入修改；不含 ATS 检测、匹配记录、其他优化记录或岗位目标。</p>
-          <el-button
-            type="primary"
-            plain
-            data-testid="export-report"
-            class="mt-3"
-            :disabled="!reportSourceId"
-            @click="exportReport"
-          >
-            导出报告 PDF
-          </el-button>
+        <section class="panel" aria-label="完整优化报告" data-od-id="panel-results-report">
+          <div class="panel-head"><h3>导出完整优化报告</h3></div>
+          <div class="panel-body stack-sm">
+            <p class="xs muted">报告绑定一条完整全文优化记录；单条经历优化不能作为报告来源。</p>
+            <div class="field">
+              <label for="report-source">报告来源（全文优化记录）</label>
+              <select id="report-source" data-testid="report-source-select" v-model="reportSourceId" class="select">
+                <option value="">选择全文优化记录…</option>
+                <option v-for="record in eligibleFullSources" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="report-diagnosis">附带诊断记录（可选 · 同一版本）</label>
+              <select id="report-diagnosis" data-testid="report-diagnosis-select" v-model="reportDiagnosisId" class="select">
+                <option value="">不附带诊断（报告将说明没有相关诊断）</option>
+                <option v-for="record in diagnosisRecords" :key="record.id" :value="record.id">{{ record.title }} · {{ displayTime(record.created_at) }}</option>
+              </select>
+            </div>
+            <p class="xs muted">报告含来源标识、完整优化结果、建议处理状态与实际写入修改；不含 ATS 检测、匹配记录、其他优化记录或岗位目标。</p>
+            <div class="row">
+              <el-button type="primary" plain data-testid="export-report" :disabled="!reportSourceId" @click="exportReport">导出报告 PDF</el-button>
+            </div>
+          </div>
         </section>
 
-        <section v-if="selected" class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm" aria-label="结果详情">
-          <template v-if="isDiagnosisRecord(selected)"><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-sm text-slate-500">诊断记录只查看，不提供复制或导出。</p><p v-if="selected.diagnosis.overall_score !== null" class="mt-4 text-lg font-semibold">综合分：{{ selected.diagnosis.overall_score }}</p><p v-else class="mt-4 font-semibold">综合分：信息不足，不计算</p><article v-for="dimension in selected.diagnosis.dimensions" :key="dimension.key" class="mt-3 rounded-xl bg-slate-50 p-3"><h3 class="font-semibold">{{ dimension.name }}：{{ dimension.score === null ? '信息不足' : dimension.score }}</h3><p class="mt-1 text-xs text-slate-600">{{ dimension.basis }}</p><ul class="mt-1 list-disc pl-5 text-sm"><li v-for="evidence in dimension.evidence" :key="evidence">{{ evidence }}</li></ul></article><article v-for="issue in selected.diagnosis.issues" :key="`${issue.location}-${issue.problem}`" class="mt-3 border-t pt-3"><p class="text-sm font-semibold">{{ issue.location }} · {{ priorityLabels[issue.priority] }}优先级</p><p class="mt-1 text-sm">{{ issue.problem }}</p><p class="mt-1 text-xs text-slate-600">{{ issue.reason }} {{ issue.suggestion }}</p></article><p class="mt-3 text-xs text-slate-500">{{ selected.diagnosis.disclaimer }}</p></template>
-          <template v-else><h2 class="text-lg font-semibold text-slate-900">{{ selected.title }}</h2><p class="mt-1 text-xs text-slate-500">对比基准：该记录自身输入快照 · 原始文本版本 {{ selected.raw_revision }}</p><p class="mt-1 text-xs text-slate-500">简历版本：{{ selected.resume_name || currentVersionName || '未命名版本' }}</p><h3 class="mt-4 text-sm font-semibold">输入快照</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ renderOptimizationInput(selected) }}</pre><h3 class="mt-4 text-sm font-semibold">优化结果</h3><pre class="mt-1 max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs whitespace-pre-wrap">{{ selected.output }}</pre><div class="mt-3 flex flex-wrap gap-2"><el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button><select v-model="singleExportFormat" aria-label="详情导出格式" class="rounded-lg border border-slate-300 px-2 text-sm"><option value="markdown">Markdown</option><option value="text">纯文本</option></select><el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button></div></template>
+        <section v-if="selected" class="panel" aria-label="结果详情" data-od-id="panel-results-detail">
+          <div class="panel-head"><h3>结果详情</h3></div>
+          <div class="panel-body">
+            <template v-if="isDiagnosisRecord(selected)">
+              <div class="stack-sm">
+                <div class="row-between">
+                  <h3>{{ selected.title }}</h3>
+                  <span class="tag tag-noicon">只读</span>
+                </div>
+                <p class="xs muted">诊断记录只查看，不提供复制或导出。</p>
+                <div class="hero-score">
+                  <template v-if="selected.diagnosis.overall_score !== null">
+                    <span class="label">综合分：</span><span class="value">{{ selected.diagnosis.overall_score }}</span>
+                  </template>
+                  <span v-else class="value text-val">综合分：信息不足，不计算</span>
+                </div>
+                <div v-for="dimension in selected.diagnosis.dimensions" :key="dimension.key" class="panel-inner">
+                  <div class="row-between">
+                    <span class="field-label">{{ dimension.name }}</span>
+                    <span class="mono">{{ dimension.score === null ? '信息不足' : dimension.score }}</span>
+                  </div>
+                  <p class="xs muted mt-1">{{ dimension.basis }}</p>
+                  <ul class="bullets mt-1">
+                    <li v-for="evidence in dimension.evidence" :key="evidence">{{ evidence }}</li>
+                  </ul>
+                </div>
+                <div v-for="issue in selected.diagnosis.issues" :key="`${issue.location}-${issue.problem}`" class="panel-inner">
+                  <div class="list-title">
+                    <span class="prio" :class="issue.priority === 'high' ? 'prio-high' : issue.priority === 'medium' ? 'prio-medium' : 'prio-low'">{{ priorityLabels[issue.priority] }}优先级</span>
+                    <span class="xs">{{ issue.location }}</span>
+                  </div>
+                  <p class="small dim mt-1"><strong>{{ issue.problem }}</strong></p>
+                  <p class="xs muted mt-1">{{ issue.reason }} {{ issue.suggestion }}</p>
+                </div>
+                <p class="xs muted">{{ selected.diagnosis.disclaimer }}</p>
+              </div>
+            </template>
+            <template v-else>
+              <div class="stack-sm">
+                <h3>{{ selected.title }}</h3>
+                <p class="xs muted">对比基准：该记录自身输入快照 · 原始文本版本 {{ selected.raw_revision }} · 简历版本：{{ selected.resume_name || currentVersionName || '未命名版本' }}</p>
+                <div class="field-label">输入快照</div>
+                <pre class="pre">{{ renderOptimizationInput(selected) }}</pre>
+                <div class="field-label">优化结果</div>
+                <pre class="pre">{{ selected.output }}</pre>
+                <div class="row">
+                  <el-button size="small" @click="copySelectedOptimization">复制{{ selected.type === 'entry_optimization' ? '此条结果' : '全文结果' }}</el-button>
+                  <select v-model="singleExportFormat" aria-label="详情导出格式" class="select" style="width: auto"><option value="markdown">Markdown</option><option value="text">纯文本</option></select>
+                  <el-button size="small" @click="exportSelectedOptimization">导出{{ selected.type === 'entry_optimization' ? '此条' : '全文结果' }}</el-button>
+                </div>
+              </div>
+            </template>
+          </div>
         </section>
       </aside>
     </div>
 
     <el-dialog v-model="pendingDelete" title="永久删除记录" width="min(480px, 92vw)" :close-on-click-modal="false">
-      <p class="leading-6 text-slate-700">确认永久删除记录“{{ pendingDelete?.title }}”吗？该记录及其输入快照将被永久移除，无法在应用内恢复。当前简历和其他记录不受影响。</p>
+      <p class="small dim">确认永久删除记录“{{ pendingDelete?.title }}”吗？该记录及其输入快照将被永久移除，无法在应用内恢复。当前简历和其他记录不受影响。</p>
       <template #footer>
         <el-button @click="pendingDelete = null">取消</el-button>
         <el-button type="danger" @click="confirmDelete">确认删除</el-button>
@@ -308,5 +373,5 @@ async function exportReport() {
     </el-dialog>
 
     <SuggestionReviewDialog v-model="showSuggestionReview" />
-  </main>
+  </div>
 </template>
