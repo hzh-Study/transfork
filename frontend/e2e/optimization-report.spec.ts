@@ -261,7 +261,10 @@ test('范围排除：报告来源不提供单条经历优化与其他记录类�
   expect(values).toEqual(['', FULL_RECORD.id])
 
   await sourceSelect.selectOption(FULL_RECORD.id)
+  // 先注册再点击：click 返回时 download 可能已触发，后注册会永久错过事件
+  // （本文件 readDownload 同款；全库其余 8 处均为先注册写法）
+  const downloadPromise = page.waitForEvent('download')
   await page.getByTestId('export-report').click()
-  await page.waitForEvent('download')
+  await downloadPromise
   expect(requests[0].record_id).toBe(FULL_RECORD.id)
 })
