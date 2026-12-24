@@ -17,4 +17,4 @@
 
 ## Comments
 
-- 2026-12-20 真后端全套 Playwright E2E 合计 17/17 通过（7 个 spec 串行，offresume_e2e 库），验收报告存于仓库外的 `offresume-impl-notes/acceptance-e2e.md`（与仓库同级目录）。
+- 2026-12-20 真后端全套 Playwright E2E 合计 17/17 通过（7 个 spec 串行，offresume_e2e 库），验收报告存于仓库内 `.scratch/offresume-impl-notes/acceptance-e2e.md`（2026-12-24 由仓库同级目录迁入）。

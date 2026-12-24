@@ -62,10 +62,10 @@ pytest -q            # 后端 API/验收测试（需要 MySQL；见 backend/test
 
 ## 无 Docker 的便携验收环境（本机替代方案）
 
-本机没有 Docker 时，用便携 ZIP 版 MySQL + 用户级 Python 搭出与 Compose 等价的验收环境（曾用于完成 offresume-mvp 全部票据的真实环境验收）。目录约定（`offresume-env/` 与仓库同级，不入库）：
+本机没有 Docker 时，用便携 ZIP 版 MySQL + 用户级 Python 搭出与 Compose 等价的验收环境（曾用于完成 offresume-mvp 全部票据的真实环境验收）。目录约定（`transfork/.local/offresume-env/`，工作区内、以 `.local/` 整体 gitignore 不入库；2026-12-24 由仓库同级目录迁入）：
 
 ```
-offresume-env/
+.local/offresume-env/
 ├── mysql/mysql-8.0.42-winx64/   # MySQL ZIP 解压（无 unzip 时用 python -m zipfile -e）
 ├── mysql-data/                  # mysqld --initialize-insecure 生成的数据目录
 ├── enc.key                      # OFFRESUME_ENCRYPTION_KEY（Fernet 密钥，不入库）
@@ -85,8 +85,8 @@ mysql.exe -u root -e "CREATE DATABASE offresume; CREATE USER 'offresume'@'%' IDE
 python -m venv .venv && .venv/Scripts/python.exe -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 
 # 4. 启动后端（密钥从 enc.key 读）
-export OFFRESUME_ENCRYPTION_KEY=$(cat ../offresume-env/enc.key)
+export OFFRESUME_ENCRYPTION_KEY=$(cat .local/offresume-env/enc.key)
 .venv/Scripts/python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-约定：pytest 默认库 `offresume_test_a`（并行套件用 `_b`），验收子进程用 `offresume_acc`，E2E 用 `offresume_e2e`；**建新库/授权一律用 root**（`offresume` 用户无 GRANT/CREATE DATABASE 权限，实测 ERROR 1044）；端口 8001 留给重启持久化测试、8002 给验收 E2E、18080 给 mock。**重装依赖/改 requirements 前先停 dev 后端（8000）**——运行中的 uvicorn 会锁住 .pyd 文件导致 pip 报 WinError5。Windows 怪癖：GBK 控制台跑 pip/pytest 前设 `PYTHONIOENCODING=utf-8` 可消编码报错；Git Bash 的 `/tmp` 路径 Windows Python 看不见。验收报告与代码地图存放在仓库外 `offresume-impl-notes/`（exploration.md、acceptance-api.md、acceptance-e2e.md）。
+约定：pytest 默认库 `offresume_test_a`（并行套件用 `_b`），验收子进程用 `offresume_acc`，E2E 用 `offresume_e2e`；**建新库/授权一律用 root**（`offresume` 用户无 GRANT/CREATE DATABASE 权限，实测 ERROR 1044）；端口 8001 留给重启持久化测试、8002 给验收 E2E、18080 给 mock。**重装依赖/改 requirements 前先停 dev 后端（8000）**——运行中的 uvicorn 会锁住 .pyd 文件导致 pip 报 WinError5。Windows 怪癖：GBK 控制台跑 pip/pytest 前设 `PYTHONIOENCODING=utf-8` 可消编码报错；Git Bash 的 `/tmp` 路径 Windows Python 看不见。验收报告与代码地图存放在仓库内 `.scratch/offresume-impl-notes/`（exploration.md、acceptance-api.md、acceptance-e2e.md；2026-12-24 由仓库同级目录迁入）。

@@ -61,7 +61,7 @@ async function waitPort(port, timeoutMs = 30000) {
 
 function encryptionKey() {
   if (process.env.OFFRESUME_ENCRYPTION_KEY) return process.env.OFFRESUME_ENCRYPTION_KEY
-  const sibling = path.join(path.dirname(ROOT), 'offresume-env', 'enc.key')
+  const sibling = path.join(ROOT, '.local', 'offresume-env', 'enc.key')
   if (existsSync(sibling)) return readFileSync(sibling, 'utf8').trim()
   const r = spawnSync(pythonExe(), ['-c', 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'], {
     encoding: 'utf8',

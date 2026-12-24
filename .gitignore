@@ -13,3 +13,4 @@ __pycache__/
 isolated-e2e-backend.log
 .e2e.lock
 .tools/
+.local/
