@@ -24,6 +24,9 @@ echo "pre-push: eslint + vue-tsc"
 npm run lint
 npx vue-tsc --noEmit
 
+echo "pre-push: Vue e2e 锚点属性保全"
+"$PY" scripts/check-vue-attrs.py
+
 # 冲突标记残留（<<<<<<< / >>>>>>>；======= 单独行因 Markdown setext 标题而跳过）
 if git grep -I -nE '^(<{7}|>{7}) ' -- .; then
   echo "pre-push: 发现冲突标记残留，先解决再推" >&2
