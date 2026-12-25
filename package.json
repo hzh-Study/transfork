@@ -7,11 +7,15 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
-    "lint": "eslint frontend/src frontend/e2e --ext .ts,.vue",
+    "lint": "eslint frontend/src frontend/e2e --ext .ts,.vue && node scripts/check-e2e-skips.mjs",
     "lint:fix": "eslint frontend/src frontend/e2e --ext .ts,.vue --fix",
     "test:e2e": "playwright test",
     "test:e2e:isolated": "node scripts/run-isolated-e2e.mjs",
-    "test:e2e:mock": "node scripts/run-mock-e2e.mjs"
+    "test:e2e:mock": "node scripts/run-mock-e2e.mjs",
+    "check:e2e-skips": "node scripts/check-e2e-skips.mjs",
+    "check:e2e-report": "node scripts/check-playwright-report.mjs",
+    "test:backend:quick": "node scripts/run-pytest.mjs -q backend/tests/test_smoke.py backend/tests/test_task_timeout_config.py backend/tests/test_ats_rules_contract.py",
+    "test:backend:core": "node scripts/run-pytest.mjs -q backend/tests/test_smoke.py backend/tests/test_task_timeout_config.py backend/tests/test_ats_rules_contract.py backend/tests/test_role_rules_strength.py backend/tests/test_resume_versions_api.py backend/tests/test_career_profile.py"
   },
   "dependencies": {
     "element-plus": "^2.11.8",

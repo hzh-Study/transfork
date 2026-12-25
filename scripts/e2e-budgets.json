@@ -1,0 +1,5 @@
+{
+  "real": { "total": 109, "skipped": 3 },
+  "mock": { "total": 109, "skipped": 76 },
+  "targeted": { "total": null, "skipped": null }
+}

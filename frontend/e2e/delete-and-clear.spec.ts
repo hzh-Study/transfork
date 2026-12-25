@@ -95,11 +95,7 @@ async function ensureOptimizationRecord(page: Page): Promise<void> {
       return bad('timeout', 0)
     }, server.baseUrl)
 
-    if (outcome.status === 423) {
-      test.skip(true, '实例已锁定，无法播种优化记录（需先解锁）')
-      return
-    }
-    expect(outcome, `优化记录播种失败：${JSON.stringify(outcome)}`).toMatchObject({
+    expect(outcome, `优化记录播种失败：${JSON.stringify(outcome)}（实例需先解锁）`).toMatchObject({
       action: expect.stringMatching(/^(exists|seeded)$/),
     })
   } finally {
@@ -136,13 +132,15 @@ test('用户可删除单条优化记录，删除后对应任务标记结果已�
 test('用户可删除当前简历版本，关联记录和任务一并清除（至少保留一份）', async ({ page }) => {
   await page.goto('/')
 
-  const hasApi = await page.evaluate(async () => {
-    try { const r = await fetch('/api/health'); return r.ok } catch { return false }
+  const health = await page.evaluate(async () => {
+    try {
+      const response = await fetch('/api/health')
+      return { status: response.status, ok: response.ok }
+    } catch {
+      return { status: 0, ok: false }
+    }
   })
-  if (!hasApi) {
-    test.skip(true, 'requires running FastAPI + MySQL')
-    return
-  }
+  expect(health.ok, `真后端不可用（/api/health HTTP ${health.status}）；隔离 runner 应先拦截该环境错误。`).toBe(true)
 
   // V1 归一化：清空后建立一份有内容的简历版本 + 一份备份版本，再删除当前（有内容的）版本
   await page.evaluate(async () => {
@@ -194,13 +192,15 @@ test('用户可删除当前简历版本，关联记录和任务一并清除（�
 test('用户可清空全部本地数据，确认后简历、记录、任务和配置全部消失', async ({ page }) => {
   await page.goto('/')
 
-  const hasApi = await page.evaluate(async () => {
-    try { const r = await fetch('/api/resume/current'); return r.ok } catch { return false }
+  const health = await page.evaluate(async () => {
+    try {
+      const response = await fetch('/api/resume/current')
+      return { status: response.status, ok: response.ok }
+    } catch {
+      return { status: 0, ok: false }
+    }
   })
-  if (!hasApi) {
-    test.skip(true, 'requires running FastAPI + MySQL')
-    return
-  }
+  expect(health.ok, `后端不可用（/api/resume/current HTTP ${health.status}）；测试不能以跳过结束。`).toBe(true)
 
   const confirmDialog = page.locator('[role="dialog"]').filter({ hasText: '清空全部' })
   await page.getByRole('button', { name: '清空全部数据' }).click()

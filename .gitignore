@@ -14,3 +14,5 @@ isolated-e2e-backend.log
 .e2e.lock
 .tools/
 .local/
+.scratch/e2e-*-report.json
+.scratch/e2e-ci-*.json
