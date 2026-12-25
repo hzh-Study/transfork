@@ -7834,7 +7834,10 @@ async def merge_career_entry(entry_id: int, payload: CareerEntryMergeInput) -> d
         elif source_mode == "both":
             existing = {(src.resume_id, src.note) for src in await career_sources_of(session, target.id)}
             for source in other_sources:
-                if (source.resume_id, source.note) not in existing:
+                if (source.resume_id, source.note) in existing:
+                    await session.delete(source)
+                else:
+                    existing.add((source.resume_id, source.note))
                     source.entry_id = target.id
         # other 的引用关系移交 target，并标记来源已修改（内容可能已变）
         now = datetime.now(timezone.utc).isoformat()
@@ -7958,11 +7961,30 @@ async def batch_career_entries(payload: CareerBatchInput) -> dict[str, Any]:
                     merged = [tag for tag in current if tag not in wanted]
                 if merged != current:
                     row.tags = json.dumps(merged, ensure_ascii=False)
+                    if row.status == "verified":
+                        row.status = "pending"
                     row.revision += 1
                     row.updated_at = now
                     action_label = "批量添加标签" if payload.action == "add_tags" else "批量移除标签"
                     await record_career_history(session, row, action_label)
+                    references = (
+                        (
+                            await session.execute(
+                                select(CareerEntryReferenceRow).where(
+                                    CareerEntryReferenceRow.entry_id == row.id,
+                                    CareerEntryReferenceRow.ref_status == "active",
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for reference in references:
+                        reference.ref_status = "source_modified"
+                        reference.updated_at = now
+                    item["marked_references"] = len(references)
                 item["after"] = merged
+                item["status"] = row.status
             elif payload.action == "delete":
                 references = (
                     (

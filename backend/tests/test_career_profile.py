@@ -421,6 +421,45 @@ async def test_editing_referenced_entry_marks_references_source_modified(client:
     assert resp.json()["marked_references"] == 0
 
 
+async def test_merge_both_deduplicates_shared_sources_without_orphans(client: AsyncClient):
+    resume = await _create_resume(client, "共享来源简历")
+    target = await create_entry(client, {**WORK_ENTRY, "title": "目标条目"})
+    other = await create_entry(client, {**WORK_ENTRY, "title": "待合并条目"})
+    for entry_id in (target["id"], other["id"]):
+        response = await client.post(
+            f"/api/career-profile/entries/{entry_id}/sources",
+            json={"resume_id": resume["id"], "note": "同一来源"},
+        )
+        assert response.status_code == 200, response.text
+
+    response = await client.post(
+        f"/api/career-profile/entries/{target['id']}/merge",
+        json={"other_id": other["id"], "sources": "both"},
+    )
+    assert response.status_code == 200, response.text
+
+    from app.main import CareerEntrySourceRow, SessionFactory, select
+
+    async with SessionFactory() as session:
+        sources = (await session.execute(select(CareerEntrySourceRow))).scalars().all()
+        assert len(sources) == 1
+        assert sources[0].entry_id == target["id"]
+
+
+async def test_verified_entry_batch_tag_change_requires_reconfirmation(client: AsyncClient):
+    entry = await create_entry(client, {**WORK_ENTRY, "status": "verified"})
+
+    response = await client.post(
+        "/api/career-profile/entries/batch",
+        json={"action": "add_tags", "ids": [entry["id"]], "tags": ["重点"]},
+    )
+    assert response.status_code == 200, response.text
+
+    updated = (await client.get(f"/api/career-profile/entries/{entry['id']}")).json()["entry"]
+    assert updated["status"] == "pending"
+    assert updated["tags"] == ["后端", "架构", "重点"]
+
+
 async def test_duplicate_hints_only_and_user_driven_merge(client: AsyncClient):
     """疑似重复只提示；合并由用户逐字段选择内容与来源（工单 03 第 9 条）。"""
     first = await create_entry(client, {**WORK_ENTRY, "title": "高级工程师"})
