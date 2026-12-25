@@ -82,6 +82,23 @@ DATABASE_URL = os.getenv(
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
 
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def spawn_background_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+async def stop_background_tasks() -> None:
+    tasks = tuple(_BACKGROUND_TASKS)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
 
 def encryption_fernet() -> Fernet:
     material = os.getenv("OFFRESUME_ENCRYPTION_KEY")
@@ -1264,6 +1281,7 @@ async def lifespan(_: FastAPI):
         await purge_task
     except asyncio.CancelledError:
         pass
+    await stop_background_tasks()
     # 关停即清密钥材料：无论同进程复用还是新进程重启，都必须重新解锁
     reset_instance_runtime_state()
     await engine.dispose()
@@ -3152,7 +3170,7 @@ async def start_optimization_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_optimization_task(task_id))
+    spawn_background_task(run_optimization_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 
@@ -3350,7 +3368,7 @@ async def start_diagnosis_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_diagnosis_task(task_id))
+    spawn_background_task(run_diagnosis_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 
@@ -3857,7 +3875,7 @@ async def start_matching_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_matching_task(task_id))
+    spawn_background_task(run_matching_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 
@@ -4351,7 +4369,7 @@ async def start_targeted_optimization_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_targeted_optimization_task(task_id))
+    spawn_background_task(run_targeted_optimization_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 
@@ -6135,7 +6153,7 @@ async def start_job_document_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_job_document_task(task_id))
+    spawn_background_task(run_job_document_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 
@@ -11045,7 +11063,7 @@ async def start_interview_task(task_id: str) -> dict[str, str]:
             raise HTTPException(status_code=404, detail="生成任务不存在。")
         if task.status != "created":
             return {"task_id": task_id, "status": task.status}
-    asyncio.create_task(run_interview_task(task_id))
+    spawn_background_task(run_interview_task(task_id))
     return {"task_id": task_id, "status": "running"}
 
 

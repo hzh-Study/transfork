@@ -50,13 +50,11 @@ Python、FastAPI
 
 @pytest_asyncio.fixture
 async def client():
-    from conftest import TABLES
+    from conftest import reset_database
 
     from app.main import app, engine
 
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)

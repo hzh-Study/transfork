@@ -190,6 +190,10 @@ JOB_DOCUMENT_OK: dict[str, Any] = {
 }
 
 
+class _ClientDisconnectedError(Exception):
+    """模型请求客户端在流式响应结束前取消连接。"""
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:  # 静默访问日志
         pass
@@ -214,6 +218,7 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         with server.lock:
             server.requests.append(body)
+            server.request_started.set()
             mode = server.mode
         try:
             if mode == "http500":
@@ -227,8 +232,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._handle_stream(mode, server)
             else:
                 self._handle_json(mode, server)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, _ClientDisconnectedError):
             pass  # 客户端已断开（超时/取消场景）
+        finally:
+            server.request_finished.set()
 
     def _handle_json(self, mode: str, server: Any) -> None:
         if mode == "truncated":
@@ -248,8 +255,11 @@ class _Handler(BaseHTTPRequestHandler):
 
         def emit(content: str) -> None:
             chunk = json.dumps({"choices": [{"delta": {"content": content}}]}, ensure_ascii=False)
-            self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
-            self.wfile.flush()
+            try:
+                self.wfile.write(f"data: {chunk}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                raise _ClientDisconnectedError
 
         if mode == "ok":
             full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
@@ -347,6 +357,8 @@ class MockOpenAIServer:
         self.chunk_interval = 0.3
         self.chunk_count = 12
         self.hang_stop = threading.Event()
+        self.request_started = threading.Event()
+        self.request_finished = threading.Event()
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -355,6 +367,8 @@ class MockOpenAIServer:
         self._server.chunk_interval = self.chunk_interval  # type: ignore[attr-defined]
         self._server.chunk_count = self.chunk_count  # type: ignore[attr-defined]
         self._server.hang_stop = self.hang_stop  # type: ignore[attr-defined]
+        self._server.request_started = self.request_started  # type: ignore[attr-defined]
+        self._server.request_finished = self.request_finished  # type: ignore[attr-defined]
         self._server.requests = self.requests  # type: ignore[attr-defined]
         self._server.lock = self.lock  # type: ignore[attr-defined]
         self._server.daemon_threads = True
@@ -385,7 +399,16 @@ class MockOpenAIServer:
     def reset(self) -> None:
         with self.lock:
             self.requests.clear()
+            self.request_started.clear()
+            self.request_finished.clear()
+
+    def wait_for_request(self, timeout: float = 5.0) -> bool:
+        return self.request_started.wait(timeout)
+
+    def wait_for_response(self, timeout: float = 5.0) -> bool:
+        return self.request_finished.wait(timeout)
 
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        self._thread.join(timeout=2.0)

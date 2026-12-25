@@ -309,14 +309,12 @@ async def test_restart_clears_key_material_and_requires_reunlock():
     """模拟进程重启：两轮 lifespan，密钥材料清空、须重新解锁才能读正文（验收 4）。"""
     from httpx import ASGITransport, AsyncClient
 
-    from conftest import TABLES
+    from conftest import reset_database
 
     from app import data_crypto
     from app.main import app, engine
 
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
