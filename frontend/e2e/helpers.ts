@@ -19,16 +19,14 @@ export const FILE_WALL_TIMEOUT = 300_000
 
 /** V1 空状态首次保存会先要求填写版本名称；版本已存在时无此对话框，直接保存。 */
 export async function handleFirstVersionDialog(page: Page, versionName: string) {
-  const count = await page
-    .evaluate(async () => {
-      try {
-        return ((await (await fetch('/api/resume-versions')).json()) as { versions: unknown[] }).versions.length
-      } catch {
-        return -1
-      }
-    })
-    .catch(() => -1)
-  if (count !== 0) return
+  const response = await page.evaluate(async () => {
+    const result = await fetch('/api/resume-versions')
+    return { status: result.status, body: await result.json() as { versions?: unknown[] } }
+  })
+  if (response.status !== 200 || !Array.isArray(response.body.versions)) {
+    throw new Error(`读取简历版本失败（HTTP ${response.status}），无法判断是否需要首次建版。`)
+  }
+  if (response.body.versions.length !== 0) return
   const dialog = page.getByRole('dialog', { name: '先填写版本名称' })
   await dialog.waitFor({ state: 'visible' })
   await dialog.getByLabel('版本名称').fill(versionName)

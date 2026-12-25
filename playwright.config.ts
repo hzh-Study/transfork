@@ -6,6 +6,9 @@ export default defineConfig({
     baseURL: 'http://127.0.0.1:5173',
     browserName: 'chromium',
   },
+  reporter: process.env.E2E_REPORT_JSON
+    ? [['json', { outputFile: process.env.E2E_REPORT_JSON }], ['list']]
+    : [['list']],
   webServer: {
     command: 'npm run dev',
     cwd: process.cwd(),

@@ -14,6 +14,40 @@ export const useResumeStore = defineStore('resume', () => {
   // 仅在 load()（切换/删除版本等重载）带回不同原文时递增；
   // 供录入页把原文草稿同步到新版本内容，保存/重解析响应不经过这里，不会覆盖正在输入的草稿
   const contentRevision = ref(0)
+  let structuredSaveGeneration = 0
+  let pendingStructuredSave: Promise<void> | null = null
+  let structuredSaveTimer: ReturnType<typeof setTimeout> | undefined
+  let queuedSections: StructuredResume['sections'] | null = null
+  let saveQueue = Promise.resolve()
+
+  function invalidatePendingStructuredSave() {
+    structuredSaveGeneration += 1
+    clearTimeout(structuredSaveTimer)
+    queuedSections = null
+    if (saveStatus.value === 'saving') saveStatus.value = 'saved'
+  }
+
+  async function flushStructuredSave() {
+    clearTimeout(structuredSaveTimer)
+    structuredSaveTimer = undefined
+    if (queuedSections) {
+      const sections = queuedSections
+      queuedSections = null
+      const generation = structuredSaveGeneration
+      await saveSectionsForGeneration(sections, generation)
+    }
+    const pending = pendingStructuredSave
+    if (pending) await pending
+  }
+
+  function queueStructuredSave(sections: StructuredResume['sections']) {
+    queuedSections = sections
+    saveStatus.value = 'saving'
+    clearTimeout(structuredSaveTimer)
+    structuredSaveTimer = setTimeout(() => {
+      void flushStructuredSave().catch(() => undefined)
+    }, 250)
+  }
 
   async function load() {
     const previousRawText = resume.value?.rawText
@@ -73,20 +107,39 @@ export const useResumeStore = defineStore('resume', () => {
 
   async function saveSections(sections: StructuredResume['sections']) {
     if (isStale.value) throw new Error('原始简历文本已修改，过期结构化内容不可编辑。')
+    const generation = structuredSaveGeneration
+    const targetRawText = resume.value?.rawText
     saveStatus.value = 'saving'
-    try {
-      const next = { ...resume.value!, sections }
-      const saved = await saveStructuredResume(next)
-      if (resume.value) {
-        resume.value.structureRevision = saved.structureRevision
-        resume.value.rawRevision = saved.rawRevision
+    const task = saveQueue.then(async () => {
+      try {
+        const next = { ...resume.value!, sections }
+        const saved = await saveStructuredResume(next)
+        if (generation !== structuredSaveGeneration || resume.value?.rawText !== targetRawText) return
+        if (resume.value) {
+          resume.value.structureRevision = saved.structureRevision
+          resume.value.rawRevision = saved.rawRevision
+        }
+        saveStatus.value = 'saved'
+      } catch (cause) {
+        if (generation === structuredSaveGeneration && resume.value?.rawText === targetRawText) {
+          saveStatus.value = 'unsaved'
+          error.value = cause instanceof Error ? cause.message : '保存失败，草稿仍保留在页面中。'
+        }
+        throw cause
       }
-      saveStatus.value = 'saved'
-    } catch (cause) {
-      saveStatus.value = 'unsaved'
-      error.value = cause instanceof Error ? cause.message : '保存失败，草稿仍保留在页面中。'
-      throw cause
+    })
+    pendingStructuredSave = task
+    saveQueue = task.catch(() => undefined)
+    try {
+      await task
+    } finally {
+      if (pendingStructuredSave === task) pendingStructuredSave = null
     }
+  }
+
+  function saveSectionsForGeneration(sections: StructuredResume['sections'], generation: number) {
+    if (generation !== structuredSaveGeneration) return Promise.resolve()
+    return saveSections(sections)
   }
 
   async function saveSourceText(rawText: string) {
@@ -139,5 +192,12 @@ export const useResumeStore = defineStore('resume', () => {
 
   const draftIsChanged = ref(false)
 
-  return { resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, contentRevision, load, save, retry, saveSections, previewReparse, confirmReparse, markStale }
+  return {
+    resume, loading, saving, error, parseFailed, isStale, saveStatus, draftIsChanged, contentRevision,
+    load, save, retry, saveSections, saveSectionsForGeneration, queueStructuredSave,
+    get structuredSaveGeneration() { return structuredSaveGeneration },
+    invalidatePendingStructuredSave,
+    flushStructuredSave,
+    previewReparse, confirmReparse, markStale,
+  }
 })

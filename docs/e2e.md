@@ -45,7 +45,12 @@ E2E_DATABASE_URL=mysql+aiomysql://offresume:offresume@127.0.0.1:3306/offresume_v
 
 ## 已知宿主问题与假绿两型
 
+- **runner 健康门禁**：mock 与 isolated runner 均轮询 `/api/health`；仅端口监听不算就绪。真后端用例不会因 health 失败而 skip，测试应由 runner 的启动阶段直接失败。
+- **Mock 覆盖范围**：每轮核对 passed/skipped 数。按 `MOCK_API` 明确跳过的真后端专属旅程是预期值；mock 可运行的流程须实际执行并通过。
+- **任务取消测试**：先等模型桩收到请求或观察到部分输出，再取消；断言迟到响应处理结束后状态仍正确。不要用固定 `sleep` 猜测任务阶段。
+- **测试库清理**：pytest fixture 从 SQLAlchemy `Base.metadata` 清理；新增模型无需维护单独表名清单。独立进程重启测试可导入同一 metadata 生成的 `TABLES`。
+
 - **宿主扫描窗**（疑 Defender 实时扫描整合仓）：请求 25–35s 才到。根治建议（需管理员）：给 Defender 加排除——仓库树、`node_modules`、`frontend/.vite-cache`、Playwright profile。预算族只是缓冲，不是根治。
-- **假绿 A**：18080 上死 mock → 守卫全 skip 且 exit 0。runner 已预清端口；跑完仍应核对 mock health 与实跑用例数。
+- **假绿 A**：18080 上死 mock → 守卫全 skip 且 exit 0。runner 已预清端口并等待 health。
 - **假绿 B**：5173 上他树/历史 vite（代理指向已死端口）被 `reuseExistingServer` 复用。runner 已预杀 5173；手动跑前先 `e2e-lock.mjs status`。
 - Windows 下 `kill(-pid)` 进程组杀不掉 mock → 每轮留孤儿；runner 已按 pid 杀 + 预清双保险。

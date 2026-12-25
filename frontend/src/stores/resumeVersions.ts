@@ -53,10 +53,11 @@ export const useResumeVersionsStore = defineStore('resumeVersions', () => {
   async function select(versionId: number) {
     error.value = ''
     try {
+      const resumeStore = useResumeStore()
+      await resumeStore.flushStructuredSave()
       const version = await selectResumeVersion(versionId)
       selectedId.value = version.id
       versions.value = versions.value.map((item) => ({ ...item, is_selected: item.id === version.id }))
-      const resumeStore = useResumeStore()
       await resumeStore.load()
       return version
     } catch (cause) {

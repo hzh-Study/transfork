@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
+import path from 'node:path'
 import { acquireLock, releaseLock } from './e2e-lock.mjs'
 
 process.env.API_PROXY_TARGET = 'http://127.0.0.1:18080'
@@ -37,17 +39,41 @@ killPortHolder(5173)
 killPortHolder(18080)
 await delay(300)
 
-// mock 常驻进程不继承 stdio：管道模式下 'inherit' 会阻止 stdout EOF 导致脚本挂起
+async function waitForHealth(url, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1000) })
+      if (response.ok) return true
+    } catch {}
+    await delay(300)
+  }
+  return false
+}
+
 const mock = spawn('node', ['scripts/mock-api.mjs'], { stdio: 'ignore', detached: true })
-await delay(2000)
+const mockReady = await waitForHealth('http://127.0.0.1:18080')
+if (!mockReady) {
+  console.error('[mock-e2e] mock-api 在 30s 内未通过 /api/health')
+  try { process.kill(mock.pid) } catch {}
+  process.exit(1)
+}
 
 // 与 CI 对齐默认串行（ci.yml: `test:e2e:mock -- --workers=1`）：mock-api 是单进程
 // 有状态内存后端，并行 worker 会让跨文件用例互相清库/抢状态（如 delete-and-clear
 // 的 clear-all 擦掉 job-targets 正在断言的数据），也把 UI 等待拉长到断言超时。
 // 显式传入 --workers 时尊重调用方。
+const isFullSuite = !process.argv.slice(2).some((arg) => !arg.startsWith('--'))
+const reportPath = '.scratch/e2e-mock-report.json'
+const reportFile = path.join(process.cwd(), reportPath)
+try { unlinkSync(reportFile) } catch {}
 const userArgs = process.argv.slice(2)
 if (!userArgs.includes('--workers')) userArgs.unshift('--workers=1')
-const playwright = spawn('npx', ['playwright', 'test', ...userArgs], { stdio: 'inherit', shell: true })
+const playwright = spawn('npx', ['playwright', 'test', ...userArgs], {
+  stdio: 'inherit',
+  shell: true,
+  env: { ...process.env, E2E_REPORT_JSON: reportPath },
+})
 
 playwright.on('exit', (code) => {
   // Windows 不支持负 pid 进程组 kill（会抛错被吞）→ 孤儿 mock 由此产生；
@@ -57,5 +83,17 @@ playwright.on('exit', (code) => {
   } else {
     try { process.kill(-mock.pid) } catch {}
   }
-  process.exit(code ?? 0)
+  let exitCode = code ?? 1
+  // 统一报告预算/白名单校验（scripts/e2e-budgets.json 单一事实源），跑完删报告不留脏工作区
+  try {
+    const profile = isFullSuite ? 'mock' : 'targeted'
+    const check = spawnSync(process.execPath, ['scripts/check-playwright-report.mjs', reportPath, profile], { stdio: 'inherit' })
+    if (check.status !== 0) exitCode = check.status ?? 1
+  } catch (error) {
+    console.error(`[mock-e2e] 报告校验失败：${String(error)}`)
+    exitCode = 1
+  } finally {
+    try { unlinkSync(reportFile) } catch {}
+  }
+  process.exit(exitCode)
 })

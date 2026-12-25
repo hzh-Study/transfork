@@ -171,19 +171,37 @@ function beginEdit(version: ResumeVersion) {
   actionError.value = ''
 }
 
-function cancelEdit() {
+async function cancelEdit() {
+  clearTimeout(metaTimer)
+  metadataSaveGeneration += 1
+  const id = editingId.value
+  if (id !== null && versionsStore.metaSaveStatus === 'saving') {
+    try {
+      const form = editForm.value
+      await versionsStore.updateMetadata(id, {
+        name: form.name,
+        job_category: form.job_category,
+        target_role: form.target_role.trim() || null,
+        industry: form.industry.trim() || null,
+        company: form.company.trim() || null,
+      })
+    } catch {
+      return
+    }
+  }
   editingId.value = null
-  versionsStore.metaSaveStatus = 'saved'
 }
 
 let metaTimer: ReturnType<typeof setTimeout> | undefined
+let metadataSaveGeneration = 0
 function queueMetadataSave() {
   if (editingId.value === null) return
   versionsStore.metaSaveStatus = 'saving'
+  const generation = ++metadataSaveGeneration
   clearTimeout(metaTimer)
   metaTimer = setTimeout(async () => {
     const id = editingId.value
-    if (id === null) return
+    if (id === null || generation !== metadataSaveGeneration) return
     const form = editForm.value
     try {
       await versionsStore.updateMetadata(id, {
@@ -314,20 +332,40 @@ function beginEditTarget(target: JobTarget) {
   jobTargetsStore.saveStatus = 'saved'
 }
 
-function cancelEditTarget() {
+async function cancelEditTarget() {
+  clearTimeout(targetTimer)
+  const id = targetEditingId.value
+  if (id !== null && jobTargetsStore.saveStatus === 'saving') {
+    const form = targetEditForm.value
+    if (!form.jd.trim()) {
+      jobTargetsStore.saveStatus = 'failed'
+      jobTargetsStore.error = 'JD 不能为空'
+      return
+    }
+    try {
+      await jobTargetsStore.update(id, {
+        position_name: form.position_name,
+        jd: form.jd,
+        company: form.company.trim() || null,
+      })
+    } catch {
+      return
+    }
+  }
   targetEditingId.value = null
-  jobTargetsStore.saveStatus = 'saved'
 }
 
 let targetTimer: ReturnType<typeof setTimeout> | undefined
+let targetSaveGeneration = 0
 /** 编辑自动保存：字段变化 400ms 防抖后落库（与版本元数据自动保存同款）。 */
 function queueTargetSave() {
   if (targetEditingId.value === null) return
   jobTargetsStore.saveStatus = 'saving'
+  const generation = ++targetSaveGeneration
   clearTimeout(targetTimer)
   targetTimer = setTimeout(async () => {
     const id = targetEditingId.value
-    if (id === null) return
+    if (id === null || generation !== targetSaveGeneration) return
     const form = targetEditForm.value
     if (!form.jd.trim()) {
       // JD 必填：不发起请求，等待用户补全；不丢已输入内容

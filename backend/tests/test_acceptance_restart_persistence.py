@@ -15,6 +15,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+pytestmark = pytest.mark.restart
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
 PORT = 8001
@@ -139,6 +142,7 @@ async def _stop(proc: subprocess.Popen) -> None:
             await asyncio.to_thread(proc.wait, timeout=15)
 
 
+@pytest.mark.restart
 @pytest.mark.asyncio
 async def test_restart_keeps_saved_resume_visible(tmp_path):
     """失败时附带 uvicorn 日志尾部；开工前用连接探测拦截残留服务并指认其 PID。
@@ -169,13 +173,11 @@ async def _run_restart_check(log_path) -> None:
     # 由 test_instance_password_locking 覆盖。库中可能残留其他用例/轮次写入的
     # instance_lock 行与业务数据（含工单 02 的密文行——未初始化实例无密钥读不了），
     # 全表清掉，保证子进程以干净的未初始化实例启动。
-    from conftest import TABLES
+    from conftest import reset_database
 
     from app.main import engine
 
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
     proc = _spawn_uvicorn(log_path)
     try:
         await _wait_healthy()

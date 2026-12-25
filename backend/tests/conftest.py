@@ -5,6 +5,7 @@ imported. Parallel suites point DATABASE_URL at separate databases
 (offresume_test_a / offresume_test_b) so they never collide.
 """
 
+import gc
 import os
 
 os.environ.setdefault(
@@ -49,35 +50,17 @@ if not os.environ.get("OFFRESUME_ENCRYPTION_KEY"):
 
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from app.main import Base  # noqa: E402
 
-TABLES = (
-    "instance_lock",
-    "custom_templates",
-    "generation_tasks",
-    "optimization_records",
-    "diagnosis_records",
-    "matching_records",
-    "ats_records",
-    "risk_records",
-    "model_configs",
-    "current_resume",
-    "resume_versions",
-    "job_targets",
-    "resume_edit_history",
-    "resume_source_files",
-    "career_entries",
-    "career_entry_history",
-    "career_entry_sources",
-    "career_entry_references",
-    "career_extract_candidates",
-    "identity_fields",
-    "interview_records",
-    "interview_questions",
-    "interview_question_versions",
-    "interview_edit_history",
-    "job_documents",
-    "job_document_history",
-)
+# Legacy tests explicitly clean before restarting app lifespan. Derive names from
+# metadata so newly added models are included, in reverse FK dependency order.
+TABLES = tuple(table.name for table in reversed(Base.metadata.sorted_tables))
+
+
+async def reset_database(engine) -> None:
+    """删除 metadata 中所有表，供重启/自管 lifespan 测试复用。"""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
 
 
 @pytest_asyncio.fixture
@@ -85,9 +68,7 @@ async def client():
     """Fresh-schema FastAPI client: drops all tables, runs lifespan, yields client."""
     from app.main import app, engine
 
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
@@ -109,3 +90,4 @@ async def _dispose_engine_after_each_test():
     from app.main import engine
 
     await engine.dispose()
+    gc.collect()

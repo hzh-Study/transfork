@@ -199,14 +199,12 @@ async def test_restart_requires_reunlock_and_preserves_data():
     """模拟进程重启：完整经历两轮 lifespan，密码保留、解锁状态清空。"""
     from httpx import ASGITransport, AsyncClient
 
-    from conftest import TABLES
+    from conftest import reset_database
 
     from app.main import app, engine
 
     # 本用例不走 client 夹具（要自管两轮 lifespan），先自清库
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)

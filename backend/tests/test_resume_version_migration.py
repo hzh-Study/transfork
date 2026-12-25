@@ -43,12 +43,10 @@ SEED_DX_CREATED_AT = "2026-01-02T00:00:00+00:00"
 
 
 async def _drop_all(engine) -> None:
-    """清库走 conftest.TABLES（唯一事实源），不在此复制表名清单。"""
-    from conftest import TABLES
+    """清库委托给 conftest 的 metadata helper。"""
+    from conftest import reset_database
 
-    async with engine.begin() as conn:
-        for table in TABLES:
-            await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+    await reset_database(engine)
 
 
 async def _seed_mvp_library(engine, parsed_json: str) -> None:

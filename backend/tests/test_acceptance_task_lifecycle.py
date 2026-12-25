@@ -20,7 +20,6 @@ import json
 import time
 
 import pytest
-
 from app.main import (
     DiagnosisRecordRow,
     GenerationTaskRow,
@@ -216,7 +215,8 @@ async def test_optimization_http500_fails_without_saving_record(client, mock_ope
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
@@ -237,7 +237,8 @@ async def test_optimization_truncated_response_fails_and_clears_output(client, m
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
@@ -251,14 +252,16 @@ async def test_optimization_truncated_response_fails_and_clears_output(client, m
     assert await count_optimization_records() == 0
 
 
+@pytest.mark.slow
 async def test_optimization_slow_response_httpx_timeout_becomes_failed(client, mock_openai, monkeypatch):
-    """无 SSE 客户端时的慢响应：httpx 读超时（US65 可配置，测试钉 2s）→ failed，类别明确为超时。约 3s。"""
+    """无 SSE 客户端时的慢响应：httpx 读超时（测试钉 2s）→ failed，类别明确为超时。"""
     monkeypatch.setenv("OFFRESUME_TASK_TIMEOUT_SECONDS", "2")
-    mock_openai.set_mode("slow", delay=6.0)
+    mock_openai.set_mode("slow", delay=2.5)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}", timeout=15.0)
     assert body["status"] == "failed", f"httpx 超时应落成 failed，实际 {body}"
@@ -277,15 +280,17 @@ async def test_optimization_cancel_discards_late_response(client, mock_openai):
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
-    await asyncio.sleep(0.4)
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
+    assert await asyncio.to_thread(mock_openai.wait_for_request, 5.0), "模型服务未收到任务请求，取消时序无法验证"
 
     resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/cancel")
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "cancelled"
 
-    # 等待迟到的模型响应被消费（3s 延迟之后），断言不被覆盖
-    await asyncio.sleep(3.5)
+    assert await asyncio.to_thread(mock_openai.wait_for_response, 5.0), (
+        "模型服务迟到响应未完成，无法验证取消后的落库保护"
+    )
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}", timeout=5.0)
     assert body["status"] == "cancelled", body
     assert body["output"] is None
@@ -302,7 +307,8 @@ async def test_optimization_sse_reconnect_recovers_without_duplicate_model_reque
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     url = f"/api/optimization-tasks/{created['task_id']}/events"
     # 第一段连接：读到 running 帧后主动断开
@@ -347,7 +353,8 @@ async def test_optimization_config_race_at_save_fails_without_record(client, moc
     assert resp.status_code == 200, resp.text
     assert resp.json()["config"]["config_revision"] > config["config_revision"]
 
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
     assert body["error_category"] == "模型配置已变更，请重新发起任务"
@@ -369,7 +376,8 @@ async def test_optimization_failure_then_retry_succeeds_e2e(client, mock_openai)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_optimization_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     failed = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert failed["status"] == "failed"
 
@@ -406,7 +414,8 @@ async def test_polish_success_saves_record(client, mock_openai):
     config = await seed_config(client, mock_openai.base_url)
     created = await create_polish_task(client, resume, config)
 
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "succeeded", body
     assert body["record"] is not None
@@ -424,7 +433,8 @@ async def test_polish_sse_reconnect_recovers_without_duplicate_model_request(cli
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_polish_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     url = f"/api/optimization-tasks/{created['task_id']}/events"
     async with client.stream("GET", url) as resp:
@@ -444,14 +454,17 @@ async def test_polish_cancel_clears_state_and_saves_nothing(client, mock_openai)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_polish_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
-    await asyncio.sleep(0.4)
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
+    assert await asyncio.to_thread(mock_openai.wait_for_request, 5.0), "模型服务未收到任务请求，取消时序无法验证"
 
     resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/cancel")
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "cancelled"
 
-    await asyncio.sleep(3.5)  # 等迟到响应被丢弃
+    assert await asyncio.to_thread(mock_openai.wait_for_response, 5.0), (
+        "润色模型服务迟到响应未完成，无法验证取消后的落库保护"
+    )
     task = await get_task(created["task_id"])
     assert task.status == "cancelled"
     assert task.output_text is None
@@ -465,7 +478,8 @@ async def test_polish_failure_clears_output_then_retry_succeeds(client, mock_ope
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_polish_task(client, resume, config)
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     failed = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert failed["status"] == "failed"
@@ -500,7 +514,8 @@ async def test_polish_config_race_fails_without_record(client, mock_openai):
     )
     assert resp.status_code == 200, resp.text
 
-    await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/optimization-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     body = await wait_terminal(client, f"/api/optimization-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
     assert body["error_category"] == "模型配置已变更，请重新发起任务"
@@ -521,7 +536,8 @@ async def test_diagnosis_success_saves_independent_record(client, mock_openai):
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
 
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     frames = await read_events_until_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}/events")
     assert frames[-1][1]["status"] == "succeeded", frames[-1]
 
@@ -556,7 +572,8 @@ async def test_diagnosis_streaming_disconnect_reconnect_single_request(client, m
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     url = f"/api/diagnosis-tasks/{created['task_id']}/events"
     # 第一段：观察到 running 且带流式输出
@@ -585,7 +602,9 @@ async def test_diagnosis_cancel_mid_stream_clears_partial_output(client, mock_op
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
+    assert await asyncio.to_thread(mock_openai.wait_for_request, 5.0), "诊断模型服务未收到请求"
 
     # 等到出现部分输出
     deadline = time.monotonic() + 10.0
@@ -601,7 +620,9 @@ async def test_diagnosis_cancel_mid_stream_clears_partial_output(client, mock_op
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "cancelled"
 
-    await asyncio.sleep(1.2)  # 让迟到 chunk 走一遍写入路径
+    assert await asyncio.to_thread(mock_openai.wait_for_response, 10.0), (
+        "诊断迟到流响应未完成，无法验证取消后的落库保护"
+    )
     task = await get_task(created["task_id"])
     assert task.status == "cancelled"
     assert task.output_text is None, "取消必须清除部分输出"
@@ -617,7 +638,8 @@ async def test_diagnosis_truncated_stream_fails_and_clears_output(client, mock_o
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
@@ -636,7 +658,8 @@ async def test_diagnosis_http500_fails_without_record(client, mock_openai):
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}")
     assert body["status"] == "failed", body
@@ -660,7 +683,8 @@ async def test_diagnosis_config_race_before_request_cancels_without_model_call(c
     )
     assert resp.status_code == 200, resp.text
 
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     body = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}")
     assert body["status"] == "cancelled", body
     assert "配置在请求发出前已变更" in (body["error_category"] or "")
@@ -674,7 +698,8 @@ async def test_diagnosis_failure_then_retry_succeeds_e2e(client, mock_openai):
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
     failed = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}")
     assert failed["status"] == "failed"
 
@@ -701,13 +726,15 @@ async def test_diagnosis_failure_then_retry_succeeds_e2e(client, mock_openai):
     assert records[0]["task_id"] == retry["task_id"]
 
 
+@pytest.mark.slow
 async def test_diagnosis_save_time_config_race_fails_and_clears_partial_output(client, mock_openai):
     """诊断配置竞态（请求已发出、保存结果前）→ failed 且必须清除部分输出、不保存记录。"""
     mock_openai.set_mode("stream_slow", chunk_interval=0.3, chunk_count=40)
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     # 等到 running 且已写入部分输出（请求已发出）
     deadline = time.monotonic() + 10.0
@@ -744,6 +771,7 @@ async def test_diagnosis_retry_requires_failed_status(client, mock_openai):
     assert resp.status_code == 409
 
 
+@pytest.mark.slow
 async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_openai, monkeypatch):
     """SSE 客户端在线时的超时路径：轮询窗口（US65 可配置，测试钉 2s）写入 timeout 状态并清除输出；
     后台迟到结果不得覆盖该终态。约 4s。
@@ -756,7 +784,8 @@ async def test_diagnosis_sse_timeout_path_writes_timeout_status(client, mock_ope
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     frames = await read_events_until_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}/events", timeout=15.0)
     final = frames[-1][1]
@@ -786,7 +815,8 @@ async def test_diagnosis_drifted_model_output_still_succeeds(client, mock_openai
     resume = await seed_resume(client)
     config = await seed_config(client, mock_openai.base_url)
     created = await create_diagnosis_task(client, resume, config)
-    await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    start_resp = await client.post(f"/api/diagnosis-tasks/{created['task_id']}/start")
+    assert start_resp.status_code == 200, start_resp.text
 
     body = await wait_terminal(client, f"/api/diagnosis-tasks/{created['task_id']}", timeout=30.0)
     assert body["status"] == "succeeded", body

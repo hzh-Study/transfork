@@ -7,7 +7,7 @@
 // 用法：npm run test:e2e:isolated
 // 结束后如需恢复开发前端：npm run dev（脚本会停掉占用5173的 vite 以免其代理指向开发库）
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,9 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const BACKEND_PORT = 8002
 const VITE_PORT = 5173
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`
+const reportPath = '.scratch/e2e-real-report.json'
+const reportFile = path.join(ROOT, reportPath)
+const hasSpecFilter = process.argv.slice(2).some((arg) => !arg.startsWith('--'))
 
 function pythonExe() {
   const winVenv = path.join(ROOT, '.venv', 'Scripts', 'python.exe')
@@ -49,15 +52,18 @@ function killPid(pid) {
   }
 }
 
-async function waitPort(port, timeoutMs = 30000) {
+async function waitForHealth(port, timeoutMs = 45000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const pid = portPid(port)
-    if (pid) return true
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1000) })
+      if (response.ok) return true
+    } catch {}
     await delay(300)
   }
   return false
 }
+
 
 function encryptionKey() {
   if (process.env.OFFRESUME_ENCRYPTION_KEY) return process.env.OFFRESUME_ENCRYPTION_KEY
@@ -108,7 +114,7 @@ async function main() {
     },
   )
   console.log(`[isolated-e2e] 隔离后端启动中 (port ${BACKEND_PORT}, db offresume_e2e)…`)
-  const healthy = await waitPort(BACKEND_PORT, 45000)
+  const healthy = await waitForHealth(BACKEND_PORT, 45000)
   if (!healthy) {
     console.error('[isolated-e2e] 隔离后端未能就绪，日志：')
     console.error(readFileSync(logPath, 'utf8').slice(-3000))
@@ -118,15 +124,23 @@ async function main() {
 
   // 3) 跑真后端全套（串行，代理指向隔离后端）
   let code = 1
+  try { unlinkSync(reportFile) } catch {}
   try {
     const playwright = spawn('npx', ['playwright', 'test', '--workers=1', ...process.argv.slice(2)], {
       cwd: ROOT,
       shell: process.platform === 'win32',
       stdio: 'inherit',
-      env: { ...process.env, API_PROXY_TARGET: BACKEND_URL },
+      env: { ...process.env, API_PROXY_TARGET: BACKEND_URL, E2E_REPORT_JSON: reportPath },
     })
     code = await new Promise((resolve) => playwright.on('exit', (c) => resolve(c ?? 1)))
+    if (code === 0) {
+      // 统一报告预算/白名单校验（scripts/e2e-budgets.json 单一事实源）
+      const profile = hasSpecFilter ? 'targeted' : 'real'
+      const check = spawnSync(process.execPath, ['scripts/check-playwright-report.mjs', reportPath, profile], { cwd: ROOT, stdio: 'inherit' })
+      if (check.status !== 0) code = check.status ?? 1
+    }
   } finally {
+    try { unlinkSync(reportFile) } catch {}
     backend.kill()
     if (code !== 0) {
       console.error('[isolated-e2e] 隔离后端日志尾部：')
