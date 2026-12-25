@@ -24,6 +24,7 @@ const selected = ref<ResultRecord | null>(null)
 const currentResume = ref<CurrentResumeSource | null>(null)
 const currentVersionName = ref('')
 const runningCount = ref(0)
+let loadGeneration = 0
 const sourceKind = ref<'current' | 'full_optimization' | 'single_optimization'>('current')
 const sourceId = ref('')
 const exportFormat = ref<'markdown' | 'text' | 'pdf' | 'docx'>('markdown')
@@ -90,10 +91,14 @@ function typeLabel(record: ResultRecord) {
 }
 
 async function load() {
+  const requestVersion = ++loadGeneration
+  const requestedVersionId = versionsStore.selectedId
   loading.value = true
   error.value = ''
   try {
-    const [resultRecords, resume] = await Promise.all([listResults(), getCurrentResumeForExport(), versionsStore.load(), suggestionsStore.load()])
+    const [resultRecords, resume] = await Promise.all([listResults(), getCurrentResumeForExport()])
+    await suggestionsStore.load()
+    if (requestVersion !== loadGeneration || requestedVersionId !== versionsStore.selectedId) return
     records.value = resultRecords
     currentResume.value = resume
     // 结果按当前选中简历版本过滤；显示所属版本名称与跨版本运行数量
@@ -102,6 +107,19 @@ async function load() {
   } catch (cause) { error.value = cause instanceof Error ? cause.message : '读取结果记录失败。' }
   finally { loading.value = false }
 }
+
+watch(
+  () => versionsStore.selectedId,
+  async (selectedId, previousId) => {
+    if (selectedId === previousId || !versionsStore.versions.length) return
+    selected.value = null
+    sourceId.value = ''
+    sourceKind.value = 'current'
+    reportSourceId.value = ''
+    reportDiagnosisId.value = ''
+    await load()
+  },
+)
 
 onMounted(load)
 

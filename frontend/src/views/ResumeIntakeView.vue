@@ -40,7 +40,6 @@ const preview = ref<StructuredResume | null>(null)
 const previewOpen = ref(false)
 const replacingImport = ref(false)
 const draftIsUnpersisted = ref(false)
-let saveTimer: ReturnType<typeof setTimeout> | undefined
 const hasResume = computed(() => Boolean(store.resume))
 const modelConfigs = ref<ModelConfig[]>([])
 const sourceChanged = computed(() => Boolean(store.resume && draft.value !== store.resume.rawText))
@@ -259,14 +258,14 @@ async function confirmFirstVersion() {
 }
 
 onBeforeUnmount(() => {
-  clearTimeout(saveTimer)
+  store.invalidatePendingStructuredSave()
   optimizationWatchers.optimization.source?.close()
   optimizationWatchers.polish.source?.close()
 })
 
-function beginOptimization(sectionIndex: number, entryIndex: number, sectionType: string, text: string) {
-  if (!store.resume || stale.value || store.saveStatus === 'unsaved' || !modelConfigs.value.some((config) => config.is_selected)) {
-    store.error = '请先保存当前简历、配置并选择模型服务；过期或未保存内容不能发起 AI 操作。'
+async function beginOptimization(sectionIndex: number, entryIndex: number, sectionType: string, text: string) {
+  if (!store.resume || stale.value || store.saveStatus !== 'saved' || draftIsUnpersisted.value || !modelConfigs.value.some((config) => config.is_selected)) {
+    store.error = '请先等待简历保存完成、配置并选择模型服务；保存失败或过期的内容不能发起 AI 操作。'
     return
   }
   selectedEntry.value = { sectionIndex, entryIndex, sectionType, text }
@@ -368,7 +367,7 @@ const selectedModelConfig = computed(() => modelConfigs.value.find((config) => c
 async function beginFullResumePolish() {
   const resume = store.resume
   const selectedConfig = modelConfigs.value.find((config) => config.is_selected)
-  if (!resume || stale.value || store.saveStatus === 'unsaved' || !selectedConfig) {
+  if (!resume || stale.value || store.saveStatus !== 'saved' || draftIsUnpersisted.value || !selectedConfig) {
     store.error = '全文润色需要已保存、未过期的当前结构化简历和当前模型配置；请先保存并刷新后再发起。'
     return
   }
@@ -546,15 +545,13 @@ function deleteEntry(sectionIndex: number, entryIndex: number) {
 }
 
 function queueStructuredSave(sections: ResumeSection[]) {
-  clearTimeout(saveTimer); draftIsUnpersisted.value = true; store.saveStatus = 'saving'
-  saveTimer = setTimeout(async () => {
-    try {
-      const draftText = JSON.stringify(sections); await store.saveSections(sections)
-      if (store.resume && JSON.stringify(store.resume.sections) !== draftText) store.resume.sections.splice(0, store.resume.sections.length, ...sections)
-      draftIsUnpersisted.value = store.saveStatus === 'unsaved'
-    } catch { draftIsUnpersisted.value = true }
-  }, 250)
+  draftIsUnpersisted.value = true
+  store.queueStructuredSave(sections)
 }
+
+watch(() => store.saveStatus, (status) => {
+  if (status === 'saved') draftIsUnpersisted.value = false
+})
 
 async function copyUnsavedDraft() {
   const content = store.resume?.sections.map((section) => `## ${section.title}\n${section.entries.join('\n\n')}`).join('\n\n') ?? draft.value
@@ -706,7 +703,7 @@ async function confirmClearAll() {
                 </div>
               </div>
             </div>
-            <el-button v-if="hasResume && !stale && store.saveStatus !== 'unsaved'" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
+            <el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && !draftIsUnpersisted" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
           </form>
         </div>
       </section>

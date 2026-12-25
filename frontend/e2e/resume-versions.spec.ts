@@ -178,6 +178,21 @@ controlledModelTest('用户可新建空白版本、切换版本，列表按更�
   await expect(versionsDialog(page).getByRole('listitem').filter({ hasText: '基础版本' }).getByText('当前选中')).toBeVisible()
 })
 
+controlledModelTest('完成编辑会先保存尚在防抖窗口内的版本元数据', async ({ page }) => {
+  test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
+
+  await resetToVersion(page, '快速编辑版本', RAW_WITH_WORK)
+  await openVersions(page)
+  const dialog = versionsDialog(page)
+  const item = dialog.getByRole('listitem').filter({ hasText: '快速编辑版本' })
+  await item.getByRole('button', { name: /编辑.*信息/ }).click()
+  const form = dialog.locator('form[aria-label="编辑快速编辑版本信息"]')
+  await form.getByLabel('目标岗位').fill('立即保存的目标岗位')
+  await dialog.getByRole('button', { name: '完成编辑' }).click()
+
+  await expect(item).toContainText('立即保存的目标岗位')
+})
+
 controlledModelTest('用户可编辑版本元数据，修改后自动保存并显示保存状态', async ({ page }) => {
   test.skip(process.env.MOCK_API === '1', MOCK_SKIP)
 

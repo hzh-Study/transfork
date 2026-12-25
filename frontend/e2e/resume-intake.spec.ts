@@ -19,25 +19,35 @@ async function useResumeApi(page: Page, options: { failFirstParse?: boolean; fai
   let saved: ResumeRecord | null = null
   let failNextParse = options.failFirstParse ?? false
   let failStructuredSave = options.failStructuredSave ?? false
+  let selectedId = 1
+  let structuredSaveCount = 0
   // V1：版本列表由本夹具固定为“存在一份选中版本”，保证录入旅程不落入空状态建版流程
   await page.route('**/api/resume-versions**', async (route: Route) => {
+    if (route.request().method() === 'POST' && route.request().url().endsWith('/select')) {
+      selectedId = Number(route.request().url().match(/resume-versions\/(\d+)\/select/)?.[1] ?? 1)
+      await route.fulfill({ json: { version: { id: selectedId, name: selectedId === 1 ? '测试版本' : '另一版本', job_category: null, target_role: null, industry: null, company: null, is_selected: true, is_blank: selectedId !== 1, is_stale: false, created_at: '2026-01-01T00:00:00+00:00', updated_at: '2026-01-01T00:00:00+00:00' } } })
+      return
+    }
     if (route.request().method() === 'GET') {
       await route.fulfill({
         json: {
-          versions: [{
-            id: 1,
-            name: '测试版本',
-            job_category: null,
-            target_role: null,
-            industry: null,
-            company: null,
-            is_selected: true,
-            is_blank: saved === null,
-            is_stale: saved?.isStale ?? false,
-            created_at: '2026-01-01T00:00:00+00:00',
-            updated_at: '2026-01-01T00:00:00+00:00',
-          }],
-          selected_id: 1,
+          versions: [
+            {
+              id: 1,
+              name: '测试版本',
+              job_category: null,
+              target_role: null,
+              industry: null,
+              company: null,
+              is_selected: selectedId === 1,
+              is_blank: saved === null,
+              is_stale: saved?.isStale ?? false,
+              created_at: '2026-01-01T00:00:00+00:00',
+              updated_at: '2026-01-01T00:00:00+00:00',
+            },
+            { id: 2, name: '另一版本', job_category: null, target_role: null, industry: null, company: null, is_selected: selectedId === 2, is_blank: true, is_stale: false, created_at: '2026-01-01T00:00:00+00:00', updated_at: '2026-01-01T00:00:00+00:00' },
+          ],
+          selected_id: selectedId,
         },
       })
       return
@@ -49,8 +59,9 @@ async function useResumeApi(page: Page, options: { failFirstParse?: boolean; fai
   })
   await page.route('**/api/resume/current**', async (route: Route) => {
     const request = route.request()
-    if (request.method() === 'GET') { await route.fulfill({ json: { resume: saved } }); return }
+    if (request.method() === 'GET') { await route.fulfill({ json: { resume: selectedId === 1 ? saved : null } }); return }
     if (request.method() === 'PUT' && request.url().endsWith('/structured')) {
+      structuredSaveCount += 1
       if (failStructuredSave) { failStructuredSave = false; await route.fulfill({ status: 500, json: { detail: '模拟保存失败' } }); return }
       const body = request.postDataJSON() as { sections: ResumeSection[] }
       if (saved) saved = { ...saved, sections: body.sections, structureRevision: saved.structureRevision + 1 }
@@ -84,6 +95,7 @@ async function useResumeApi(page: Page, options: { failFirstParse?: boolean; fai
     if (request.method() === 'POST') { if (saved) saved = { ...saved, parseStatus: 'parsed', parseError: undefined, isStale: false }; await route.fulfill({ json: { resume: saved } }); return }
     await route.fallback()
   })
+  return { getStructuredSaveCount: () => structuredSaveCount }
 }
 
 function parseFixture(rawText: string): ResumeSection[] {
@@ -152,6 +164,23 @@ test('用户可编辑标准模块并自动保存条目增删', async ({ page }) 
   await page.waitForTimeout(400)
   await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toHaveValue('星河科技｜高级工程师\n• 负责服务开发')
   await expect(page.getByRole('textbox', { name: '工作经历条目 2' })).toHaveValue('新公司｜工程师')
+})
+
+test('切换版本前会保存结构化简历的待提交编辑', async ({ page }) => {
+  const fixture = await useResumeApi(page)
+  await page.goto('/')
+  await page.getByLabel('原始简历文本').fill('## 工作经历\n旧版本原始内容')
+  await page.getByRole('button', { name: '保存并解析' }).click()
+  const oldEntry = page.getByRole('textbox', { name: '工作经历条目 1' })
+  await oldEntry.fill('旧版本刚编辑的内容')
+
+  await page.getByTestId('versions-button').click()
+  const dialog = page.getByRole('dialog', { name: '简历版本', exact: true })
+  await dialog.getByRole('listitem').filter({ hasText: '另一版本' }).getByRole('button', { name: /切换/ }).click()
+  await expect(page.getByLabel('原始简历文本')).toHaveValue('')
+  expect(fixture.getStructuredSaveCount()).toBe(1)
+  await dialog.getByRole('listitem').filter({ hasText: '测试版本' }).getByRole('button', { name: /切换/ }).click()
+  await expect(page.getByRole('textbox', { name: '工作经历条目 1' })).toHaveValue('旧版本刚编辑的内容')
 })
 
 test('自动保存失败时保留未保存草稿并提供复制提示', async ({ page }) => {
