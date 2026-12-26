@@ -1,7 +1,11 @@
 /**
- * UI 布局诊断截图循环（throwaway，诊断完可删）
- * 用法：node .scratch/ui-review/shots.mjs [视口名过滤]
- * 输出：.scratch/ui-review/shots/<route>--<viewport>.png + console 错误汇总
+ * UI 布局诊断截图循环（retro S4）
+ * 用法：node .scratch/ui-review/shots.mjs [--label=before|after] [视口名过滤]
+ * 输出：.scratch/ui-review/shots/[label/]<route>--<viewport>.png + console 错误汇总
+ *
+ * 注意：
+ * - 改动前后对比必须带 --label 分目录（before/after 同名直出会互相覆盖，基线会丢）
+ * - 先跑本脚本、后跑 npm run test:e2e:isolated——isolated e2e 会停掉 5173 的 vite
  */
 import { chromium } from 'playwright'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +14,11 @@ import fs from 'node:fs'
 
 const BASE = 'http://127.0.0.1:5173'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const OUT = path.join(HERE, 'shots')
+const args = process.argv.slice(2)
+const labelArg = args.find((arg) => arg.startsWith('--label='))
+const label = labelArg ? labelArg.slice('--label='.length) : ''
+const vpFilter = args.find((arg) => !arg.startsWith('--label='))
+const OUT = path.join(HERE, 'shots', ...(label ? [label] : []))
 fs.mkdirSync(OUT, { recursive: true })
 
 const VIEWPORTS = [
@@ -38,8 +46,6 @@ const ROUTES = [
   ['14-instance', '/settings/instance'],
   ['15-backup', '/settings/backup'],
 ]
-
-const vpFilter = process.argv[2]
 
 const browser = await chromium.launch()
 const consoleErrors = []

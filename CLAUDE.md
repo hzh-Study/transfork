@@ -10,6 +10,7 @@
 - `backend/app/main.py` — FastAPI application (all routes and models in one file)
 - `frontend/src/` — Vue 3 app (views, stores, domain modules)
 - `frontend/e2e/` — Playwright tests (browser-level only)
+- 样式 → `frontend/src/styles/`（响应式断点集中在 `overlays.css` 响应式区；加载顺序见 `main.ts` 注释）
 - `docker-compose.yml` — MySQL 8.0 for local development
 
 ## Agent skills
