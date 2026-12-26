@@ -167,6 +167,7 @@ async function confirmDelete() {
           <el-button v-if="!config.is_selected" size="small" aria-label="设为当前配置" @click="select(config)">设为当前配置</el-button>
           <el-button size="small" @click="beginTest(config)">测试连接</el-button>
           <el-button size="small" @click="beginEdit(config)">编辑</el-button>
+          <span class="btn-group-sep" aria-hidden="true"></span>
           <el-button v-if="config.has_api_key" size="small" type="warning" plain @click="clearKey(config)">删除 API Key</el-button>
           <el-button size="small" type="danger" plain @click="beginDelete(config)">删除</el-button>
         </div>

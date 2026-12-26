@@ -86,7 +86,7 @@
 .el-button:active {
   transform: scale(0.98);
 }
-.el-button--primary {
+.el-button--primary:not(.is-plain) {
   --el-button-bg-color: #0071e3;
   --el-button-border-color: #0071e3;
   --el-button-hover-bg-color: #0077ed;
@@ -95,32 +95,125 @@
   --el-button-active-border-color: #0066cc;
   --el-button-text-color: #ffffff;
   --el-button-hover-text-color: #ffffff;
+  /* 直接声明背景：上方 .el-button 通用白底按同优先级后加载覆盖了 EP 变量机制 */
+  background: #0071e3;
+  border-color: #0071e3;
+  color: #ffffff;
 }
-.el-button--danger {
+.el-button--primary:not(.is-plain):hover {
+  background: #0077ed;
+  border-color: #0077ed;
+  color: #ffffff;
+}
+.el-button--primary:not(.is-plain):active {
+  background: #0066cc;
+  border-color: #0066cc;
+  color: #ffffff;
+}
+/* 禁用降噪：不用浅蓝填充（比可用按钮更抢眼），统一为中性灰 */
+.el-button--primary:not(.is-plain):disabled,
+.el-button--primary:not(.is-plain).is-disabled {
+  background: var(--el-fill-color-light, #f5f5f7);
+  border-color: var(--el-border-color, #d2d2d7);
+  color: var(--el-text-color-disabled, #86868b);
+}
+.el-button--danger:not(.is-plain) {
   --el-button-bg-color: #dc2626;
   --el-button-border-color: #dc2626;
   --el-button-hover-bg-color: #c01f1f;
   --el-button-hover-border-color: #c01f1f;
   --el-button-text-color: #ffffff;
   --el-button-hover-text-color: #ffffff;
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
 }
-.el-button--warning {
+.el-button--danger:not(.is-plain):hover {
+  background: #c01f1f;
+  border-color: #c01f1f;
+  color: #ffffff;
+}
+.el-button--danger:not(.is-plain):disabled,
+.el-button--danger:not(.is-plain).is-disabled {
+  background: var(--el-fill-color-light, #f5f5f7);
+  border-color: var(--el-border-color, #d2d2d7);
+  color: var(--el-text-color-disabled, #86868b);
+}
+.el-button--warning:not(.is-plain) {
   --el-button-bg-color: #eab308;
   --el-button-border-color: #eab308;
   --el-button-hover-bg-color: #d4a707;
   --el-button-hover-border-color: #d4a707;
   --el-button-text-color: #1d1d1f;
   --el-button-hover-text-color: #1d1d1f;
+  background: #eab308;
+  border-color: #eab308;
+  color: #1d1d1f;
 }
-.el-button--success {
+.el-button--warning:not(.is-plain):hover {
+  background: #d4a707;
+  border-color: #d4a707;
+  color: #1d1d1f;
+}
+.el-button--success:not(.is-plain) {
   --el-button-bg-color: #16a34a;
   --el-button-border-color: #16a34a;
   --el-button-text-color: #ffffff;
   --el-button-hover-text-color: #ffffff;
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #ffffff;
+}
+.el-button--success:not(.is-plain):hover {
+  background: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
 }
 .el-button.is-plain {
   --el-button-bg-color: transparent;
   --el-button-hover-bg-color: transparent;
+}
+/* plain 彩色变体：上方 .el-button 通用灰白规则会压掉 EP 变量机制，这里显式声明，
+   让危险/警告/主操作 plain 按钮保留可辨识的彩色边（破坏性操作与普通操作可区分） */
+.el-button--primary.is-plain {
+  background: #e6f2fd;
+  border-color: #99c9f7;
+  color: #0071e3;
+}
+.el-button--primary.is-plain:hover {
+  background: #d0e8fb;
+  border-color: #0071e3;
+  color: #0066cc;
+}
+.el-button--danger.is-plain {
+  background: #fef0f0;
+  border-color: #fca5a5;
+  color: #dc2626;
+}
+.el-button--danger.is-plain:hover {
+  background: #fddcdc;
+  border-color: #dc2626;
+  color: #dc2626;
+}
+.el-button--warning.is-plain {
+  background: #fefce8;
+  border-color: #fde047;
+  color: #a16207;
+}
+.el-button--warning.is-plain:hover {
+  background: #fef9c3;
+  border-color: #eab308;
+  color: #854d0e;
+}
+.el-button--success.is-plain {
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #16a34a;
+}
+.el-button--success.is-plain:hover {
+  background: #dcfce7;
+  border-color: #16a34a;
+  color: #15803d;
 }
 .el-button--small {
   min-height: 36px;

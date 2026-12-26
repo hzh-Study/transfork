@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   BackupApiError,
   createBackup,
@@ -14,6 +15,7 @@ import { useInstanceStore } from '../stores/instance'
 
 /** 加密全量备份与原子恢复（工单 12）：清单 → 创建；预览验证 → 恢复。 */
 const instanceStore = useInstanceStore()
+const router = useRouter()
 
 const inventory = ref<BackupInventory | null>(null)
 const preview = ref<BackupPreview | null>(null)
@@ -129,7 +131,7 @@ async function submitRestore() {
 </script>
 
 <template>
-  <div class="stack" data-od-id="page-backup" data-testid="backup-restore-view" style="max-width: 860px">
+  <div class="stack narrow-col" data-od-id="page-backup" data-testid="backup-restore-view">
     <header class="page-head">
       <div class="eyebrow">OFFRESUME / BACKUP &amp; RESTORE</div>
       <h1>备份与恢复</h1>
@@ -179,7 +181,27 @@ async function submitRestore() {
             </tbody>
           </table>
         </div>
+        <p v-else-if="!instanceStore.status?.initialized" class="xs muted" data-testid="backup-uninitialized-note">设置实例密码后可查看备份清单并创建备份。</p>
         <p v-else class="xs muted">清单加载中…</p>
+      </div>
+    </section>
+
+    <!-- 未初始化引导：替换此前永远转圈的加载态（D2） -->
+    <section
+      v-if="!instanceStore.status?.initialized"
+      class="panel"
+      aria-label="备份功能需要实例密码"
+      data-od-id="panel-backup-uninitialized"
+      data-testid="backup-uninitialized-hint"
+    >
+      <div class="panel-head"><h2>备份与恢复需要先设置实例密码</h2></div>
+      <div class="panel-body stack-sm">
+        <p class="small dim">
+          备份内容由实例密码保护的密钥加密。首次使用前，请先到「实例设置」设置实例密码；设置完成后即可创建全量备份与恢复。
+        </p>
+        <div class="row">
+          <el-button type="primary" data-testid="backup-go-setup" @click="router.push('/settings/instance')">去设置实例密码</el-button>
+        </div>
       </div>
     </section>
 

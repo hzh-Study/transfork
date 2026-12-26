@@ -116,7 +116,7 @@ async function lockNow() {
 </script>
 
 <template>
-  <div class="stack" data-od-id="page-instance-settings" data-testid="instance-settings-view" style="max-width: 780px">
+  <div class="stack narrow-col" data-od-id="page-instance-settings" data-testid="instance-settings-view">
     <header class="page-head">
       <div class="eyebrow">OFFRESUME / INSTANCE</div>
       <div class="row-between">
@@ -147,7 +147,7 @@ async function lockNow() {
       <div class="panel-head"><h2>首次初始化：设置实例密码</h2></div>
       <div class="panel-body stack-sm">
         <p class="small dim">密码至少 8 个字符，需要输入两次确认；忘记密码没有找回方式。</p>
-        <form class="stack-sm" @submit.prevent="submitSetup">
+        <form class="stack-sm" style="max-width: 420px" @submit.prevent="submitSetup">
           <label class="field field-label">
             实例密码
             <input

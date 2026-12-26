@@ -671,6 +671,7 @@ async function confirmClearAll() {
               <el-button @click="openMarkdownImport">导入 Markdown</el-button>
               <el-button data-testid="open-import-pdf-docx" @click="openPdfDocxImport">导入 PDF/Word</el-button>
               <el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && store.resume?.parseStatus === 'parsed'" @click="$router.push('/diagnosis')">全文诊断</el-button>
+              <el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && !draftIsUnpersisted" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
             </div>
             <input ref="markdownInput" class="hidden" type="file" accept=".md,.markdown,text/markdown,text/plain" aria-label="选择 Markdown 文件" @change="importMarkdown" />
             <input ref="pdfDocxInput" class="hidden" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="选择 PDF 或 Word 文件" data-testid="import-file-input" @change="beginPdfDocxImport" />
@@ -703,7 +704,6 @@ async function confirmClearAll() {
                 </div>
               </div>
             </div>
-            <el-button v-if="hasResume && !stale && store.saveStatus === 'saved' && !draftIsUnpersisted" class="mt-4" type="primary" plain @click="beginFullResumePolish">全文润色</el-button>
           </form>
         </div>
       </section>

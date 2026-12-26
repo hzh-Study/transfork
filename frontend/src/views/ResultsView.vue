@@ -21,6 +21,10 @@ const records = ref<ResultRecord[]>([])
 const loading = ref(false)
 const error = ref('')
 const selected = ref<ResultRecord | null>(null)
+/** 长列表分段收纳：首屏 20 条，避免记录多时整页无限拉长（B5） */
+const RECORDS_PAGE = 20
+const visibleCount = ref(RECORDS_PAGE)
+const visibleRecords = computed(() => records.value.slice(0, visibleCount.value))
 const currentResume = ref<CurrentResumeSource | null>(null)
 const currentVersionName = ref('')
 const runningCount = ref(0)
@@ -117,6 +121,7 @@ watch(
     sourceKind.value = 'current'
     reportSourceId.value = ''
     reportDiagnosisId.value = ''
+    visibleCount.value = RECORDS_PAGE
     await load()
   },
 )
@@ -240,12 +245,12 @@ async function exportReport() {
       <div class="eyebrow">OFFRESUME / RESULT RECORDS</div>
       <div class="row-between">
         <h1>结果记录</h1>
-        <div class="row">
+        <div class="head-actions">
           <el-button type="primary" plain data-testid="open-suggestion-review" @click="showSuggestionReview = true">确认 AI 建议（{{ suggestionsStore.counts.pending }} 待处理）</el-button>
-          <span class="xs muted">逐条接受、拒绝、编辑或合并优化建议；只有确认的内容才写入当前版本。</span>
         </div>
       </div>
       <p class="page-lead">优化记录和诊断记录按各自的使用边界查看；结果不自动写回当前简历。</p>
+      <p class="page-note">逐条接受、拒绝、编辑或合并优化建议；只有确认的内容才写入当前版本。</p>
       <div class="row mt-2">
         <span class="small dim">当前选中版本：<strong data-testid="results-version-name">{{ currentVersionName || '无' }}</strong>（仅显示该版本的记录）</span>
         <span v-if="runningCount > 0" class="tag tag-accent">全局运行中任务：{{ runningCount }}</span>
@@ -263,7 +268,7 @@ async function exportReport() {
         <div class="panel-body">
           <p v-if="loading" class="center muted small">正在读取结果记录…</p>
           <p v-else-if="!records.length" class="empty">暂无结果记录。</p>
-          <article v-for="record in records" :key="record.id" class="list-row">
+          <article v-for="record in visibleRecords" :key="record.id" class="list-row">
             <div class="grow">
               <div class="list-meta"><span class="tag" :class="isDiagnosisRecord(record) ? 'tag-info' : 'tag-noicon'">{{ typeLabel(record) }}</span> {{ displayTime(record.created_at) }}<span v-if="record.resume_name"> · 版本：{{ record.resume_name }}</span></div>
               <div class="list-title"><span>{{ record.title }}</span></div>
@@ -274,6 +279,9 @@ async function exportReport() {
               <el-button size="small" type="danger" plain @click="beginDelete(record)">删除</el-button>
             </div>
           </article>
+          <div v-if="records.length > visibleRecords.length" class="row mt-3">
+            <el-button size="small" @click="visibleCount += RECORDS_PAGE">显示更多（还有 {{ records.length - visibleRecords.length }} 条）</el-button>
+          </div>
         </div>
       </section>
 

@@ -499,7 +499,7 @@ function targetJdPreview(target: JobTarget) {
           <RouterLink class="nav-item" to="/settings/backup" data-testid="nav-backup" exact-active-class="active">备份与恢复<span class="nav-key">15</span></RouterLink>
         </div>
 
-        <p class="xs muted" style="margin-top: 24px; padding: 0 8px; line-height: 1.7">
+        <p class="xs muted side-foot">
           OffResume · 本地结构化简历工作台<br />数据保存在本机实例数据库
         </p>
       </nav>

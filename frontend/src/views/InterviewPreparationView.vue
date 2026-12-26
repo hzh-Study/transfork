@@ -555,9 +555,6 @@ function questionCountLabel(record: InterviewRecord): number {
         基于当前有效结构化简历、明确选择的已核实职业档案条目与可选岗位目标生成面试手册：高频问题、每题 STAR
         要点与参考回答、岗位专业问题与准备建议。未识别内容默认不发送，身份信息默认过滤并按次逐字段放行。
       </p>
-      <p class="page-note">
-        资料不足的题目生成「待补充」占位而不补造事实；用户编辑不改写原始模型结果与输入快照。
-      </p>
     </header>
 
     <div v-if="status" role="status" class="status-bar status-ok">{{ status }}</div>
@@ -566,7 +563,10 @@ function questionCountLabel(record: InterviewRecord): number {
     <section v-if="!store.loading && !activeRecord" class="panel" data-od-id="panel-interview-start">
       <div class="panel-head">
         <h2>发起面试准备</h2>
-        <span class="tag tag-accent">SSE 流式</span>
+        <div class="row">
+          <span class="tag tag-accent">SSE 流式</span>
+          <el-button type="primary" data-testid="start-interview-button" :disabled="!canStart" @click="begin">发起面试准备</el-button>
+        </div>
       </div>
       <div class="panel-body stack-sm">
         <dl class="kv">
@@ -576,11 +576,9 @@ function questionCountLabel(record: InterviewRecord): number {
           <dd>当前结构化简历、显式选择的已核实档案条目、可选岗位目标、用户补充上下文与按次放行的身份字段。</dd>
         </dl>
         <p class="xs muted">问题类别与数量在发起对话框中选择；未识别内容需主动勾选才会发送。</p>
+        <p class="page-note" style="margin-top: 0">资料不足的题目生成「待补充」占位而不补造事实；用户编辑不改写原始模型结果与输入快照。</p>
         <p v-if="startHint" class="small muted">{{ startHint }}</p>
-        <div class="row-between">
-          <span v-if="records.length" class="xs muted">已有 {{ records.length }} 条独立面试准备记录；整份重新生成创建新记录，不覆盖旧记录。</span>
-          <el-button type="primary" data-testid="start-interview-button" :disabled="!canStart" style="margin-left: auto" @click="begin">发起面试准备</el-button>
-        </div>
+        <p v-if="records.length" class="xs muted">已有 {{ records.length }} 条独立面试准备记录；整份重新生成创建新记录，不覆盖旧记录。</p>
       </div>
     </section>
 

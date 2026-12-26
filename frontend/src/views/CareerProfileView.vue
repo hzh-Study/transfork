@@ -50,6 +50,8 @@ const filterTags = ref('')
 const filterOrg = ref('')
 const filterTimeFrom = ref('')
 const filterTimeTo = ref('')
+/** 筛选面板展开状态：默认展开（E2E 直接操作筛选控件），用户可手动收起让列表进首屏 */
+const filterOpen = ref(true)
 const searchQ = ref('')
 const selectableOnly = ref(false)
 
@@ -638,8 +640,19 @@ async function runGenerate() {
 
     <!-- 筛选与搜索 -->
     <section class="panel" data-testid="career-filter-panel">
-      <div class="panel-head"><h2>筛选</h2></div>
-      <div class="panel-body">
+      <div class="panel-head">
+        <h2>筛选</h2>
+        <el-button
+          size="small"
+          text
+          data-testid="career-filter-toggle"
+          :aria-expanded="filterOpen"
+          @click="filterOpen = !filterOpen"
+        >
+          {{ filterOpen ? '收起' : '展开' }}
+        </el-button>
+      </div>
+      <div v-show="filterOpen" class="panel-body">
         <div class="grid-4">
           <label class="field">
             <span class="field-label">类型</span>
@@ -709,7 +722,9 @@ async function runGenerate() {
               @change="applyFilters"
             />
           </label>
-          <label class="field">
+        </div>
+        <div class="row mt-3">
+          <label class="field grow" style="min-width: 220px">
             <span class="field-label">搜索</span>
             <input
               v-model="searchQ"
@@ -720,8 +735,6 @@ async function runGenerate() {
               @keyup.enter="applyFilters"
             />
           </label>
-        </div>
-        <div class="row mt-3">
           <label class="check">
             <input
               v-model="selectableOnly"
