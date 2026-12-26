@@ -6,9 +6,6 @@
       <p class="page-lead">
         诊断当前结构化简历和未识别内容。评分、优先级和建议基于发送内容，是辅助判断，不是招聘结果预测。
       </p>
-      <p class="page-note">
-        评分依据：结构完整性、内容量化程度、语言专业性；实际缺少内容按可观察标准评估，只有无法判断时标为“信息不足”，任一维度信息不足时不计算综合分。
-      </p>
     </header>
 
     <div v-if="status" role="status" class="status-bar status-ok">{{ status }}</div>
@@ -26,9 +23,37 @@
           <dt>发送范围</dt>
           <dd>当前结构化简历、未识别内容，以及按本次请求选择的直接身份信息。</dd>
         </dl>
+        <p class="page-note" style="margin-top: 0">
+          评分依据：结构完整性、内容量化程度、语言专业性；实际缺少内容按可观察标准评估，只有无法判断时标为“信息不足”，任一维度信息不足时不计算综合分。
+        </p>
         <p v-if="records.length" class="xs muted">
           已有 {{ records.length }} 条独立诊断记录；诊断不自动覆盖当前简历。
         </p>
+      </div>
+    </section>
+
+    <!-- 低内容页承接：最近诊断记录摘要（详情在结果记录页查看） -->
+    <section v-if="records.length && !task?.record" class="panel" data-od-id="panel-diagnosis-recent">
+      <div class="panel-head">
+        <h2>最近诊断记录</h2>
+        <el-button size="small" @click="router.push('/results')">查看全部（{{ records.length }} 条）</el-button>
+      </div>
+      <div class="panel-body">
+        <article v-for="record in recentRecords" :key="record.id" class="list-row">
+          <div class="grow">
+            <div class="list-title">
+              <span>综合分：{{ formatScore(record.diagnosis.overall_score) }}</span>
+              <span class="xs muted">原始文本版本 {{ record.raw_revision }}</span>
+            </div>
+            <div class="small dim mt-1">
+              问题 {{ record.diagnosis.issues.length }} 条
+              （高 {{ issueCount(record, 'high') }} · 中 {{ issueCount(record, 'medium') }} · 低 {{ issueCount(record, 'low') }}）
+            </div>
+          </div>
+          <div class="list-actions">
+            <el-button size="small" @click="router.push('/results')">查看详情</el-button>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -129,6 +154,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useResumeStore } from '../stores/resume'
 import { useResumeVersionsStore } from '../stores/resumeVersions'
 import { cancelDiagnosisTask, createDiagnosisTask, diagnosisEventsUrl, getCurrentResumeSnapshot, getDiagnosisTask, listDiagnosisRecords, previewDiagnosis, retryDiagnosisTask, startDiagnosisTask } from '../domain/diagnosis-api'
@@ -139,8 +165,18 @@ import { retrySnapshotText } from '../domain/retry-snapshot'
 
 const store = useResumeStore()
 const versionsStore = useResumeVersionsStore()
+const router = useRouter()
 const configs = ref<ModelConfig[]>([])
 const records = ref<DiagnosisRecord[]>([])
+/** 承接区只展示最近 3 条，完整列表在结果记录页 */
+const recentRecords = computed(() => records.value.slice(0, 3))
+function issueCount(record: DiagnosisRecord, priority: 'high' | 'medium' | 'low') {
+  return record.diagnosis.issues.filter((issue) => issue.priority === priority).length
+}
+/** 综合分可能带浮点尾数（三维算术平均），展示取整；null 为信息不足 */
+function formatScore(score: number | null) {
+  return score === null ? '信息不足' : Math.round(score)
+}
 const open = ref(false)
 const allowIdentityInfo = ref(false)
 const task = ref<DiagnosisTask | null>(null)

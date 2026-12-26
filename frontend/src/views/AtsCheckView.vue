@@ -25,6 +25,9 @@ const applying = ref(false)
 const pendingDelete = ref<AtsRecord | null>(null)
 const editingId = ref<string | null>(null)
 const editText = ref('')
+/** 结果区/整改区折叠开关：默认展开（E2E 断言检测项可见），用户可手动收起缩短长页 */
+const resultOpen = ref(true)
+const suggestionsOpen = ref(true)
 // 版式来源选择（工单 12）：保留源文件（默认）/ 本次临时文件 / 纯文本
 const sourceMode = ref<AtsSourceMode>('auto')
 const tempFile = ref<File | null>(null)
@@ -284,9 +287,12 @@ async function exportPdf(record: AtsRecord) {
           <div class="row">
             <span class="xs muted">检测时间：{{ selected.created_at.slice(0, 19).replace('T', ' ') }}<span v-if="selected.resume_name"> · 版本：{{ selected.resume_name }}</span></span>
             <span v-if="staleLabel(selected)" class="tag tag-warn" data-testid="ats-result-stale">{{ staleLabel(selected) }}</span>
+            <el-button size="small" text data-testid="ats-result-toggle" :aria-expanded="resultOpen" @click="resultOpen = !resultOpen">
+              {{ resultOpen ? '收起' : '展开' }}
+            </el-button>
           </div>
         </div>
-        <div class="panel-body stack">
+        <div v-show="resultOpen" class="panel-body stack">
           <p class="xs muted" data-testid="ats-record-source">本次检测来源：{{ selected.source?.label || selected.analysis.source.label }}</p>
           <p v-if="selected.source?.mismatch_hint" role="status" class="status-bar status-warn" data-testid="ats-mismatch-hint">{{ selected.source.mismatch_hint }}</p>
           <div class="row-between">
@@ -348,8 +354,11 @@ async function exportPdf(record: AtsRecord) {
       <div class="panel" data-od-id="panel-ats-suggestions">
         <div class="panel-head">
           <h2>文本整改建议</h2>
+          <el-button size="small" text data-testid="ats-suggestions-toggle" :aria-expanded="suggestionsOpen" @click="suggestionsOpen = !suggestionsOpen">
+            {{ suggestionsOpen ? '收起' : '展开' }}
+          </el-button>
         </div>
-        <div class="panel-body">
+        <div v-show="suggestionsOpen" class="panel-body">
           <p class="small dim mb-3">由本地规则生成，可逐条接受、拒绝或编辑；只有接受或编辑写入时才生成修改历史。图片、表格、字体等纯版式问题只给修正说明，不提供结构化写回。</p>
           <p v-if="!selected.remediations.length" class="small muted">没有可写回的文本整改建议。</p>
           <ul v-else aria-label="文本整改建议列表">

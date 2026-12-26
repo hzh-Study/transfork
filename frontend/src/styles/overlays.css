@@ -251,6 +251,18 @@ details.fold .fold-body {
 }
 
 /* ---------- 响应式 ---------- */
+@media (min-width: 1680px) {
+  /* 超大屏：内容列放宽到 1440（配合 .main 居中），双栏/表格不再挤在半屏里 */
+  .main {
+    max-width: 1440px;
+  }
+}
+@media (max-width: 1279px) {
+  /* 小笔记本/分屏：结果记录双栏右栏 340px 保底会挤碎左栏，落单栏 */
+  .grid-results {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 1100px) {
   :root {
     --side-w: 208px;
@@ -260,6 +272,17 @@ details.fold .fold-body {
   }
   .grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1023px) {
+  /* 窄桌面：首页双栏与 2/3 列栅格落单栏；页头标题降一档避免与操作区挤压 */
+  .grid-intake,
+  .grid-2,
+  .grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .page-head h1 {
+    font-size: var(--text-xl);
   }
 }
 @media (max-width: 900px) {

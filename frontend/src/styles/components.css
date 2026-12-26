@@ -8,6 +8,10 @@
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
+  /* 弹性列：配合 grid stretch，panel 等高时 body 撑满剩余空间 */
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 .panel-head {
   display: flex;
@@ -27,6 +31,7 @@
 }
 .panel-body {
   padding: var(--space-5);
+  flex: 1;
 }
 .panel-body.tight {
   padding: var(--space-4);
@@ -90,6 +95,14 @@
   opacity: 0.4;
   cursor: not-allowed;
   transform: none;
+}
+/* 主按钮禁用降噪：中性灰替代半透明亮蓝（半透明蓝在白底上比可用按钮更抢眼） */
+.btn-primary[disabled],
+.btn-primary[aria-disabled="true"] {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--meta);
+  opacity: 1;
 }
 .btn-primary {
   background: var(--accent);
@@ -639,6 +652,15 @@
   margin: 0;
   color: var(--fg-2);
   word-break: break-word;
+}
+/* 操作组分隔：把破坏性操作与普通操作在视觉上分开（同排但不同组） */
+.btn-group-sep {
+  width: 1px;
+  align-self: center;
+  height: 18px;
+  background: var(--border);
+  margin: 0 var(--space-1);
+  flex: none;
 }
 .list-row {
   display: flex;
