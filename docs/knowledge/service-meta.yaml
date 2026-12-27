@@ -1,0 +1,57 @@
+service: offresume
+display_name: OffResume（离简AI）
+domain: resume-optimization
+role: domain
+repo: https://github.com/hzh-Study/transfork.git
+owners: [] # TODO: owner team
+upstreams:
+  - frontend-spa # 同仓 Vue 3 前端（唯一调用方，REST + SSE over HTTP）
+downstreams:
+  - openai-compatible-model-service # 用户自配的 OpenAI 协议兼容模型服务（生成/诊断/匹配/文档/面试）
+  - local-filesystem # 本地文件系统（导入、导出、备份）
+owned_data:
+  - instance_lock
+  - model_configs
+  - custom_templates
+  - identity_fields
+  - current_resume # 遗留迁移表，仅 V1 启动迁移读取
+  - resume_versions
+  - resume_edit_history
+  - resume_source_files
+  - job_targets
+  - generation_tasks
+  - diagnosis_records
+  - matching_records
+  - optimization_records
+  - ats_records
+  - risk_records
+  - career_entries
+  - career_entry_history
+  - career_entry_sources
+  - career_entry_references
+  - career_extract_candidates
+  - job_documents
+  - job_document_history
+  - interview_records
+  - interview_questions
+  - interview_question_versions
+  - interview_edit_history
+published_events:
+  - task-status-sse # SSE `event: status`：任务创建/运行/成功/失败/取消/超时进度推送（无消息队列）
+consumed_events: [] # 无外部事件消费（无 MQ/RPC）
+capabilities:
+  - resume-lifecycle-management # 简历版本录入/解析/结构化编辑/历史/对比导出
+  - ai-task-orchestration # AI 任务快照→执行→不可变记录，含进度/取消/重试
+  - outbound-privacy-control # 模型配置外发确认、连通性门禁、身份信息过滤放行
+  - career-profile-management # 职业档案条目状态机、提取候选、来源/引用关系
+  - instance-security # 实例锁、加密迁移、全量备份恢复
+  - local-detection # ATS 与风险检测本地计算与整改跟踪
+  - job-search-content-generation # 求职文档与面试准备生成及编辑历史
+status_entities:
+  - generation_tasks # created → running → succeeded/failed/cancelled/timeout → result_deleted
+  - career_entries # draft → pending → verified（编辑已核实条目回退 pending）
+  - career_extract_candidates # active → confirmed/discarded
+  - interview_records # generating → organizing → ready（用户管理）
+  - resume_versions # parse_status：not_parsed → parsed/parse_failed（含隐含"结构过期"）
+  - instance_lock # 未设密 → 已初始化 → 解锁/锁定；data_migration_status migrating/done
+  - model_configs # 创建 → 连通性测试 → 外发确认 → 可用于任务（地址变更确认失效）

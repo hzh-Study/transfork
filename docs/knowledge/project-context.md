@@ -1,0 +1,30 @@
+# 项目上下文
+
+- **project-mode**: brownfield
+- **业务域**: resume-optimization（OffResume 离简AI：隐私优先的本地自持简历优化）
+- **架构风格**: fullstack-separated 单仓双端；后端 FastAPI 单体（单进程、单入口 `backend/app/main.py`），前端 Vue 3 SPA；非微服务、无服务间 RPC/MQ
+- **技术栈**: Python 3.12 / FastAPI 0.115.12 + SQLAlchemy 2.1.10 (asyncio) / MySQL 8.0（aiomysql）；前端 TypeScript ~5.9.3 / Vue ^3.5.24 / Vite ^7.2.2 / Element Plus ^2.11.8 / Tailwind CSS ^3.4.18
+- **状态管理**: Pinia ^3.0.4（`frontend/src/stores/` 7 个 store；jobTargets 手写 localStorage）
+- **样式方案**: Tailwind + Apple design tokens（CSS 变量）+ Element Plus 主题覆盖；断点集中 `overlays.css`
+- **路由方案**: vue-router ^4.6.3，`createWebHistory`，15 条扁平静态路由（无守卫/懒加载）
+- **判定依据**:
+  - brownfield: 当前仓库已有业务代码或既有系统约束，技术方案按兼容演进设计评审
+- **评审导向**: 评审以现有系统兼容性、影响范围、迁移成本为主
+- **服务定位**: 核心域单体（role=domain）；唯一上游为同仓 Vue 前端 SPA；下游为用户自配 OpenAI 协议兼容模型服务与本地文件系统
+- **运行入口**:
+  - 后端：`uvicorn app.main:app --app-dir backend`（默认 127.0.0.1:8000）
+  - 前端 dev：Vite（127.0.0.1:5173，`/api` 代理至 8000）
+  - 本地数据库：`docker-compose.yml` MySQL 8.0（127.0.0.1:3306）
+- **测试入口**:
+  - 后端：`pytest -q`（需 MySQL）；`npm run test:backend:quick` / `npm run test:backend:core`
+  - 前端构建/lint：`npm run build` / `npm run lint`
+  - E2E：`npm run test:e2e:isolated`（真后端）/ `npm run test:e2e:mock`；裸 `npm run test:e2e` 会清空本地开发库
+- **规范性来源**:
+  - `docs/adr/0001-single-trusted-user-instance.md` — 单可信使用者实例
+  - `docs/adr/0002-versioned-resume-parse-state.md` — 版本化解析状态
+  - `docs/adr/0003-envelope-data-encryption.md` — 信封加密与实例密码派生
+  - `CODING_STANDARDS.md`、`GLOSSARY.md`
+- **待确认项**:
+  - `<!-- TODO: 待确认 -->` owners 团队（service-meta.yaml 中为空）
+  - 前端单元测试框架未检出（vitest/jest）— 见 knowledge/architecture.md
+  - 无 Prometheus/Sentry 等可观测体系，观测能力建设属绿地
