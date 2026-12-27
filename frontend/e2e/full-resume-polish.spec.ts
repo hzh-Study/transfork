@@ -32,7 +32,11 @@ const modelServiceTest = test.extend<{ modelService: ModelService }>({
             index: 0,
             message: {
               role: 'assistant',
-              content: '## 工作经历\n星河科技｜高级工程师\n• 负责服务开发\n\n## 未识别内容\n补充说明：开源贡献经历',
+              // AC-04：润色输出必须逐字保留输入快照中的每个未识别片段，否则后端判格式错误并重试
+              content:
+                '## 工作经历\n星河科技｜高级工程师\n• 负责服务开发\n\n'
+                + '## 未识别内容\n[已过滤身份信息]\n\n'
+                + '## 未识别内容\n## 自定义补充\n补充说明：开源贡献经历',
             },
             finish_reason: 'stop',
           }],
