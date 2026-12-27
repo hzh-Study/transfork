@@ -1,0 +1,118 @@
+{
+  "projectType": "fullstack-separated",
+  "detectionLevel": "fast",
+  "confidence": 0.95,
+  "techStack": {
+    "hasBackend": true,
+    "hasFrontend": true
+  },
+  "scanPlan": [
+    "scan-tech",
+    "scan-db",
+    "scan-api",
+    "scan-service",
+    "scan-boundary",
+    "scan-service-meta",
+    "scan-frontend-meta",
+    "scan-frontend-api",
+    "scan-frontend-routes",
+    "scan-frontend-state",
+    "scan-frontend-components",
+    "scan-frontend-tracking"
+  ],
+  "userConfirmed": true,
+  "scanStatus": "completed",
+  "bootstrapStatus": "completed",
+  "scanTimings": {
+    "scan-tech": 170.3,
+    "scan-db": 317.5,
+    "scan-api": 1120.2,
+    "scan-service": 419.6,
+    "scan-boundary": 367.5,
+    "scan-service-meta": 79.2,
+    "scan-frontend-meta": 218.7,
+    "scan-frontend-api": 655.8,
+    "scan-frontend-routes": 57.1,
+    "scan-frontend-state": 81.1,
+    "scan-frontend-components": 191.0,
+    "scan-frontend-tracking": 13.0
+  },
+  "deliverables": {
+    "knowledge": {
+      "files": [
+        "docs/knowledge/api-endpoints.md",
+        "docs/knowledge/api/ats-api.md",
+        "docs/knowledge/api/backup-api.md",
+        "docs/knowledge/api/career-profile-api.md",
+        "docs/knowledge/api/diagnosis-api.md",
+        "docs/knowledge/api/identity-api.md",
+        "docs/knowledge/api/index.md",
+        "docs/knowledge/api/instance-api.md",
+        "docs/knowledge/api/interview-api.md",
+        "docs/knowledge/api/job-document-api.md",
+        "docs/knowledge/api/job-target-api.md",
+        "docs/knowledge/api/matching-api.md",
+        "docs/knowledge/api/model-config-api.md",
+        "docs/knowledge/api/optimization-api.md",
+        "docs/knowledge/api/resume-current-api.md",
+        "docs/knowledge/api/resume-version-api.md",
+        "docs/knowledge/api/risk-api.md",
+        "docs/knowledge/api/suggestion-api.md",
+        "docs/knowledge/api/template-api.md",
+        "docs/knowledge/architecture.md",
+        "docs/knowledge/build.md",
+        "docs/knowledge/components.md",
+        "docs/knowledge/database/er.md",
+        "docs/knowledge/database/index.md",
+        "docs/knowledge/domain-mapping.md",
+        "docs/knowledge/domain-model.md",
+        "docs/knowledge/exp/index.md",
+        "docs/knowledge/index.md",
+        "docs/knowledge/prd/index.md",
+        "docs/knowledge/project-context.md",
+        "docs/knowledge/routes.md",
+        "docs/knowledge/service-boundary.md",
+        "docs/knowledge/service-meta.yaml",
+        "docs/knowledge/state.md",
+        "docs/knowledge/structure.md",
+        "docs/knowledge/style.md"
+      ],
+      "count": 36
+    },
+    "harness": {
+      "files": [
+        "docs/harness/architecture/index.md",
+        "docs/harness/architecture/layering.md",
+        "docs/harness/index.md",
+        "docs/harness/infrastructure/api.md",
+        "docs/harness/infrastructure/build.md",
+        "docs/harness/infrastructure/database.md",
+        "docs/harness/infrastructure/lint.md",
+        "docs/harness/infrastructure/logging.md",
+        "docs/harness/infrastructure/security.md",
+        "docs/harness/infrastructure/types.md",
+        "docs/harness/invariants/api.md",
+        "docs/harness/invariants/biz.md",
+        "docs/harness/invariants/component.md",
+        "docs/harness/invariants/state.md",
+        "docs/harness/linters/_helix_project_linter.py",
+        "docs/harness/linters/_helix_python_runtime.sh",
+        "docs/harness/linters/index.md",
+        "docs/harness/linters/invariant-check.py",
+        "docs/harness/linters/spec-sync-check.py"
+      ],
+      "count": 19
+    },
+    "hooks": {
+      "files": [
+        "docs/hooks/cr-checklist.md",
+        "docs/hooks/index.md",
+        "docs/hooks/post-action.md"
+      ],
+      "count": 3
+    }
+  },
+  "backendCompletedAt": 1798316523.0565734,
+  "frontendCompletedAt": 1798316993.56593,
+  "completedAt": 1798316993.56593
+}
