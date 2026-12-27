@@ -14,6 +14,10 @@
 - interview_ok         ：流式返回完整面试准备 JSON（四类问题 + STAR 要点 + 参考回答 + 准备建议）+ [DONE]
 - interview_stream_slow：慢速流式返回完整面试准备 JSON（chunk_interval/chunk_count 可调）+ [DONE]
 - job_document_ok：流式返回求职文档 JSON（document + unverified 需核实引用）+ [DONE]
+- diagnosis_invalid_then_ok：第 1 次请求返回非法诊断 JSON，第 2 次起返回合法 JSON（格式重试成功）
+- diagnosis_invalid_always：每次请求都返回非法诊断 JSON（格式重试后仍失败）
+- polish_missing_then_ok：非流式，第 1 次返回缺失未识别片段的润色文本，第 2 次起包含（片段校验重试成功）
+- polish_missing_always：非流式，每次返回缺失未识别片段的润色文本（片段校验重试后仍失败）
 
 requests 记录每个收到的请求体，供“不重复创建模型请求”等断言使用。
 """
@@ -25,6 +29,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 OPTIMIZATION_OK_CONTENT = "优化后的经历表述：负责服务开发与系统稳定性建设，覆盖需求交付与线上保障。"
+
+# 整份润色用未识别片段标题：mock 响应与 test_format_retry 的 RAW_RESUME 共同引用此常量（单一事实源）
+UNRECOGNIZED_TITLE = "张三的个人简历"
 
 DIAGNOSIS_OK: dict[str, Any] = {
     "dimensions": [
@@ -238,6 +245,20 @@ class _Handler(BaseHTTPRequestHandler):
             server.request_finished.set()
 
     def _handle_json(self, mode: str, server: Any) -> None:
+        if mode in {"polish_missing_then_ok", "polish_missing_always"}:
+            with server.lock:
+                attempt = len(server.requests)
+            # UNRECOGNIZED_TITLE 为整份润色快照中的未识别片段标题（与 test_format_retry 共用常量）
+            if mode == "polish_missing_then_ok" and attempt >= 2:
+                text = f"{UNRECOGNIZED_TITLE}\n\n{OPTIMIZATION_OK_CONTENT}"
+            else:
+                text = OPTIMIZATION_OK_CONTENT
+            payload = json.dumps(
+                {"choices": [{"message": {"content": text}}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._send(200, payload)
+            return
         if mode == "truncated":
             # 响应体被截断：json 解析失败 → 应用侧应判失败
             payload = b'{"choices":[{"message":{"content":"trunc'
@@ -309,6 +330,23 @@ class _Handler(BaseHTTPRequestHandler):
             for part in parts:
                 emit(part)
                 time.sleep(server.chunk_interval)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        if mode in {"diagnosis_invalid_then_ok", "diagnosis_invalid_always"}:
+            with server.lock:
+                attempt = len(server.requests)
+            if mode == "diagnosis_invalid_then_ok" and attempt >= 2:
+                full = json.dumps(DIAGNOSIS_OK, ensure_ascii=False)
+            else:
+                # dimensions 类型非法 → extract_json_diagnosis 判格式错误（可触发一次重试）
+                full = json.dumps(
+                    {"dimensions": "invalid", "issues": [], "overall_score": None},
+                    ensure_ascii=False,
+                )
+            step = max(1, len(full) // 6)
+            for i in range(0, len(full), step):
+                emit(full[i : i + step])
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return

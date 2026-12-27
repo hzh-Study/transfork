@@ -244,25 +244,34 @@ async def test_polish_yields_entry_suggestions_not_unrecognized(client, mock_ope
     assert detail["output"] == POLISH_OUTPUT_TWO_CHANGES
 
 
-async def test_polish_output_missing_unrecognized_not_required(client, mock_openai, monkeypatch):
-    """未识别内容被模型输出省略时也不产生写回建议（记录结果原样保留）。"""
+async def test_polish_output_missing_unrecognized_fails_after_one_retry(client, mock_openai, monkeypatch):
+    """AC-04（prompt-optimization）：润色输出持续丢失未识别片段 → 恰好重试一次后任务失败。
+
+    旧行为“省略也保存记录”已被 Spec AC-04/D-05 取代：片段缺失是格式错误，
+    重试仍缺失则任务失败，不产生记录与建议。
+    """
+    import mock_openai_server
+
     mock_openai.set_mode("ok")
     resume = await seed_resume(client, RAW_WITH_UNRECOGNIZED)
     config = await seed_config(client, mock_openai.base_url)
     output_without = POLISH_OUTPUT_TWO_CHANGES.replace("张三的个人简历\n\n", "")
-    await run_polish_with_output(client, resume, config, monkeypatch, output_without)
+    monkeypatch.setattr(mock_openai_server, "OPTIMIZATION_OK_CONTENT", output_without)
 
+    created = await client.post(
+        "/api/resume-polish-tasks",
+        json={"raw_revision": resume["rawRevision"], "config_id": config["id"]},
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["task_id"]
+    start = await client.post(f"/api/optimization-tasks/{task_id}/start")
+    assert start.status_code == 200, start.text
+    body = await wait_terminal(client, f"/api/optimization-tasks/{task_id}")
+
+    assert body["status"] == "failed", body
+    assert mock_openai.request_count == 2, "片段缺失必须恰好重试一次"
     pending = await get_pending(client)
-    # 仍只针对有差异的已识别条目；未识别内容缺失不形成“删除未识别内容”的建议
-    assert all(s["section_type"] != "unrecognized" for s in pending["suggestions"])
-    assert {s["section_type"] for s in pending["suggestions"]} <= {
-        "personal_info",
-        "education",
-        "work_experience",
-        "project_experience",
-        "skills",
-        "self_evaluation",
-    }
+    assert pending["suggestions"] == [], "任务失败不得产生任何写回建议"
 
 
 # ---------------------------------------------------------------------------

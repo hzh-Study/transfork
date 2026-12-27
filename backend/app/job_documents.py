@@ -26,6 +26,7 @@ from app.identity import (
     mask_direct_identity_patterns,
     release_identity_fields,
 )
+from app.prompt_framework import build_system_prompt
 
 DOC_TYPES = ("cover_letter", "application_email", "hr_message", "self_intro")
 
@@ -311,22 +312,35 @@ _TYPE_INSTRUCTIONS: dict[str, str] = {
 }
 
 
-def job_document_system_instruction(doc_type: str, scenario: Mapping[str, str | None]) -> str:
+def job_document_system_instruction(doc_type: str, scenario: Mapping[str, str | None], *, trailing: str = "") -> str:
     """求职文档系统提示：类型任务 + 事实边界 + 需核实标记 + 严格 JSON 契约。
 
     独立成函数：测试可断言实际发送的类型规则与事实约束。
+    ``trailing`` 以独立行块追加在六段之后（如用户模板偏好行），不新增六段之一。
     """
     type_part = _TYPE_INSTRUCTIONS.get(doc_type, _TYPE_INSTRUCTIONS["cover_letter"])
     duration = ""
     if scenario.get("intro_duration"):
         duration = f"自我介绍时长目标：{INTRO_DURATION_LABELS.get(_clean(scenario['intro_duration']), '')}。"
-    return (
-        f"{type_part}{duration}"
-        "只能使用输入资料中出现的事实；不得编造输入中没有的数字、职责、时间、技能、公司或成果。"
-        "无法在输入资料中找到对应依据的事实表述，必须列入 unverified（quote 须逐字取自 document 中的片段，reason 说明缺口）；"
-        "有依据的内容不要列入 unverified。"
-        "严格返回 JSON：document 为文档正文字符串；unverified 为对象数组，每项含 quote 与 reason，"
-        "没有需核实内容时为空数组。"
+    return build_system_prompt(
+        role="你是求职文档写作专家，只基于输入资料撰写文档。",
+        task=f"{type_part}{duration}",
+        input_spec="输入为结构化简历、职业档案条目、岗位目标、用户上下文与场景字段。",
+        boundaries=[
+            "只能使用输入资料中出现的事实；不得编造输入中没有的数字、职责、时间、技能、公司或成果。",
+            "无法在输入资料中找到对应依据的事实表述，必须列入 unverified"
+            "（quote 须逐字取自 document 中的片段，reason 说明缺口）；有依据的内容不要列入 unverified。",
+        ],
+        output_contract=(
+            "严格返回 JSON：document 为文档正文字符串；unverified 为对象数组，每项含 quote 与 reason，"
+            "没有需核实内容时为空数组。"
+        ),
+        self_checks=[
+            "文档中的每项事实均有输入资料依据，未编造数字、职责、时间、技能、公司或成果",
+            "输出完整符合【输出契约】：document 为非空字符串，unverified 各项含 quote 与 reason",
+            "未违反【事实与隐私边界】：无依据表述已列入 unverified 且 quote 逐字取自 document",
+        ],
+        trailing=trailing,
     )
 
 
