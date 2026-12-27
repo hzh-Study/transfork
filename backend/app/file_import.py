@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """本地文件导入提取（工单 05）：PDF / .docx → 非空文本，失败给出明确原因。
 
-规格边界（.scratch/offresume-v1/spec.md 实现决策）：
+规格边界（docs/archive/offresume-v1/spec.md 实现决策）：
 - 单文件上限 20 MB，仅支持文本型 PDF 与 `.docx`；
 - 拒绝 `.doc`、扫描/图片 PDF、加密文件、空提取结果与损坏文件；
 - 提取只读入内存，不落临时文件，失败不留任何痕迹（原子导入的前提）。

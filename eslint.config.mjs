@@ -84,6 +84,6 @@ export default tseslint.config(
     },
   },
   {
-    ignores: ['node_modules/**', 'dist/**', 'test-results/**', '.scratch/**'],
+    ignores: ['node_modules/**', 'dist/**', 'test-results/**'],
   },
 )

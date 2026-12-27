@@ -7,7 +7,7 @@
 // 用法：npm run test:e2e:isolated
 // 结束后如需恢复开发前端：npm run dev（脚本会停掉占用5173的 vite 以免其代理指向开发库）
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,8 +17,9 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const BACKEND_PORT = 8002
 const VITE_PORT = 5173
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`
-const reportPath = '.scratch/e2e-real-report.json'
+const reportPath = 'test-results/e2e-real-report.json'
 const reportFile = path.join(ROOT, reportPath)
+mkdirSync(path.dirname(reportFile), { recursive: true })
 const hasSpecFilter = process.argv.slice(2).some((arg) => !arg.startsWith('--'))
 
 function pythonExe() {

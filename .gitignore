@@ -14,5 +14,8 @@ isolated-e2e-backend.log
 .e2e.lock
 .tools/
 .local/
-.scratch/e2e-*-report.json
-.scratch/e2e-ci-*.json
+
+# HelixHarness Usage Telemetry（统计开启）：允许在授权下提交 docs/eval/**
+!docs/eval/
+!docs/eval/**
+/.helixharness/

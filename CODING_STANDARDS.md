@@ -6,8 +6,8 @@
 
 - **术语** → `GLOSSARY.md`：命名与用户可见文案使用表内术语；表中 `_Avoid_` 条目（如指代当前简历内容时的「原文」）是评审打回项。无条件词条由 `scripts/check-glossary-avoid.py` 在 pre-push/CI 机械强制（作用域：`.py` 字符串字面量与 `.vue` 模板）；带条件词条与「是否用户可见」的边界留给本文件的评审判断。
 - **架构** → `docs/adr/0001`（单可信使用者实例）、`docs/adr/0002`（版本化解析状态）：违反 ADR 的实现直接打回。
-- **产品边界** → `docs/product/requirements.md` 与 `.scratch/<feature>/spec.md` 的 Out of Scope：范围外功能先开票再实现。
-- **流程** → `docs/agents/issue-tracker.md`、`docs/agents/triage-labels.md`、`docs/agents/domain.md`。
+- **产品边界** → `docs/product/requirements.md` 与 `docs/specs/active/<feature>/spec.md` 的 Out of Scope：范围外功能先开票再实现。
+- **流程** → `docs/specs/`（HelixHarness 需求工件）与 `docs/hooks/`（写后检查、评审清单）。
 
 ## 判断规则（评审时执行）
 
