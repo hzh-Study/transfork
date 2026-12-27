@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable, Literal, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple, TypedDict
 from urllib.parse import quote
 
 import httpx
@@ -63,6 +63,7 @@ from app.job_documents import (
     render_job_document_export_text,
     validate_scenario,
 )
+from app.prompt_framework import build_system_prompt
 from app.risk_rules import analyze_risks
 from app.template_rules import (
     TemplateRuleError,
@@ -2548,19 +2549,84 @@ DIAGNOSIS_RUBRIC = {
 
 def diagnosis_system_prompt() -> str:
     """诊断系统提示词。独立成函数：测试可断言字段名完整，探测/工具可直接 import 复用（勿拷贝）。"""
-    return (
-        "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。"
-        "不要编造事实、数字、时间、技能、经历或招聘结论。"
-        "严格返回 JSON：三个固定维度，每个维度对象必须含 key 字段"
-        "（只能是 structure_completeness、quantified_content、professional_language 之一）、"
-        "name（中文名称）、score、evidence[]、basis。实际缺少内容按可观察 rubric 评分；"
-        "只有发送内容不足以判断时才将 score 设为 null，并在 evidence 说明信息不足。"
-        "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
-        "issues[] 按 high、medium、low 排序，每条必须含 priority 字段"
-        "（只能是 high、medium、low）、location、problem、reason、suggestion。"
-        "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
-        + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
+    return build_system_prompt(
+        role="你是简历诊断专家，只做辅助判断，不预测招聘或录用结果。",
+        task=(
+            "请只根据输入中的当前结构化简历和未识别内容进行全文诊断。不要编造事实、数字、时间、技能、经历或招聘结论。"
+        ),
+        input_spec="输入为当前结构化简历与未识别内容（JSON），诊断只覆盖发送内容。",
+        boundaries=[
+            "不编造事实、数字、时间、技能、经历或招聘结论。",
+            "实际缺少内容按可观察 rubric 评分；只有发送内容不足以判断时才将 score 设为 null，"
+            "并在 evidence 说明信息不足。",
+        ],
+        output_contract=(
+            "严格返回 JSON：三个固定维度，每个维度对象必须含 key 字段"
+            "（只能是 structure_completeness、quantified_content、professional_language 之一）、"
+            "name（中文名称）、score、evidence[]、basis。"
+            "issues[] 按 high、medium、low 排序，每条必须含 priority 字段"
+            "（只能是 high、medium、low）、location、problem、reason、suggestion。"
+            "综合分为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
+            "最后在 disclaimer 说明这是辅助判断、不是招聘结果预测。"
+            + json.dumps({"rubric": DIAGNOSIS_RUBRIC}, ensure_ascii=False)
+        ),
+        self_checks=[
+            "每个维度的 key 字段、evidence[]、basis 与 issues 的 priority、location、problem、reason、suggestion 均齐全",
+            "所有评分仅基于输入事实，未编造内容；信息不足处已按规则置 null",
+            "未违反【事实与隐私边界】，综合分与 disclaimer 符合输出契约、未输出招聘结果预测",
+        ],
     )
+
+
+class OptimizationPromptParts(TypedDict):
+    """六段式提示组装参数（与 build_system_prompt 的关键字一一对应）。"""
+
+    role: str
+    task: str
+    input_spec: str
+    boundaries: list[str]
+    output_contract: str
+    self_checks: list[str]
+
+
+def _optimization_prompt_parts(is_full_resume: bool, job_category: str, strength: str) -> OptimizationPromptParts:
+    """优化提示的共享组装参数：类别/强度规则 + 事实边界（整份与单条共用）。"""
+    rule = JOB_RULE_PACKS.get(job_category, JOB_RULE_PACKS["通用"])
+    strength_rule = STRENGTH_RULES.get(strength, STRENGTH_RULES[DEFAULT_OPTIMIZATION_STRENGTH])
+    rules = f"岗位类别规则（{job_category}）：{rule}{strength_rule}"
+    if is_full_resume:
+        role = "你是简历编辑器。"
+        task = f"润色整份简历的已识别内容，使表达专业、完整。{rules}"
+        input_spec = "输入为整份当前简历的已识别内容与未识别片段。"
+        boundaries = [
+            "只润色已识别内容，不添加输入没有依据的事实、数字、时间、技能或成果；缺少数据时输出待补充提示。",
+            "必须原样保留输入中的每个未识别内容片段，不得改写、省略或从其他内容补回。",
+            "任何优化强度都不得增加输入没有依据的事实、数字、时间、技能或成果。",
+        ]
+        output_contract = "输出优化后的完整简历 Markdown 文本，直接给出结果，不加解释性前后缀。"
+    else:
+        role = "你是简历表达优化专家。"
+        task = f"只优化指定经历条目的表达，不改变事实。{rules}"
+        input_spec = "输入为待优化条目快照（JSON，含条目文本与可选目标岗位信息）。"
+        boundaries = [
+            "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。",
+            "任何优化强度都不得增加输入没有依据的事实、数字、时间、技能或成果。",
+        ]
+        output_contract = "输出优化后的条目文本，直接给出结果，不加解释性前后缀。"
+    return {
+        "role": role,
+        "task": task,
+        "input_spec": input_spec,
+        "boundaries": boundaries,
+        "output_contract": output_contract,
+        "self_checks": [
+            "每项事实均有输入依据，未编造数字、时间、技能或成果",
+            "输出完整符合【输出契约】，缺少信息处已给出待补充提示",
+            "未违反【事实与隐私边界】，未识别内容片段已原样保留"
+            if is_full_resume
+            else "未违反【事实与隐私边界】，未改变条目事实",
+        ],
+    }
 
 
 def optimization_system_instruction(is_full_resume: bool, job_category: str, strength: str) -> str:
@@ -2570,21 +2636,7 @@ def optimization_system_instruction(is_full_resume: bool, job_category: str, str
     提示不经过本函数，类别与强度不改变其评分标准（工单 09 第 7 条）。
     旧任务 operation_params 缺字段时由调用方回退 通用/中度。
     """
-    if is_full_resume:
-        base = (
-            "你是简历编辑器。只润色已识别内容，不添加输入没有依据的事实、数字、时间、技能或成果；"
-            "缺少数据时输出待补充提示。必须原样保留输入中的每个未识别内容片段，不得改写、省略或从其他内容补回。"
-        )
-    else:
-        base = "只优化表达，不编造事实、数字、时间、技能或成果。缺少信息时输出待补充提示。"
-    rule = JOB_RULE_PACKS.get(job_category, JOB_RULE_PACKS["通用"])
-    strength_rule = STRENGTH_RULES.get(strength, STRENGTH_RULES[DEFAULT_OPTIMIZATION_STRENGTH])
-    return (
-        f"{base}"
-        f"岗位类别规则（{job_category}）：{rule}"
-        f"{strength_rule}"
-        "任何优化强度都不得增加输入没有依据的事实、数字、时间、技能或成果。"
-    )
+    return build_system_prompt(**_optimization_prompt_parts(is_full_resume, job_category, strength))
 
 
 def full_resume_snapshot(parsed: dict[str, Any], allow_identity_info: bool) -> dict[str, Any]:
@@ -2874,6 +2926,99 @@ def extract_json_diagnosis(content: str) -> dict[str, Any]:
     }
 
 
+def http_error_category(status_code: int) -> str:
+    """HTTP 错误状态 → 固定错误类别文案（认证失败 / 模型服务错误）。"""
+    return "认证失败" if status_code in {401, 403} else "模型服务错误"
+
+
+def build_retry_body(request_body: dict[str, Any], previous_content: str, feedback: str) -> dict[str, Any]:
+    """构造携带上一轮输出与错误反馈的重试请求体（格式重试与片段重试共用）。"""
+    return {
+        **request_body,
+        "messages": [
+            *request_body["messages"],
+            {"role": "assistant", "content": previous_content},
+            {"role": "user", "content": feedback},
+        ],
+    }
+
+
+async def stream_chat_content(
+    base_url: str,
+    api_key: str,
+    request_body: dict[str, Any],
+    *,
+    task_id: str,
+) -> tuple[str, bool]:
+    """流式请求一次模型补全，返回 (完整文本, 是否收到 [DONE])。
+
+    增量期间检查任务取消/超时；任务已终止时抛 ValueError，由调用方外层
+    按任务状态决定是否写入失败（与旧的静默 return 等价）。
+    """
+    content_parts: list[str] = []
+    completed = False
+    async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
+        async with client.stream(
+            "POST",
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=request_body,
+        ) as response:
+            if response.is_error:
+                raise ValueError(http_error_category(response.status_code))
+            async for line in response.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    completed = True
+                    break
+                chunk = json.loads(data)
+                delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                if isinstance(delta, str):
+                    content_parts.append(delta)
+                    async with SessionFactory() as session:
+                        task = await session.get(GenerationTaskRow, task_id)
+                        if task is None or task.status in {"cancelled", "timeout"}:
+                            raise ValueError("任务已终止")
+                        if task.status == "running":
+                            task.output_text = "".join(content_parts)
+                            await session.commit()
+    return "".join(content_parts), completed
+
+
+async def stream_and_extract_json(
+    base_url: str,
+    api_key: str,
+    request_body: dict[str, Any],
+    *,
+    task_id: str,
+    extract: Callable[[str], Any],
+) -> tuple[Any, str]:
+    """流式获取并解析模型输出；格式类校验失败携带错误反馈自动重试一次（Spec D-04）。
+
+    返回 ``(解析结果, 通过校验的原始模型文本)``。只有 ``extract`` 抛出的
+    ValueError（契约/格式错误）触发重试；网络、HTTP 类别与未完成信号错误
+    直接上抛。重试仍失败时原样抛出，由外层判任务失败。
+    """
+    content, completed = await stream_chat_content(base_url, api_key, request_body, task_id=task_id)
+    if not completed:
+        raise ValueError("模型未发送完成信号")
+    try:
+        return extract(content), content
+    except ValueError as error:
+        retry_body = build_retry_body(
+            request_body,
+            content,
+            f"上一次输出未通过格式校验：{error}。"
+            "请修正后重新输出，只输出完整符合【输出契约】的结果，不要输出其他内容。",
+        )
+        content, completed = await stream_chat_content(base_url, api_key, retry_body, task_id=task_id)
+        if not completed:
+            raise ValueError("模型未发送完成信号")
+        return extract(content), content
+
+
 async def run_diagnosis_task(task_id: str) -> None:
     async with SessionFactory() as session:
         task = await session.get(GenerationTaskRow, task_id)
@@ -2913,39 +3058,13 @@ async def run_diagnosis_task(task_id: str) -> None:
             "stream": True,
         }
     try:
-        content_parts: list[str] = []
-        completed = False
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            async with client.stream(
-                "POST",
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            ) as response:
-                if response.is_error:
-                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-                    raise ValueError(category)
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        completed = True
-                        break
-                    chunk = json.loads(data)
-                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
-                    if isinstance(delta, str):
-                        content_parts.append(delta)
-                        async with SessionFactory() as session:
-                            task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status in {"cancelled", "timeout"}:
-                                return
-                            if task.status == "running":
-                                task.output_text = "".join(content_parts)
-                                await session.commit()
-        if not completed:
-            raise ValueError("模型未发送完成信号")
-        diagnosis = extract_json_diagnosis("".join(content_parts))
+        diagnosis, _raw_content = await stream_and_extract_json(
+            base_url,
+            api_key,
+            request_body,
+            task_id=task_id,
+            extract=extract_json_diagnosis,
+        )
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
@@ -3024,6 +3143,39 @@ async def run_diagnosis_task(task_id: str) -> None:
                 await session.commit()
 
 
+def missing_unrecognized_segments(snapshot: dict[str, Any], output_text: str) -> list[str]:
+    """返回输出未逐字包含的未识别片段（Spec D-05，确定性子串校验）。
+
+    片段已在快照中（且已过身份过滤），空/纯空白片段忽略；不校验润色质量。
+    单条优化快照不含 ``unrecognized_segments``（其输入未向模型外发片段），
+    该路径校验为空集——D-05 的校验对象是「输入快照中的片段」，符合 Spec。
+    """
+    missing: list[str] = []
+    for segment in snapshot.get("unrecognized_segments") or []:
+        text = str(segment)
+        if text.strip() and text not in output_text:
+            missing.append(text)
+    return missing
+
+
+async def post_chat_content(base_url: str, api_key: str, request_body: dict[str, Any]) -> str:
+    """非流式请求一次，返回助手文本；HTTP 错误与空响应按固定文案抛 ValueError。"""
+    async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
+        response = await client.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=request_body,
+        )
+    if response.is_error:
+        raise ValueError(http_error_category(response.status_code))
+    data = response.json()
+    choices = data.get("choices") or []
+    content = (choices[0].get("message") or {}).get("content") if choices else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型响应没有完整内容")
+    return content
+
+
 async def run_optimization_task(task_id: str) -> None:
     async with SessionFactory() as session:
         task = await session.get(GenerationTaskRow, task_id)
@@ -3066,27 +3218,20 @@ async def run_optimization_task(task_id: str) -> None:
             "stream": False,
         }
     try:
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            response = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
+        content = await post_chat_content(base_url, api_key, request_body)
+        # 未识别片段逐字保留校验（Spec D-05 / AC-04）：缺失时携带反馈重试一次
+        missing = missing_unrecognized_segments(snapshot, content)
+        if missing:
+            retry_body = build_retry_body(
+                request_body,
+                content,
+                "上一次输出未通过格式校验：以下未识别内容片段未被原样保留："
+                + "；".join(missing)
+                + "。请在输出中原样保留每个片段后重新生成完整结果，只输出结果本身。",
             )
-        if response.is_error:
-            category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-            async with SessionFactory() as session:
-                task = await session.get(GenerationTaskRow, task_id)
-                if task and task.status not in {"cancelled", "succeeded", "timeout"}:
-                    set_task_status(task, "failed")
-                    task.error_category = category
-                    task.output_text = None
-                    await session.commit()
-            return
-        data = response.json()
-        choices = data.get("choices") or []
-        content = (choices[0].get("message") or {}).get("content") if choices else None
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("模型响应没有完整内容")
+            content = await post_chat_content(base_url, api_key, retry_body)
+            if missing_unrecognized_segments(snapshot, content):
+                raise ValueError("模型输出未保留未识别内容片段，已自动重试一次仍不完整")
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
@@ -3491,22 +3636,35 @@ async def preview_matching(payload: MatchingPreviewInput) -> dict[str, Any]:
 
 def matching_system_prompt() -> str:
     """匹配系统提示词：三维评分、证据要求与「信息不足 / 未匹配」区分（独立成函数便于测试断言）。"""
-    return (
-        "你执行岗位匹配分析：比较输入中的当前结构化简历、未识别内容与所选岗位目标（JD），"
-        "按关键词匹配、经历匹配、技能匹配三个维度各给出 0-100 分。"
-        "只依据发送内容判断，不编造事实，不预测招聘或录用结果。"
-        "严格返回 JSON：dimensions 为三个对象，key 只能是 keyword_match、experience_match、skill_match，"
-        "name 用中文（关键词匹配、经历匹配、技能匹配），score 为 0-100 整数；"
-        "只有发送内容不足以判断该维度时才将 score 设为 null（信息不足），"
-        "并在 basis 说明原因、resume_evidence 可为空数组。"
-        "每个维度必须含 basis（判断依据）以及 jd_evidence[] 与 resume_evidence[] "
-        "（分别引用 JD 位置与简历原始文本中章节/条目的可核对证据；score 非 null 时两者都必须非空）。"
-        "综合分 overall_score 为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
-        "JD 中缺少对应简历依据的要求列入 missing_requirements（未匹配），"
-        "不得因缺少依据而标为信息不足；已匹配/缺失的关键词与硬技能分别列入 "
-        "matched_keywords[]（含 term 与简历证据位置 resume_evidence）、missing_keywords[]、"
-        "matched_skills[]（含 term 与 resume_evidence）、missing_skills[]（均为字符串数组）。"
-        "最后在 disclaimer 说明匹配是辅助判断、不预测招聘或录用结果。"
+    return build_system_prompt(
+        role="你执行岗位匹配分析，只做辅助判断，不预测招聘或录用结果。",
+        task=(
+            "比较输入中的当前结构化简历、未识别内容与所选岗位目标（JD），"
+            "按关键词匹配、经历匹配、技能匹配三个维度各给出 0-100 分。"
+        ),
+        input_spec="输入为当前结构化简历、未识别内容与所选岗位目标（JD）。",
+        boundaries=[
+            "只依据发送内容判断，不编造事实，不预测招聘或录用结果。",
+            "JD 中缺少对应简历依据的要求列入 missing_requirements（未匹配），不得因缺少依据而标为信息不足。",
+        ],
+        output_contract=(
+            "严格返回 JSON：dimensions 为三个对象，key 只能是 keyword_match、experience_match、skill_match，"
+            "name 用中文（关键词匹配、经历匹配、技能匹配），score 为 0-100 整数；"
+            "只有发送内容不足以判断该维度时才将 score 设为 null（信息不足），"
+            "并在 basis 说明原因、resume_evidence 可为空数组。"
+            "每个维度必须含 basis（判断依据）以及 jd_evidence[] 与 resume_evidence[] "
+            "（分别引用 JD 位置与简历原始文本中章节/条目的可核对证据；score 非 null 时两者都必须非空）。"
+            "综合分 overall_score 为三个 score 的算术平均值；任一 score 为 null 时 overall_score 必须为 null。"
+            "已匹配/缺失的关键词与硬技能分别列入 "
+            "matched_keywords[]（含 term 与简历证据位置 resume_evidence）、missing_keywords[]、"
+            "matched_skills[]（含 term 与 resume_evidence）、missing_skills[]（均为字符串数组）。"
+            "最后在 disclaimer 说明匹配是辅助判断、不预测招聘或录用结果。"
+        ),
+        self_checks=[
+            "三个维度的 key、name、score、basis、jd_evidence[]、resume_evidence[] 与四组关键词/技能数组均齐全",
+            "所有评分与证据均来自输入事实，未编造内容；信息不足与未匹配的区分正确",
+            "未违反【事实与隐私边界】，overall_score 与 disclaimer 符合输出契约",
+        ],
     )
 
 
@@ -3647,39 +3805,13 @@ async def run_matching_task(task_id: str) -> None:
             "stream": True,
         }
     try:
-        content_parts: list[str] = []
-        completed = False
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            async with client.stream(
-                "POST",
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            ) as response:
-                if response.is_error:
-                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-                    raise ValueError(category)
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        completed = True
-                        break
-                    chunk = json.loads(data)
-                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
-                    if isinstance(delta, str):
-                        content_parts.append(delta)
-                        async with SessionFactory() as session:
-                            task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status in {"cancelled", "timeout"}:
-                                return
-                            if task.status == "running":
-                                task.output_text = "".join(content_parts)
-                                await session.commit()
-        if not completed:
-            raise ValueError("模型未发送完成信号")
-        matching = extract_json_matching("".join(content_parts))
+        matching, _raw_content = await stream_and_extract_json(
+            base_url,
+            api_key,
+            request_body,
+            task_id=task_id,
+            extract=extract_json_matching,
+        )
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
@@ -4051,16 +4183,28 @@ def targeted_optimization_system_instruction(job_category: str, strength: str) -
 
     独立成函数：测试可断言实际发送的类别/强度规则与 JD 定向要求。
     """
-    base = optimization_system_instruction(True, job_category, strength)
-    return (
-        f"{base}"
+    parts = _optimization_prompt_parts(True, job_category, strength)
+    parts["task"] = (
+        f"{parts['task']}"
         "这是岗位定向优化：优先依据输入中的所选岗位目标（JD）调整经历展示与内容重点，"
         "岗位类别规则提供表达规范；只重组与润色已有内容的呈现，不推断用户具备任何事实或技能。"
+    )
+    parts["input_spec"] = "输入为整份当前简历的已识别内容、未识别片段与所选岗位目标（JD）。"
+    parts["boundaries"] = [
+        *parts["boundaries"],
+        "缺失关键词与技能只能作为待核实建议，不得为凑词在 resume_text 中加入没有依据的内容。",
+    ]
+    parts["output_contract"] = (
         "严格返回 JSON：resume_text 为调整后的完整简历 Markdown（输入中的未识别内容必须原样保留）；"
         "missing_keywords[] 与 missing_skills[] 列出 JD 中简历缺失的关键词与硬技能"
         "（字符串数组，没有缺失时为空数组）。"
-        "缺失关键词与技能只能作为待核实建议，不得为凑词在 resume_text 中加入没有依据的内容。"
     )
+    parts["self_checks"] = [
+        "每项事实均有输入依据，未编造数字、时间、技能或成果",
+        "输出完整符合【输出契约】：resume_text 可解析为完整简历，两个缺失数组均为字符串数组",
+        "未违反【事实与隐私边界】，未识别内容片段已原样保留、缺失关键词未被凑词写入",
+    ]
+    return build_system_prompt(**parts)
 
 
 def extract_json_targeted_optimization(content: str) -> dict[str, Any]:
@@ -4132,39 +4276,13 @@ async def run_targeted_optimization_task(task_id: str) -> None:
             "stream": True,
         }
     try:
-        content_parts: list[str] = []
-        completed = False
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            async with client.stream(
-                "POST",
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            ) as response:
-                if response.is_error:
-                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-                    raise ValueError(category)
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        completed = True
-                        break
-                    chunk = json.loads(data)
-                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
-                    if isinstance(delta, str):
-                        content_parts.append(delta)
-                        async with SessionFactory() as session:
-                            task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status in {"cancelled", "timeout"}:
-                                return
-                            if task.status == "running":
-                                task.output_text = "".join(content_parts)
-                                await session.commit()
-        if not completed:
-            raise ValueError("模型未发送完成信号")
-        result = extract_json_targeted_optimization("".join(content_parts))
+        result, _raw_content = await stream_and_extract_json(
+            base_url,
+            api_key,
+            request_body,
+            task_id=task_id,
+            extract=extract_json_targeted_optimization,
+        )
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
@@ -5905,9 +6023,12 @@ async def run_job_document_task(task_id: str) -> None:
         operation_params = json.loads(task.operation_params or "{}")
         doc_type = operation_params.get("doc_type") or snapshot.get("doc_type") or "cover_letter"
         scenario = operation_params.get("scenario") or snapshot.get("scenario") or {}
-        system_content = job_document_system_instruction(doc_type, scenario)
         # 模板（工单 11 AC2）只追加表达偏好；事实与隐私约束优先于模板规则
-        system_content += "".join(render_template_prompt_lines(operation_params.get("template_snapshot")))
+        system_content = job_document_system_instruction(
+            doc_type,
+            scenario,
+            trailing="".join(render_template_prompt_lines(operation_params.get("template_snapshot"))),
+        )
         request_body = {
             "model": model_name,
             "messages": [
@@ -5917,40 +6038,13 @@ async def run_job_document_task(task_id: str) -> None:
             "stream": True,
         }
     try:
-        content_parts: list[str] = []
-        completed = False
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            async with client.stream(
-                "POST",
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            ) as response:
-                if response.is_error:
-                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-                    raise ValueError(category)
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        completed = True
-                        break
-                    chunk = json.loads(data)
-                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
-                    if isinstance(delta, str):
-                        content_parts.append(delta)
-                        async with SessionFactory() as session:
-                            task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status in {"cancelled", "timeout"}:
-                                return
-                            if task.status == "running":
-                                task.output_text = "".join(content_parts)
-                                await session.commit()
-        if not completed:
-            raise ValueError("模型未发送完成信号")
-        raw_output = "".join(content_parts)
-        result = extract_job_document(raw_output)
+        result, raw_output = await stream_and_extract_json(
+            base_url,
+            api_key,
+            request_body,
+            task_id=task_id,
+            extract=extract_job_document,
+        )
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None
@@ -10732,22 +10826,30 @@ def interview_system_prompt(template_snapshot: dict[str, Any] | None = None) -> 
 
     模板（工单 11 AC2）只追加表达偏好；事实准确性与隐私约束始终优先于模板规则。
     """
-    prompt = (
-        "你是面试准备教练。只根据用户提供的输入资料（结构化简历、已核实职业档案条目、"
-        "岗位目标、用户补充上下文）生成面试准备内容。"
-        "严禁编造输入中没有依据的事实、数字、时间、职责、技能或成果；"
-        "资料不足时把对应 STAR 要点或参考回答写为“待补充”，并把 needs_more_info 设为 true，绝不补造事实。"
-        "问题类别只能是 resume_followup（简历经历追问）、behavioral（行为面试）、"
-        "professional（岗位专业问题）、general（通用问题）。"
-        '严格返回 JSON：{"questions": [{"category": "...", "question": "...", '
-        '"star_points": ["..."], "reference_answer": "...", "needs_more_info": false}], '
-        '"advice": "面试准备建议"}。'
-        "star_points 按 STAR（情境、任务、行动、结果）给出可在输入资料中核对的要点；"
-        "只生成用户所选类别与数量上限内的问题。"
+    prompt = build_system_prompt(
+        role="你是面试准备教练，只基于用户提供的输入资料生成准备内容。",
+        task=("根据用户提供的输入资料（结构化简历、已核实职业档案条目、岗位目标、用户补充上下文）生成面试准备内容。"),
+        input_spec="输入为结构化简历、已核实职业档案条目、岗位目标与用户补充上下文。",
+        boundaries=[
+            "严禁编造输入中没有依据的事实、数字、时间、职责、技能或成果。",
+            "资料不足时把对应 STAR 要点或参考回答写为“待补充”，并把 needs_more_info 设为 true，绝不补造事实。",
+        ],
+        output_contract=(
+            '严格返回 JSON：{"questions": [{"category": "...", "question": "...", '
+            '"star_points": ["..."], "reference_answer": "...", "needs_more_info": false}], '
+            '"advice": "面试准备建议"}。'
+            "问题类别只能是 resume_followup（简历经历追问）、behavioral（行为面试）、"
+            "professional（岗位专业问题）、general（通用问题）。"
+            "star_points 按 STAR（情境、任务、行动、结果）给出可在输入资料中核对的要点；"
+            "只生成用户所选类别与数量上限内的问题。"
+        ),
+        self_checks=[
+            "每道问题的 STAR 要点均有输入资料依据，资料不足处已标“待补充”与 needs_more_info",
+            "输出完整符合【输出契约】：category 属于四类固定值，questions 与 advice 字段齐全",
+            "未违反【事实与隐私边界】，未编造任何输入中没有的事实",
+        ],
+        trailing="".join(render_template_prompt_lines(template_snapshot)),
     )
-    template_lines = render_template_prompt_lines(template_snapshot)
-    if template_lines:
-        prompt += "".join(template_lines)
     return prompt
 
 
@@ -10771,7 +10873,8 @@ def render_template_prompt_lines(template_snapshot: dict[str, Any] | None) -> li
         lines.append("表达风格：" + style + "。")
     if len(lines) == 1:
         return []
-    return ["\n" + "\n".join(lines)]
+    # 不带前导换行：与六段正文的分隔由 build_system_prompt 的 "\n" 连接统一提供
+    return ["\n".join(lines)]
 
 
 def extract_json_interview(content: str) -> dict[str, Any]:
@@ -11238,39 +11341,13 @@ async def run_interview_task(task_id: str) -> None:
             "stream": True,
         }
     try:
-        content_parts: list[str] = []
-        completed = False
-        async with httpx.AsyncClient(timeout=task_timeout_seconds()) as client:
-            async with client.stream(
-                "POST",
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            ) as response:
-                if response.is_error:
-                    category = "认证失败" if response.status_code in {401, 403} else "模型服务错误"
-                    raise ValueError(category)
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        completed = True
-                        break
-                    chunk = json.loads(data)
-                    delta = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content")
-                    if isinstance(delta, str):
-                        content_parts.append(delta)
-                        async with SessionFactory() as session:
-                            task = await session.get(GenerationTaskRow, task_id)
-                            if task is None or task.status in {"cancelled", "timeout"}:
-                                return
-                            if task.status == "running":
-                                task.output_text = "".join(content_parts)
-                                await session.commit()
-        if not completed:
-            raise ValueError("模型未发送完成信号")
-        interview = extract_json_interview("".join(content_parts))
+        interview, _raw_content = await stream_and_extract_json(
+            base_url,
+            api_key,
+            request_body,
+            task_id=task_id,
+            extract=extract_json_interview,
+        )
         async with SessionFactory() as session:
             task = await session.get(GenerationTaskRow, task_id)
             config = await session.get(ModelConfigRow, task.config_id) if task else None

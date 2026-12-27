@@ -1,0 +1,123 @@
+{
+  "created_at": "2026-12-27T10:37:36.476Z",
+  "entries": [
+    {
+      "actor": {
+        "user_name": "Claude Code",
+        "user_name_source": "git_config_local_user_name"
+      },
+      "artifacts": [
+        "docs/specs/active/prompt-optimization/spec.md",
+        "docs/specs/active/prompt-optimization/tasks.md"
+      ],
+      "attempt": 1,
+      "checkpoint": {
+        "base_commit": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "code_resolution": "unavailable",
+        "head_commit": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "working_tree_dirty": true
+      },
+      "command": "propose",
+      "end_reason": "workflow_completed",
+      "ended_at": "2026-12-27T10:44:53.525Z",
+      "entry_id": "entry-a2fa997f6095970d",
+      "helixharness_version": "1.2.3",
+      "platform": "claude-code",
+      "quality": {},
+      "session_hash": "session-56611da04e2a83dbf99089defff09e7f",
+      "stage_kind": "requirement",
+      "started_at": "2026-12-27T10:37:36.476Z",
+      "status": "completed",
+      "trigger": "user_command"
+    },
+    {
+      "actor": {
+        "user_name": "Claude Code",
+        "user_name_source": "git_config_local_user_name"
+      },
+      "artifacts": [
+        "docs/specs/active/prompt-optimization/verify-report.md"
+      ],
+      "attempt": 1,
+      "checkpoint": {
+        "base_commit": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "code_resolution": "unavailable",
+        "head_commit": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "working_tree_dirty": true
+      },
+      "command": "apply",
+      "end_reason": "workflow_completed",
+      "ended_at": "2026-12-27T14:22:50.334Z",
+      "entry_id": "entry-48557afc3caf60d0",
+      "helixharness_version": "1.2.3",
+      "platform": "claude-code",
+      "quality": {
+        "must_fix_rounds": 0,
+        "spec_verdict": "APPROVE",
+        "standards_verdict": "APPROVE",
+        "verification": "passed"
+      },
+      "session_hash": "session-56611da04e2a83dbf99089defff09e7f",
+      "stage_kind": "coding",
+      "started_at": "2026-12-27T10:45:53.064Z",
+      "status": "completed",
+      "trigger": "user_command"
+    },
+    {
+      "actor": {
+        "user_name": "Claude Code",
+        "user_name_source": "git_config_local_user_name"
+      },
+      "artifacts": [
+        "docs/specs/completed/prompt-optimization/spec.md",
+        "docs/specs/completed/prompt-optimization/tasks.md",
+        "docs/specs/completed/prompt-optimization/verify-report.md"
+      ],
+      "attempt": 1,
+      "checkpoint": {
+        "archive_scope_sha256": "29b24241dbb97aa123255f48636daeeb72f09220f484864e3afdeea9ae653709",
+        "base_commit": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "code_resolution": "commit",
+        "head_commit": "f11a583484a55acd62a0fa2ed48fc7e7af4e0dcb",
+        "implementation_commit_id": "f11a583484a55acd62a0fa2ed48fc7e7af4e0dcb",
+        "review_fixed_point": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "review_head": "fe29653450b3cdfd6a2150ae64b5596f2dd46046",
+        "review_scope_sha256": "bf38d6a9535bf0f85517ae0b3e8e7b77dddcb22ad7d9d032ad16957372b44bff",
+        "reviewed_paths": [
+          "backend/app/job_documents.py",
+          "backend/app/main.py",
+          "backend/app/prompt_framework.py",
+          "backend/tests/mock_openai_server.py",
+          "backend/tests/test_format_retry.py",
+          "backend/tests/test_prompt_framework_contract.py",
+          "backend/tests/test_suggestion_review.py"
+        ],
+        "working_tree_dirty": true
+      },
+      "command": "archive",
+      "end_reason": "workflow_completed",
+      "ended_at": "2026-12-27T14:47:58.035Z",
+      "entry_id": "entry-9a0e9e093d6ddcad",
+      "helixharness_version": "1.2.3",
+      "platform": "claude-code",
+      "quality": {},
+      "session_hash": "session-56611da04e2a83dbf99089defff09e7f",
+      "stage_kind": "archive",
+      "started_at": "2026-12-27T14:27:20.147Z",
+      "status": "completed",
+      "trigger": "user_command"
+    }
+  ],
+  "feature": "prompt-optimization",
+  "last_updated": "2026-12-27T14:47:58.035Z",
+  "project": {
+    "name": "transfork"
+  },
+  "requirement": {
+    "id": "req_15bbf200b40752c5cda83ff2",
+    "name": "prompt-optimization"
+  },
+  "schema": "helixharness-eval-ledger/1.0",
+  "schema_version": "1.0",
+  "status": "archived"
+}
