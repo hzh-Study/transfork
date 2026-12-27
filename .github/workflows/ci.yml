@@ -112,11 +112,12 @@ jobs:
           curl -sf http://127.0.0.1:8000/api/health > /dev/null
       - name: Playwright E2E (real backend)
         run: |
+          mkdir -p test-results
           npx playwright test --workers=1
-          node scripts/check-playwright-report.mjs .scratch/e2e-ci-real.json real
+          node scripts/check-playwright-report.mjs test-results/e2e-ci-real.json real
         env:
           API_PROXY_TARGET: http://127.0.0.1:8000
-          E2E_REPORT_JSON: .scratch/e2e-ci-real.json
+          E2E_REPORT_JSON: test-results/e2e-ci-real.json
       - name: Playwright E2E (mock API regression)
         run: npm run test:e2e:mock -- --workers=1
       - name: Backend log on failure

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { unlinkSync } from 'node:fs'
+import { mkdirSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { acquireLock, releaseLock } from './e2e-lock.mjs'
@@ -64,8 +64,9 @@ if (!mockReady) {
 // 的 clear-all 擦掉 job-targets 正在断言的数据），也把 UI 等待拉长到断言超时。
 // 显式传入 --workers 时尊重调用方。
 const isFullSuite = !process.argv.slice(2).some((arg) => !arg.startsWith('--'))
-const reportPath = '.scratch/e2e-mock-report.json'
+const reportPath = 'test-results/e2e-mock-report.json'
 const reportFile = path.join(process.cwd(), reportPath)
+mkdirSync(path.dirname(reportFile), { recursive: true })
 try { unlinkSync(reportFile) } catch {}
 const userArgs = process.argv.slice(2)
 if (!userArgs.includes('--workers')) userArgs.unshift('--workers=1')
